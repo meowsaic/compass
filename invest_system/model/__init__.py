@@ -3,7 +3,6 @@
 from model.allocation import (
     _erp_from_raw,
     _mult,
-    _pe_pct,
     allocate_with_caps,
     erp_series,
     erp_value,
@@ -29,7 +28,6 @@ __all__ = [
     "SCHEMA_VERSION",
     "_erp_from_raw",
     "_mult",
-    "_pe_pct",
     "all_states",
     "allocate_with_caps",
     "attach_certainty",

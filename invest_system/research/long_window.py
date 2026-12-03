@@ -37,6 +37,7 @@ import model  # noqa: E402
 from core.config import load_config  # noqa: E402
 from core.html import md_table, table
 from core.io import now_str  # noqa: E402
+from core.metrics import nav_series
 from core.paths import ARCHIVE_REPORTS, DATA  # noqa: E402
 from datasource.datasets import snapshot  # noqa: E402
 
@@ -63,11 +64,6 @@ def num(x: float | None, d: int = 2) -> str:
     if x is None or (isinstance(x, float) and not np.isfinite(x)):
         return "—"
     return f"{x:.{d}f}"
-
-
-def nav_series(s: pd.Series, start: str, end: str) -> pd.Series:
-    x = s.loc[start:end]
-    return (1 + x).cumprod()
 def _load_panels(sw_file: Path | None = None) -> dict[str, Any]:
     """加载面板；默认用已补齐的申万月度数据，避免缺月导致收益序列中断。"""
     path = sw_file or (DATA / "sw_monthly_filled.csv")

@@ -12,8 +12,8 @@ import pandas as pd
 from core.format import band_lookup, clamp, safe_float
 from core.io import now_str, write_json
 from core.paths import DATA
-from model.allocation import _erp_from_raw, _mult, _pe_pct, allocate_with_caps
-from model.industries import SCHEMA_VERSION, cyclical_codes, name_overrides
+from model.allocation import _erp_from_raw, _mult, allocate_with_caps
+from model.industries import SCHEMA_VERSION, cyclical_codes
 from model.valuation import attach_certainty, build_index_metrics, build_industry_metrics, score_asset
 
 

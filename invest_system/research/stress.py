@@ -33,6 +33,7 @@ from render.backtest_report import CSS, svg_drawdown, svg_lines  # noqa: E402
 from core.config import load_config  # noqa: E402
 from core.html import md_table, table  # noqa: E402
 import model  # noqa: E402
+from core.metrics import drawdown_detail, nav_series
 from core.paths import ARCHIVE_REPORTS, DATA  # noqa: E402
 
 HTML_OUT = ARCHIVE_REPORTS / "长周期压力测试.html"
@@ -74,27 +75,8 @@ def patch_panels(base_panels: dict, pe: pd.DataFrame, col: str) -> tuple[dict, p
     cs.loc[mask, "pe"] = cs.loc[mask, "pe_lg"]
     panels["cs"]["000300"] = cs[["date", "close", "pe", "name"]].copy()
     return panels, first_cs, int(mask.sum())
-
-
-def drawdown_detail(s: pd.Series) -> dict:
-    if s.empty:
-        return {"peak": "", "trough": "", "dd": 0.0}
-    nav = pd.concat([pd.Series([1.0], index=[s.index[0] - pd.offsets.MonthEnd(1)]), (1 + s).cumprod()])
-    dd = nav / nav.cummax() - 1
-    trough = dd.idxmin()
-    peak = nav.loc[:trough].idxmax()
-    return {"peak": str(peak.date()), "trough": str(trough.date()), "dd": float(dd.min())}
-
-
 def year_map(s: pd.Series) -> dict[str, float]:
     return {str(k.year): float(v) for k, v in bt.yearly_returns(s).items()}
-
-
-def nav_series(s: pd.Series, start: str, end: str) -> pd.Series:
-    x = s.loc[start:end]
-    return (1 + x).cumprod()
-
-
 def pct(x: float, d: int = 1) -> str:
     return f"{x * 100:.{d}f}%"
 def main() -> None:

@@ -104,6 +104,7 @@ def cmd_all(args: argparse.Namespace) -> None:
     config = load_config()
     analysis = read_json(DATA / "analysis.json")
     report.generate(analysis, config)
+    markdown.generate_markdown(analysis, config)
     datasets.snapshot()
     print("\n全量更新完成：数据、仪表盘、回测、验证与研究结果已刷新。")
 

@@ -95,21 +95,3 @@ def _erp_from_raw(raw: dict) -> float:
     return erp_value(safe_float(h.iloc[-1].get("pe")), safe_float(tr.get("value")))
 
 
-def _pe_pct(hist, months: int = 120) -> float | None:
-    """当前 PE 在近 N 个月中的分位（0-100）。"""
-    if hist is None or len(hist) < 24:
-        return None
-    h = hist.copy()
-    h["date"] = pd.to_datetime(h["date"])
-    h = h.sort_values("date").set_index("date")
-    pe = pd.to_numeric(h["pe"], errors="coerce").dropna()
-    if len(pe) < 24:
-        return None
-    pe_m = pe.resample("ME").last().dropna()
-    if len(pe_m) < 12:
-        return None
-    cur = float(pe_m.iloc[-1])
-    recent = pe_m.iloc[-months:]
-    return float((recent <= cur).mean() * 100)
-
-
