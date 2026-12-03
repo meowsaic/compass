@@ -33,6 +33,7 @@ from engine import backtest as bt  # noqa: E402
 from render.backtest_report import CSS, svg_drawdown, svg_lines  # noqa: E402
 from datasource import sources as fetch  # noqa: E402
 from research import stress  # noqa: E402
+import model  # noqa: E402
 from core.config import load_config  # noqa: E402
 from core.html import md_table, table
 from core.io import now_str  # noqa: E402
@@ -179,7 +180,10 @@ def main() -> None:
         t = pd.Timestamp(ds)
         pe_v = _last_on_or_before(cs, t, "pe")
         y10 = _last_on_or_before(tr, t, "cn10y")
-        erp = 100.0 / pe_v - y10 if pe_v and pe_v > 0 else float("nan")
+        try:
+            erp = model.erp_value(pe_v, y10)
+        except ValueError:
+            erp = float("nan")
         w = wmap.get(ds, {})
         eq = 1.0 - float(w.get("defensive", 0.0)) if w else float("nan")
         path_rows.append(

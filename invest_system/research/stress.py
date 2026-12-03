@@ -32,6 +32,7 @@ from engine import backtest as bt  # noqa: E402
 from render.backtest_report import CSS, svg_drawdown, svg_lines  # noqa: E402
 from core.config import load_config  # noqa: E402
 from core.html import md_table, table  # noqa: E402
+import model  # noqa: E402
 from core.paths import ARCHIVE_REPORTS, DATA  # noqa: E402
 
 HTML_OUT = ARCHIVE_REPORTS / "长周期压力测试.html"
@@ -173,7 +174,10 @@ def main() -> None:
         tsub = tr[tr["date"] <= t].dropna(subset=["cn10y"])
         pe_v = float(csub.iloc[-1]["pe"]) if len(csub) else float("nan")
         y10 = float(tsub.iloc[-1]["cn10y"]) if len(tsub) else float("nan")
-        erp = 100.0 / pe_v - y10 if pe_v > 0 else float("nan")
+        try:
+            erp = model.erp_value(pe_v, y10)
+        except ValueError:
+            erp = float("nan")
         w = wmap.get(ds)
         eq = (1 - float(w.get("defensive", 0))) if w else float("nan")
         path_rows.append([

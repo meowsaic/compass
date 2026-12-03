@@ -38,8 +38,8 @@ from research import stress  # noqa: E402
 from core.config import load_config  # noqa: E402
 from core.html import md_table
 from core.io import now_str, write_json  # noqa: E402
-from core.paths import DATA  # noqa: E402
-from core.paths import DOCS
+from core.paths import DATA, DOCS  # noqa: E402
+from model import erp_series  # noqa: E402
 
 FILLED_SW = DATA / "sw_monthly_filled.csv"
 OUT_JSON = DATA / "timing_research_results.json"
@@ -82,7 +82,7 @@ def build_signals(panels: dict) -> dict[str, pd.Series]:
     pe = _monthly_series(panels["cs"]["000300"], "pe")
     y10 = _monthly_series(panels["treasury"], "cn10y")
     y2 = _monthly_series(panels["treasury"], "cn2y")
-    erp = 100.0 / pe - y10
+    erp = erp_series(pe, y10)
     term = y10 - y2
 
     def trend(window: int) -> pd.Series:
