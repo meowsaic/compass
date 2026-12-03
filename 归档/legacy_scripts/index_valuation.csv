@@ -1,0 +1,7 @@
+﻿指数,状态
+上证50,ERROR: ModuleNotFoundError: No module named 'akshare'
+沪深300,ERROR: ModuleNotFoundError: No module named 'akshare'
+中证500,ERROR: ModuleNotFoundError: No module named 'akshare'
+中证1000,ERROR: ModuleNotFoundError: No module named 'akshare'
+中证红利,ERROR: ModuleNotFoundError: No module named 'akshare'
+创业板指,ERROR: ModuleNotFoundError: No module named 'akshare'
