@@ -25,9 +25,8 @@ BASE = Path(__file__).resolve().parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from common import DATA  # noqa: E402
+from core.paths import DATA, ROOT  # noqa: E402
 
-ROOT = BASE.parent
 MANIFEST = DATA / "manifest.json"
 DOC_OUT = ROOT / "数据集说明.md"
 
@@ -43,7 +42,7 @@ REGISTRY: list[dict[str, Any]] = [
         "source": "申万一级行业指数月度估值（AKShare index_analysis_monthly_sw）",
         "endpoint": "akshare.index_analysis_monthly_sw(symbol='一级行业', date=YYYYMMDD)",
         "frequency": "monthly",
-        "used_by": "fetch.build_raw / backtest.build_panels",
+        "used_by": "datasource.sources.build_raw / datasource.panels.build_panels",
         "notes": "2006-10 起；2011-04、2018-12、2019-03、2020-01、2022-03、2022-08 六个月份缺失，长回测使用 filled 版本。",
     },
     {
@@ -54,7 +53,7 @@ REGISTRY: list[dict[str, Any]] = [
         "source": "由 sw_monthly.csv 补齐缺失月份（并清除重复行）后的完整月度面板",
         "endpoint": "本地派生；python invest_system/run.py data --rebuild",
         "frequency": "monthly",
-        "used_by": "long_backtest / theme_erp_strategy / satellite_rules / timing_research",
+        "used_by": "research.long_window / research.theme_erp / research.satellite / timing_research",
         "notes": "2006-10 起完整月份；缺失月份由相邻月份线性插值补齐，可用 --rebuild 完全重建。",
     },
     {
@@ -65,7 +64,7 @@ REGISTRY: list[dict[str, Any]] = [
         "source": "申万一级行业最新日度估值快照（AKShare index_analysis_daily_sw）",
         "endpoint": "akshare.index_analysis_daily_sw(symbol='一级行业', start_date=..., end_date=...)",
         "frequency": "daily snapshot",
-        "used_by": "fetch.build_raw / model.build_industry_metrics",
+        "used_by": "datasource.sources.build_raw / model.valuation.build_industry_metrics",
         "notes": "只保留最近约 25 天的快照，用于仪表盘当前估值，不用于长回测。",
     },
     {
@@ -76,7 +75,7 @@ REGISTRY: list[dict[str, Any]] = [
         "source": "沪深300 静态/滚动市盈率月度序列（AKShare stock_index_pe_lg）",
         "endpoint": "akshare.stock_index_pe_lg(symbol='沪深300')",
         "frequency": "monthly",
-        "used_by": "stress_2007 / long_backtest（补齐 2011-06 前的 ERP）",
+        "used_by": "research.stress / research.long_window（补齐 2011-06 前的 ERP）",
         "notes": "2005-04 起；2011-06 之后改用中证指数 PE，重叠期相关系数约 0.944。",
     },
     {
@@ -87,7 +86,7 @@ REGISTRY: list[dict[str, Any]] = [
         "source": "中证指数官网长历史行情与市盈率（index-perf，startDate=20050101）",
         "endpoint": "https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode={code}",
         "frequency": "daily",
-        "used_by": "backtest.build_panels / long_backtest",
+        "used_by": "datasource.panels.build_panels / research.long_window",
         "notes": "2005-01 起；PE 字段从 2011-06 才有，之前由乐咕 PE 补齐。",
     },
     {
@@ -98,7 +97,7 @@ REGISTRY: list[dict[str, Any]] = [
         "source": "中证指数官网行情与市盈率（index-perf，startDate=20140101）",
         "endpoint": "https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode={code}",
         "frequency": "daily",
-        "used_by": "fetch.build_raw / model.build_index_metrics",
+        "used_by": "datasource.sources.build_raw / model.valuation.build_index_metrics",
         "notes": "2014-01 起；用于仪表盘当前估值分位。",
     },
     {
@@ -109,7 +108,7 @@ REGISTRY: list[dict[str, Any]] = [
         "source": "中证指数估值 XLS（PE1/PE2、股息率1/2，AKShare index_value_csindex）",
         "endpoint": "akshare.index_value_csindex(symbol='{code}')",
         "frequency": "daily（接口仅返回最近约 20 个交易日）",
-        "used_by": "fetch.fetch_csindex_dy / 股息率分位",
+        "used_by": "datasource.sources.fetch_csindex_dy / 股息率分位",
         "notes": "仅覆盖最近 20 个交易日，用于最新股息率分位，不用于长回测。",
     },
     {
@@ -120,7 +119,7 @@ REGISTRY: list[dict[str, Any]] = [
         "source": "中美国债收益率长历史（AKShare bond_zh_us_yield_em）",
         "endpoint": "akshare.bond_zh_us_yield_em(start_date='20050101')",
         "frequency": "daily",
-        "used_by": "backtest.build_panels / long_backtest",
+        "used_by": "datasource.panels.build_panels / research.long_window",
         "notes": "2005-01 起；cn2y 用于构造短债/货币防御收益，cn10y 用于 ERP。",
     },
     {
@@ -131,7 +130,7 @@ REGISTRY: list[dict[str, Any]] = [
         "source": "中国 10 年期国债收益率（AKShare bond_zh_us_yield_em，2024 起）",
         "endpoint": "akshare.bond_zh_us_yield_em(start_date='20240101')",
         "frequency": "daily",
-        "used_by": "fetch.fetch_treasury / 仪表盘当前 ERP",
+        "used_by": "datasource.sources.fetch_treasury / 仪表盘当前 ERP",
         "notes": "短历史缓存，用于日常更新；长回测使用 treasury_long.csv。",
     },
     {
@@ -142,7 +141,7 @@ REGISTRY: list[dict[str, Any]] = [
         "source": "标普500 日线（AKShare index_us_daily_sina，.INX）",
         "endpoint": "akshare.index_us_daily_sina(symbol='.INX')",
         "frequency": "daily",
-        "used_by": "backtest.build_panels（海外 5%）",
+        "used_by": "datasource.panels.build_panels（海外 5%）",
         "notes": "2004-01 起；2014 年前纳指无数据时，海外仓全部用标普500 代理。",
     },
     {
@@ -153,7 +152,7 @@ REGISTRY: list[dict[str, Any]] = [
         "source": "纳斯达克100 日线（AKShare index_us_daily_sina，.NDX）",
         "endpoint": "akshare.index_us_daily_sina(symbol='.NDX')",
         "frequency": "daily",
-        "used_by": "backtest.build_panels（海外 5%）",
+        "used_by": "datasource.panels.build_panels（海外 5%）",
         "notes": "2014-02 起；与标普500 各 50% 合成海外收益。",
     },
     {
@@ -164,7 +163,7 @@ REGISTRY: list[dict[str, Any]] = [
         "source": "上海金现货收盘价（AKShare spot_hist_sge）",
         "endpoint": "akshare.spot_hist_sge()",
         "frequency": "daily",
-        "used_by": "backtest 对照 / stress_2007",
+        "used_by": "engine.backtest 对照 / research.stress",
         "notes": "2016-12 起；当前 v3.2 不配置黄金，只用于对照和压力测试。",
     },
     {
@@ -175,7 +174,7 @@ REGISTRY: list[dict[str, Any]] = [
         "source": "豆粕主力连续日线（AKShare futures_main_sina，M0）",
         "endpoint": "akshare.futures_main_sina(symbol='M0')",
         "frequency": "daily",
-        "used_by": "backtest 对照 / stress_2007",
+        "used_by": "engine.backtest 对照 / research.stress",
         "notes": "2005-01 起；主力连续含展期损益，当前 v3.2 不配置商品。",
     },
     {
@@ -186,7 +185,7 @@ REGISTRY: list[dict[str, Any]] = [
         "source": "ETF 最新价、涨跌幅、规模、PE/PB 快照",
         "endpoint": "https://qt.gtimg.cn/q=sh510300,sz159915,...",
         "frequency": "realtime snapshot",
-        "used_by": "fetch.fetch_etf_quotes / 仪表盘",
+        "used_by": "datasource.sources.fetch_etf_quotes / 仪表盘",
         "notes": "单次快照，覆盖 instruments 中登记的全部 ETF；不是历史序列。",
     },
     {
@@ -194,7 +193,7 @@ REGISTRY: list[dict[str, Any]] = [
         "key": "raw_summary",
         "kind": "output",
         "provider": "本系统",
-        "source": "fetch.build_raw 生成的数据更新摘要",
+        "source": "datasource.sources.build_raw 生成的数据更新摘要",
         "endpoint": "本地生成",
         "frequency": "per update",
         "used_by": "人工检查",
@@ -205,10 +204,10 @@ REGISTRY: list[dict[str, Any]] = [
         "key": "analysis",
         "kind": "output",
         "provider": "本系统",
-        "source": "model.build_analysis 生成的当期估值/仓位结论",
+        "source": "model.pipeline.build_analysis 生成的当期估值/仓位结论",
         "endpoint": "本地生成",
         "frequency": "per update",
-        "used_by": "report.generate / run.py check",
+        "used_by": "render.dashboard.generate / run.py check",
         "notes": "仪表盘与终端结论的缓存。",
     },
     {
@@ -216,7 +215,7 @@ REGISTRY: list[dict[str, Any]] = [
         "key": "backtest_results",
         "kind": "output",
         "provider": "本系统",
-        "source": "backtest.py 的主回测结果",
+        "source": "engine.backtest 的主回测结果",
         "endpoint": "本地生成",
         "frequency": "per backtest",
         "used_by": "归档/旧报告/回测报告.html",
@@ -227,7 +226,7 @@ REGISTRY: list[dict[str, Any]] = [
         "key": "stress_2007_results",
         "kind": "output",
         "provider": "本系统",
-        "source": "stress_2007.py 的压力测试结果",
+        "source": "research.stress 的压力测试结果",
         "endpoint": "本地生成",
         "frequency": "per backtest",
         "used_by": "归档/旧报告/长周期压力测试.html",
@@ -238,29 +237,62 @@ REGISTRY: list[dict[str, Any]] = [
         "key": "theme_erp_results",
         "kind": "output",
         "provider": "本系统",
-        "source": "theme_erp_strategy.py 的行业主题 ETF 策略结果",
+        "source": "research.theme_erp 的行业主题 ETF 策略结果",
         "endpoint": "本地生成",
         "frequency": "per backtest",
-        "used_by": "投资策略研究合集.md",
-        "notes": "独立模块，不改变主基线。",
+        "used_by": "仪表盘策略研究页签",
+        "notes": "候选策略，不改变主基线。",
     },
     {
         "pattern": "satellite_rules_results.json",
         "key": "satellite_rules_results",
         "kind": "output",
         "provider": "本系统",
-        "source": "satellite_rules.py 的核心+卫星对照结果",
+        "source": "research.satellite 的核心+卫星对照结果",
         "endpoint": "本地生成",
         "frequency": "per backtest",
-        "used_by": "投资策略研究合集.md",
-        "notes": "独立模块，不改变主基线。",
+        "used_by": "仪表盘策略研究页签",
+        "notes": "候选策略，不改变主基线。",
+    },
+    {
+        "pattern": "diagnostics_results.json",
+        "key": "diagnostics_results",
+        "kind": "output",
+        "provider": "本系统",
+        "source": "research.diagnostics 的归因/敏感性/压力/成本结果",
+        "endpoint": "本地生成",
+        "frequency": "per validation",
+        "used_by": "仪表盘验证与尽调页签",
+        "notes": "机构化尽调摘要。",
+    },
+    {
+        "pattern": "timing_research_results.json",
+        "key": "timing_research_results",
+        "kind": "output",
+        "provider": "本系统",
+        "source": "research.timing 的择时叠加研究结果",
+        "endpoint": "本地生成",
+        "frequency": "per research",
+        "used_by": "仪表盘策略研究页签 / 文档/择时研究报告.md",
+        "notes": "31 个择时/降仓方案，仅用于研究。",
+    },
+    {
+        "pattern": "cost_comparison_results.json",
+        "key": "cost_comparison_results",
+        "kind": "output",
+        "provider": "本系统",
+        "source": "research.cost 的成本对照结果",
+        "endpoint": "本地生成",
+        "frequency": "per research",
+        "used_by": "仪表盘策略研究页签",
+        "notes": "按资产类别计费与单边成本。",
     },
     {
         "pattern": "long_backtest_results.json",
         "key": "long_backtest_results",
         "kind": "output",
         "provider": "本系统",
-        "source": "long_backtest.py 的最长历史回测结果",
+        "source": "research.long_window 的最长历史回测结果",
         "endpoint": "本地生成",
         "frequency": "per backtest",
         "used_by": "归档/旧报告/长周期回测_2006-2026.html",
@@ -271,7 +303,7 @@ REGISTRY: list[dict[str, Any]] = [
         "key": "manifest",
         "kind": "output",
         "provider": "本系统",
-        "source": "datasets.snapshot 生成的数据资产清单",
+        "source": "datasource.datasets.snapshot 生成的数据资产清单",
         "endpoint": "本地生成",
         "frequency": "per update",
         "used_by": "数据集说明.md",
@@ -332,7 +364,8 @@ def _inspect(path: Path) -> dict[str, Any]:
         if isinstance(obj, list):
             info["rows"] = len(obj)
         elif isinstance(obj, dict):
-            info["rows"] = len(obj)
+            # JSON 对象没有“行数”语义，记录字段数，避免 manifest 把它误读成数据行
+            info["fields"] = len(obj)
             info["columns"] = list(obj.keys())[:20]
     return info
 
@@ -522,7 +555,7 @@ def _markdown(manifest: dict[str, Any]) -> str:
         "",
         "## 使用约定",
         "",
-        "1. 原始输入只读；需要更新时由 `fetch.py` / `backtest.py` 的抓取函数覆盖写入，并保留同一路径。",
+        "1. 原始输入只读；需要更新时由 `datasource/sources.py` / `datasource/panels.py` 的抓取函数覆盖写入，并保留同一路径。",
         "2. 派生数据（`sw_monthly_filled.csv`）由 `sw_monthly.csv` 线性插值补齐生成，可用 `run.py data --rebuild` 完全重建。",
         "3. 每次 `python -X utf8 invest_system/run.py update` 或运行回测脚本后，清单会自动刷新。",
         "4. `sha256` 用于确认文件是否变化；`modified_at` 是本地缓存写入时间，不等于数据截止日。",

@@ -14,12 +14,15 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parents[1]
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-import backtest as bt  # noqa: E402
-from common import ARCHIVE_REPORTS, DATA, load_config, now_str, write_json  # noqa: E402
+from engine import backtest as bt  # noqa: E402
+from core.config import load_config  # noqa: E402
+from core.html import table
+from core.io import now_str, write_json  # noqa: E402
+from core.paths import ARCHIVE_REPORTS, DATA  # noqa: E402
 
 OUTPUT = ARCHIVE_REPORTS / "机构化尽调报告.html"
 RESULT_JSON = DATA / "diagnostics_results.json"
@@ -40,19 +43,6 @@ def metrics_row(name, s):
         "calmar": m["calmar"],
         "vcalmar": v["calmar"],
     }
-
-
-def table(rows, headers):
-    body = "".join(
-        "<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows
-    )
-    return (
-        "<table><thead><tr>"
-        + "".join(f"<th>{h}</th>" for h in headers)
-        + "</tr></thead><tbody>" + body + "</tbody></table>"
-    )
-
-
 def attribution(y: pd.Series, factors: pd.DataFrame) -> dict:
     d = pd.concat([y.rename("y"), factors], axis=1).dropna()
     if len(d) < 24:
@@ -211,38 +201,38 @@ th:first-child,td:first-child{{text-align:left}} th{{background:#f7f2e8;color:#6
 <h2>1. 收益归因（月度多因子回归）</h2>
 <div class="panel">
 <p class="note">alpha {pct(attr.get('alpha',0),2)}/年（t={attr.get('alpha_t',0):.2f}），R² {attr.get('r2',0):.2f}，样本 {attr.get('n',0)} 个月。沪深300 与红利低波相关性高，系数解释需谨慎。</p>
-{table(rows_attr, ["因子", "beta", "t"])}
+{table(["因子", "beta", "t"], rows_attr)}
 <p class="note">beta 是策略对因子的暴露，不是收益贡献；若 alpha t 值低于 2，不能声称有稳定超额。</p>
 </div>
 
 <h2>2. 参数敏感性</h2>
-<div class="panel">{table(rows_sens, ["参数", "年化", "最大回撤", "Sharpe", "Calmar", "验证期 Calmar"])}
+<div class="panel">{table(["参数", "年化", "最大回撤", "Sharpe", "Calmar", "验证期 Calmar"], rows_sens)}
 <p class="note">单因素扰动，其他参数不变。看结果是否集中在窄区间；若某一参数一改就大幅恶化，说明结论依赖特定取值。黄金 3%/5% 的样本内增益主要来自 2016-2026 长牛（2016 年前用货币收益代理），不作为加仓依据。</p></div>
 
 <h2>3. 压力测试</h2>
-<div class="panel">{table(stress_rows, ["区间", "策略收益", "策略回撤", "60/35/5收益", "60/35/5回撤", "沪深300收益", "沪深300回撤"])}
+<div class="panel">{table(["区间", "策略收益", "策略回撤", "60/35/5收益", "60/35/5回撤", "沪深300收益", "沪深300回撤"], stress_rows)}
 <p class="note">区间最大回撤从区间起点净值 1.0 起算，不含区间前高；当区间末就是最低点时，区间收益与最大回撤相同，2018 年因首月反弹所以回撤大于区间收益。</p></div>
 
 <h2>4. 成本敏感性</h2>
-<div class="panel">{table(cost_rows, ["假设", "毛收益", "估算净收益", "成本拖累"])}
+<div class="panel">{table(["假设", "毛收益", "估算净收益", "成本拖累"], cost_rows)}
 <p class="note">额外成本 = 年换手 × 单边成本差；未计税费、申赎费、QDII 溢价和冲击成本。</p></div>
 
 <h2>5. 监控面板</h2>
 <div class="panel">
 <p class="note">最近 36 个月滚动 Sharpe：当前 {roll_sharpe.iloc[-1]:.2f}，区间 {roll_sharpe.min():.2f} ~ {roll_sharpe.max():.2f}；当前回撤 {pct(cur_dd)}。</p>
 <p class="note">因子相关性（全期）：</p>
-{table([[c] + [f"{corr.loc[c, x]:.2f}" for x in corr.columns] for c in corr.index], ["", *corr.columns])}
+{table(["", *corr.columns], [[c] + [f"{corr.loc[c, x]:.2f}" for x in corr.columns] for c in corr.index])}
 </div>
 
 <h2>6. 税费与执行口径</h2>
 <div class="panel">
-{table([
+{table(["资产", "税费/成本", "执行建议"], [
 ["A股 ETF", "免印花税；个人分红免所得税；佣金约万0.5-1；持有费已按0.5%/年扣", "场内优先"],
 ["场外基金", "申购费打折后约0.1-0.15%；赎回费7天内1.5%、7天-1年约0.5%", "持有满7天，优先C类短持"],
 ["QDII", "溢价、限购、赎回费；持有费按0.8%/年扣", "溢价>3%暂停"],
 ["黄金/豆粕 ETF", "当前不持有；若启用，持有费0.5%/年，豆粕主力连续含展期损益", "不启用"],
 ["未计", "冲击成本、买卖价差、红利税差异、大额赎回限制", "实际成本略高于回测"],
-], ["资产", "税费/成本", "执行建议"])}
+])}
 <p class="note">回测已扣持有费和单边0.1%交易成本；上表是实盘还需要注意的税费细节。成本敏感性显示单边0.4%时年化拖累约0.17%，不改变结论，但低费率份额仍有价值。</p>
 </div>
 

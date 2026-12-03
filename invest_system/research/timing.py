@@ -28,18 +28,22 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parents[1]
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-import backtest as bt  # noqa: E402
-import fetch  # noqa: E402
-import stress_2007 as stress  # noqa: E402
-from common import DATA, load_config, now_str, write_json  # noqa: E402
+from engine import backtest as bt  # noqa: E402
+from datasource import sources as fetch  # noqa: E402
+from research import stress  # noqa: E402
+from core.config import load_config  # noqa: E402
+from core.html import md_table
+from core.io import now_str, write_json  # noqa: E402
+from core.paths import DATA  # noqa: E402
+from core.paths import DOCS
 
 FILLED_SW = DATA / "sw_monthly_filled.csv"
 OUT_JSON = DATA / "timing_research_results.json"
-OUT_MD = BASE.parent / "文档" / "择时研究报告.md"
+OUT_MD = DOCS / "择时研究报告.md"
 
 START = "2011-03-31"
 LONG_START = "2007-03-31"
@@ -432,14 +436,6 @@ def pct(x: float, d: int = 2) -> str:
 
 def num(x: float, d: int = 2) -> str:
     return f"{x:.{d}f}"
-
-
-def md_table(headers: list[str], rows: list[list[str]]) -> str:
-    out = ["| " + " | ".join(headers) + " |", "|" + "|".join(["---"] * len(headers)) + "|"]
-    out += ["| " + " | ".join(str(c) for c in r) + " |" for r in rows]
-    return "\n".join(out)
-
-
 def build_report(results: dict, config: dict) -> str:
     main = results["main"]["2011-2026"]
     long = results["long"]["2007-2026"]

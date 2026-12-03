@@ -19,20 +19,20 @@ th:first-child,td:first-child{text-align:left} th{background:#f7f2e8;color:#6b63
 <div><span>年化</span><b>6.5%</b></div>
 <div><span>最大回撤</span><b>-13.5%</b></div>
 <div><span>Sharpe</span><b>0.47</b></div>
-<div><span>Calmar</span><b>0.48</b></div>
-<div><span>年换手</span><b>48%</b></div>
+<div><span>Calmar</span><b>0.49</b></div>
+<div><span>年换手</span><b>46%</b></div>
 <div><span>当前回撤</span><b>-5.0%</b></div>
 </div>
 
 <h2>1. 收益归因（月度多因子回归）</h2>
 <div class="panel">
-<p class="note">alpha 1.45%/年（t=1.94），R² 0.98，样本 182 个月。沪深300 与红利低波相关性高，系数解释需谨慎。</p>
-<table><thead><tr><th>因子</th><th>beta</th><th>t</th></tr></thead><tbody><tr><td>沪深300</td><td>0.14</td><td>13.97</td></tr><tr><td>红利低波</td><td>0.28</td><td>31.30</td></tr><tr><td>有色金属</td><td>0.06</td><td>14.31</td></tr><tr><td>医药生物</td><td>0.02</td><td>3.80</td></tr><tr><td>食品饮料</td><td>0.03</td><td>4.40</td></tr><tr><td>标普500</td><td>0.04</td><td>6.16</td></tr><tr><td>短债</td><td>-0.13</td><td>-0.52</td></tr></tbody></table>
+<p class="note">alpha 1.53%/年（t=2.02），R² 0.98，样本 182 个月。沪深300 与红利低波相关性高，系数解释需谨慎。</p>
+<table><thead><tr><th>因子</th><th>beta</th><th>t</th></tr></thead><tbody><tr><td>沪深300</td><td>0.14</td><td>14.26</td></tr><tr><td>红利低波</td><td>0.28</td><td>30.92</td></tr><tr><td>有色金属</td><td>0.06</td><td>13.99</td></tr><tr><td>医药生物</td><td>0.02</td><td>3.30</td></tr><tr><td>食品饮料</td><td>0.03</td><td>4.37</td></tr><tr><td>标普500</td><td>0.04</td><td>5.78</td></tr><tr><td>短债</td><td>-0.13</td><td>-0.51</td></tr></tbody></table>
 <p class="note">beta 是策略对因子的暴露，不是收益贡献；若 alpha t 值低于 2，不能声称有稳定超额。</p>
 </div>
 
 <h2>2. 参数敏感性</h2>
-<div class="panel"><table><thead><tr><th>参数</th><th>年化</th><th>最大回撤</th><th>Sharpe</th><th>Calmar</th><th>验证期 Calmar</th></tr></thead><tbody><tr><td>ERP仓位×0.9</td><td>6.2%</td><td>-11.8%</td><td>0.48</td><td>0.52</td><td>0.72</td></tr><tr><td>ERP仓位×1.0</td><td>6.5%</td><td>-13.5%</td><td>0.47</td><td>0.48</td><td>0.68</td></tr><tr><td>ERP仓位×1.1</td><td>6.8%</td><td>-15.4%</td><td>0.46</td><td>0.44</td><td>0.64</td></tr><tr><td>红利22%</td><td>6.4%</td><td>-13.9%</td><td>0.45</td><td>0.46</td><td>0.68</td></tr><tr><td>红利26%</td><td>6.5%</td><td>-13.5%</td><td>0.47</td><td>0.48</td><td>0.68</td></tr><tr><td>红利30%</td><td>6.5%</td><td>-13.5%</td><td>0.47</td><td>0.48</td><td>0.68</td></tr><tr><td>黄金0%</td><td>6.5%</td><td>-13.5%</td><td>0.47</td><td>0.48</td><td>0.68</td></tr><tr><td>黄金3%</td><td>6.7%</td><td>-13.5%</td><td>0.48</td><td>0.49</td><td>0.71</td></tr><tr><td>黄金5%</td><td>6.8%</td><td>-13.5%</td><td>0.49</td><td>0.50</td><td>0.74</td></tr></tbody></table>
+<div class="panel"><table><thead><tr><th>参数</th><th>年化</th><th>最大回撤</th><th>Sharpe</th><th>Calmar</th><th>验证期 Calmar</th></tr></thead><tbody><tr><td>ERP仓位×0.9</td><td>6.2%</td><td>-11.8%</td><td>0.48</td><td>0.53</td><td>0.72</td></tr><tr><td>ERP仓位×1.0</td><td>6.5%</td><td>-13.5%</td><td>0.47</td><td>0.49</td><td>0.68</td></tr><tr><td>ERP仓位×1.1</td><td>6.9%</td><td>-15.2%</td><td>0.46</td><td>0.45</td><td>0.64</td></tr><tr><td>红利22%</td><td>6.4%</td><td>-14.0%</td><td>0.46</td><td>0.46</td><td>0.68</td></tr><tr><td>红利26%</td><td>6.5%</td><td>-13.5%</td><td>0.47</td><td>0.49</td><td>0.68</td></tr><tr><td>红利30%</td><td>6.5%</td><td>-13.2%</td><td>0.47</td><td>0.49</td><td>0.68</td></tr><tr><td>黄金0%</td><td>6.5%</td><td>-13.5%</td><td>0.47</td><td>0.49</td><td>0.68</td></tr><tr><td>黄金3%</td><td>6.7%</td><td>-13.5%</td><td>0.49</td><td>0.50</td><td>0.71</td></tr><tr><td>黄金5%</td><td>6.8%</td><td>-13.5%</td><td>0.49</td><td>0.51</td><td>0.74</td></tr></tbody></table>
 <p class="note">单因素扰动，其他参数不变。看结果是否集中在窄区间；若某一参数一改就大幅恶化，说明结论依赖特定取值。黄金 3%/5% 的样本内增益主要来自 2016-2026 长牛（2016 年前用货币收益代理），不作为加仓依据。</p></div>
 
 <h2>3. 压力测试</h2>
@@ -40,12 +40,12 @@ th:first-child,td:first-child{text-align:left} th{background:#f7f2e8;color:#6b63
 <p class="note">区间最大回撤从区间起点净值 1.0 起算，不含区间前高；当区间末就是最低点时，区间收益与最大回撤相同，2018 年因首月反弹所以回撤大于区间收益。</p></div>
 
 <h2>4. 成本敏感性</h2>
-<div class="panel"><table><thead><tr><th>假设</th><th>毛收益</th><th>估算净收益</th><th>成本拖累</th></tr></thead><tbody><tr><td>单边 0.1%</td><td>6.9%</td><td>6.5%</td><td>0.00%</td></tr><tr><td>单边 0.2%</td><td>6.9%</td><td>6.4%</td><td>0.05%</td></tr><tr><td>单边 0.3%</td><td>6.9%</td><td>6.4%</td><td>0.10%</td></tr><tr><td>单边 0.4%</td><td>6.9%</td><td>6.3%</td><td>0.14%</td></tr></tbody></table>
+<div class="panel"><table><thead><tr><th>假设</th><th>毛收益</th><th>估算净收益</th><th>成本拖累</th></tr></thead><tbody><tr><td>单边 0.1%</td><td>7.0%</td><td>6.5%</td><td>0.00%</td></tr><tr><td>单边 0.2%</td><td>7.0%</td><td>6.5%</td><td>0.05%</td></tr><tr><td>单边 0.3%</td><td>7.0%</td><td>6.5%</td><td>0.09%</td></tr><tr><td>单边 0.4%</td><td>7.0%</td><td>6.4%</td><td>0.14%</td></tr></tbody></table>
 <p class="note">额外成本 = 年换手 × 单边成本差；未计税费、申赎费、QDII 溢价和冲击成本。</p></div>
 
 <h2>5. 监控面板</h2>
 <div class="panel">
-<p class="note">最近 36 个月滚动 Sharpe：当前 0.45，区间 -0.23 ~ 1.27；当前回撤 -5.0%。</p>
+<p class="note">最近 36 个月滚动 Sharpe：当前 0.45，区间 -0.21 ~ 1.27；当前回撤 -5.0%。</p>
 <p class="note">因子相关性（全期）：</p>
 <table><thead><tr><th></th><th>沪深300</th><th>红利低波</th><th>有色金属</th><th>医药生物</th><th>食品饮料</th><th>标普500</th><th>短债</th></tr></thead><tbody><tr><td>沪深300</td><td>1.00</td><td>0.81</td><td>0.68</td><td>0.65</td><td>0.68</td><td>0.32</td><td>-0.02</td></tr><tr><td>红利低波</td><td>0.81</td><td>1.00</td><td>0.51</td><td>0.53</td><td>0.61</td><td>0.23</td><td>0.03</td></tr><tr><td>有色金属</td><td>0.68</td><td>0.51</td><td>1.00</td><td>0.55</td><td>0.44</td><td>0.31</td><td>-0.05</td></tr><tr><td>医药生物</td><td>0.65</td><td>0.53</td><td>0.55</td><td>1.00</td><td>0.69</td><td>0.22</td><td>-0.03</td></tr><tr><td>食品饮料</td><td>0.68</td><td>0.61</td><td>0.44</td><td>0.69</td><td>1.00</td><td>0.16</td><td>-0.11</td></tr><tr><td>标普500</td><td>0.32</td><td>0.23</td><td>0.31</td><td>0.22</td><td>0.16</td><td>1.00</td><td>-0.02</td></tr><tr><td>短债</td><td>-0.02</td><td>0.03</td><td>-0.05</td><td>-0.03</td><td>-0.11</td><td>-0.02</td><td>1.00</td></tr></tbody></table>
 </div>
@@ -69,6 +69,6 @@ th:first-child,td:first-child{text-align:left} th{background:#f7f2e8;color:#6b63
 
 <h2>8. 结论与局限</h2>
 <div class="panel"><p class="note">
-本报告补上了机构尽调最常问的四项：归因、敏感性、压力、成本，并补充了税费口径和治理清单。结论是：策略参数不敏感、压力测试表现好，但 alpha 不显著（t=1.94），本质是 β+因子配置。2026-12 落地 v3.2：去掉黄金/豆粕，权益硬边界 0%-70%，防御 37%，价值桶医药+食品各半；全样本年化 6.5%、最大回撤 -13.5%、Calmar 0.48、Sharpe 0.47，验证期年化 6.6%、回撤 -9.7%。黄金的收益贡献主要来自 2016-2026 牛市，2016 年前又用货币收益代理，存在数据窥视；去掉后不再依赖单一资产行情。风险平价（1/σ）变体样本外验证未通过（Calmar 0.37、回撤扩大到 -17.97%），不采用。仍未解决的是样本长度（2011-2026，单一市场）、黄金/海外早期数据替代、豆粕主力连续展期偏差（仅对照用），以及个人级治理（无独立风控）。这些是数据与方法局限，不是规则本身的问题。
+本报告补上了机构尽调最常问的四项：归因、敏感性、压力、成本，并补充了税费口径和治理清单。结论是：策略参数不敏感、压力测试表现好，但 alpha 不显著（t=2.02），本质是 β+因子配置。2026-12 落地 v3.2：去掉黄金/豆粕，权益硬边界 0%-70%，防御 37%，价值桶医药+食品各半；全样本年化 6.5%、最大回撤 -13.5%、Calmar 0.49、Sharpe 0.47，验证期年化 6.6%、回撤 -9.7%。黄金的收益贡献主要来自 2016-2026 牛市，2016 年前又用货币收益代理，存在数据窥视；去掉后不再依赖单一资产行情。风险平价（1/σ）变体样本外验证未通过（Calmar 0.37、回撤扩大到 -17.97%），不采用。仍未解决的是样本长度（2011-2026，单一市场）、黄金/海外早期数据替代、豆粕主力连续展期偏差（仅对照用），以及个人级治理（无独立风控）。这些是数据与方法局限，不是规则本身的问题。
 </p></div>
 </div></body></html>

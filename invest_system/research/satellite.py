@@ -23,13 +23,17 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parents[1]
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-import backtest as bt  # noqa: E402
+from engine import backtest as bt  # noqa: E402
 import model  # noqa: E402
-from common import DATA, band_lookup, load_config  # noqa: E402
+from research import common as rc  # noqa: E402
+from core.config import load_config  # noqa: E402
+from core.format import band_lookup  # noqa: E402
+from core.paths import DATA  # noqa: E402
+from core.io import now_str  # noqa: E402
 
 # 使用已补齐的申万月度数据；原 sw_monthly.csv 保留不动
 FILLED_SW = DATA / "sw_monthly_filled.csv"
@@ -51,15 +55,6 @@ NAME_BUCKET = {
     "overseas": "海外",
     "defensive": "短债/货币",
 }
-
-
-def _last_on_or_before(s: pd.Series, d: pd.Timestamp):
-    s = s[s.index <= d]
-    if s.empty:
-        return None
-    return float(s.iloc[-1])
-
-
 def research_params(config: dict) -> dict:
     p = dict((config.get("research") or {}).get("satellite") or {})
     return {
@@ -71,80 +66,8 @@ def research_params(config: dict) -> dict:
         "broad_base": float(p.get("broad_base", BROAD_BASE)),
         "dividend_base": float(p.get("dividend_base", DIVIDEND_BASE)),
     }
-
-
-def industry_state(g: pd.DataFrame, t: pd.Timestamp, config: dict) -> dict | None:
-    """单个行业在 t 时点的估值分位、盈利趋势。"""
-    g = g.sort_values("date")
-    g = g[g["date"] <= t]
-    if len(g) < 36:
-        return None
-    g = g.tail(120)
-    last = g.iloc[-1]
-    pe, pb, close = float(last["pe"]), float(last["pb"]), float(last["close"])
-    if pe <= 0 or pb <= 0 or close <= 0:
-        return None
-    code = str(last["code"])
-    cyclical = model.is_cyclical(code, config)
-    pct_series = pd.to_numeric(g["pb" if cyclical else "pe"], errors="coerce").dropna()
-    if len(pct_series) < 36:
-        return None
-    cur = pb if cyclical else pe
-    val_pct = float((pct_series <= cur).mean() * 100)
-
-    gg = g.copy()
-    gg["E"] = pd.to_numeric(gg["close"], errors="coerce") / pd.to_numeric(gg["pe"], errors="coerce")
-    gg["ROE"] = pd.to_numeric(gg["pb"], errors="coerce") / pd.to_numeric(gg["pe"], errors="coerce")
-    E = gg.set_index("date")["E"].replace([np.inf, -np.inf], np.nan).dropna()
-    if len(E) < 37 or E.iloc[-1] <= 0:
-        return None
-    et = float(E.iloc[-1])
-
-    def growth(months: int):
-        e0 = _last_on_or_before(E, t - pd.DateOffset(months=months))
-        return (et / e0 - 1) if e0 and e0 > 0 else None
-
-    roe_recent = (
-        gg.set_index("date")["ROE"].replace([np.inf, -np.inf], np.nan).dropna().tail(36)
-    )
-    roe3 = float(roe_recent.mean()) if len(roe_recent) >= 24 else None
-    return {
-        "code": code,
-        "name": model.name_overrides(config).get(code, str(last["name"])),
-        "ref": f"sw:{code}",
-        "val_pct": val_pct,
-        "cyclical": cyclical,
-        "e12": growth(12),
-        "e24": growth(24),
-        "e36": growth(36),
-        "roe3": roe3,
-    }
-
-
-def exclusion_reason(s: dict) -> str | None:
-    """盈利持续下修/结构性衰退只作为排除条件，不作为加分项。"""
-    reasons = []
-    e12, e24, e36, roe3 = s["e12"], s["e24"], s["e36"], s["roe3"]
-    if e12 is not None and e24 is not None and e12 < -0.10 and e24 < -0.05:
-        reasons.append("盈利持续下修")
-    if e36 is not None and e36 < -0.10:
-        reasons.append("3年盈利萎缩")
-    if roe3 is not None and roe3 < 0.04 and (e36 is None or e36 < 0):
-        reasons.append("ROE代理偏低")
-    return "；".join(reasons) if reasons else None
-
-
-def all_states(panels: dict, t: pd.Timestamp, config: dict) -> list[dict]:
-    out = []
-    for _, g in panels["sw"].groupby("code"):
-        st = industry_state(g, t, config)
-        if st is not None:
-            out.append(st)
-    return out
-
-
 def select(panels: dict, t: pd.Timestamp, config: dict, mode: str, gate_pct: float = GATE_PCT) -> tuple[list[dict], list[dict]]:
-    states = all_states(panels, t, config)
+    states = rc.all_states(panels, t, config)
     if mode == "valuation":
         cand = list(states)
     elif mode == "gate":
@@ -152,29 +75,13 @@ def select(panels: dict, t: pd.Timestamp, config: dict, mode: str, gate_pct: flo
     elif mode == "gate_ex":
         cand = [
             s for s in states
-            if s["val_pct"] <= gate_pct and exclusion_reason(s) is None
+            if s["val_pct"] <= gate_pct and rc.exclusion_reason(s) is None
         ]
     else:
         raise ValueError(f"未知规则：{mode}")
     # 排序只用估值分位和代码，盈利信息不参与加分，只参与排除
     cand.sort(key=lambda s: (s["val_pct"], s["code"]))
     return cand[:2], states
-
-
-def erp_at(panels: dict, t: pd.Timestamp) -> float:
-    cs = panels["cs"]["000300"]
-    sub = cs[cs["date"] <= t].dropna(subset=["pe"])
-    if sub.empty:
-        raise ValueError(f"{t.date()} 缺少沪深300 PE，无法计算 ERP")
-    pe = float(pd.to_numeric(sub.iloc[-1]["pe"], errors="coerce"))
-    tr = panels["treasury"]
-    trs = tr[tr["date"] <= t].dropna(subset=["cn10y"])
-    if trs.empty:
-        raise ValueError(f"{t.date()} 缺少 10Y 国债收益率，无法计算 ERP")
-    y10 = float(trs.iloc[-1]["cn10y"])
-    return model.erp_value(pe, y10)
-
-
 def target_weights(
     panels: dict,
     config: dict,
@@ -187,7 +94,7 @@ def target_weights(
     broad_base: float = BROAD_BASE,
     dividend_base: float = DIVIDEND_BASE,
 ):
-    erp = erp_at(panels, t)
+    erp = rc.erp_at(panels, t)
     equity = float(band_lookup(erp, config["rules"]["erp_bands"])[1])
     equity = min(equity, float(config["rules"].get("max_equity", 0.70)))
 
@@ -229,114 +136,22 @@ def target_weights(
         "states": states,
     }
     return w, info
-
-
-def quarter_dates(panels: dict, start: str = START) -> list[pd.Timestamp]:
-    return [
-        d for d in panels["ret"].index
-        if d >= pd.Timestamp(start) and d.month in (3, 6, 9, 12)
-    ]
-
-
-def run_schedule(schedule: dict[pd.Timestamp, dict], panels: dict, fee: bool = True):
-    """按季度目标权重运行；与 bt.run_weights 的费用/换手口径一致。"""
-    ret = panels["ret"]
-    qs = sorted(schedule)
-    vals, idx, logs, turnover = [], [], [], []
-    cur = {"defensive": 1.0}
-    for qi, t in enumerate(qs):
-        tgt = schedule[t]
-        to = sum(abs(tgt.get(k, 0) - cur.get(k, 0)) for k in set(tgt) | set(cur))
-        turnover.append(to)
-        logs.append({"date": t, "weights": dict(tgt), "turnover": to})
-        cur = dict(tgt)
-        nxt = qs[qi + 1] if qi + 1 < len(qs) else ret.index.max() + pd.offsets.MonthEnd(1)
-        months = [d for d in ret.index if d > t and d <= nxt]
-        for mi, m in enumerate(months):
-            r = sum(w * float(ret.loc[m, k]) for k, w in cur.items() if k in ret.columns)
-            if fee:
-                r -= sum(w * bt.fee_rate(k) / 12.0 for k, w in cur.items() if k in ret.columns)
-                if mi == 0:
-                    r -= 0.001 * to
-            vals.append(r)
-            idx.append(m)
-            den = 1 + r
-            if den:
-                cur = {
-                    k: w * (1 + float(ret.loc[m, k])) / den
-                    for k, w in cur.items() if k in ret.columns
-                }
-    return pd.Series(vals, index=pd.DatetimeIndex(idx)).sort_index(), logs, turnover
-
-
-def _period_return(series: pd.Series, start, end) -> float:
-    ms = [d for d in series.index if d > pd.Timestamp(start) and d <= pd.Timestamp(end)]
-    return float(np.prod([1 + float(series.loc[d]) for d in ms]) - 1)
-
-
-def qstats(series: pd.Series, bench: pd.Series, rows: list[dict], label: str) -> dict:
-    qs = [_period_return(series, r["date"], r["end"]) for r in rows]
-    qb = [_period_return(bench, r["date"], r["end"]) for r in rows]
-    ex = np.array(qs) - np.array(qb)
-    te = float(np.std(ex, ddof=1) * np.sqrt(4)) if len(ex) > 2 else None
-    m = bt.metrics(series)
-    total = float(np.prod(1 + series) - 1)
-    btotal = float(np.prod(1 + bench) - 1)
-    ys = (1 + series).groupby(series.index.year).prod() - 1
-    yb = (1 + bench).groupby(bench.index.year).prod() - 1
-    ywin = int(sum(1 for y in ys.index if y in yb.index and ys[y] > yb[y]))
-    cum = 1.0
-    qrows = []
-    for r, a, b in zip(rows, qs, qb):
-        cum *= (1 + a) / (1 + b)
-        qrows.append(
-            {
-                "date": r["date"],
-                "end": r["end"],
-                "strategy": float(a),
-                "benchmark": float(b),
-                "excess": float(a - b),
-                "cum_excess": float(cum - 1),
-            }
-        )
-    return {
-        "label": label,
-        "total": total,
-        "cagr": float(m["cagr"]),
-        "vol": float(m["vol"]),
-        "sharpe": float(m["sharpe"]),
-        "mdd": float(m["max_drawdown"]),
-        "calmar": float(m["calmar"]),
-        "excess_total": float((1 + total) / (1 + btotal) - 1),
-        "excess_cagr": float(m["cagr"] - bt.metrics(bench)["cagr"]),
-        "win": int((ex > 0).sum()),
-        "n": len(ex),
-        "win_rate": float((ex > 0).mean()),
-        "te": te,
-        "ir": float(np.mean(ex) * 4 / te) if te and te > 0 else None,
-        "year_win": ywin,
-        "year_n": int(len(ys)),
-        "yearly": {str(y): float(ys[y]) for y in ys.index},
-        "quarters": qrows,
-    }
-
-
 def run_rule_arm(panels: dict, config: dict, mode: str, label: str, bench, rows):
     p = research_params(config)
-    qs = quarter_dates(panels, p["start"])
+    qs = rc.quarter_dates(panels, p["start"])
     params = {k: p[k] for k in ("sat_total", "sat_single", "gate_pct", "overseas", "broad_base", "dividend_base")}
     schedule, meta = {}, {}
     for t in qs:
         w, info = target_weights(panels, config, t, mode, **params)
         schedule[t] = w
         meta[t] = info
-    series, logs, turnover = run_schedule(schedule, panels)
-    st = qstats(series, bench, rows, label)
+    series, logs, turnover = rc.run_schedule(schedule, panels, bt.fee_rate)
+    st = rc.qstats(series, bench, rows, label)
     st["avg_sat"] = float(
         np.mean([sum(v for k, v in w.items() if k.startswith("sw:")) for w in schedule.values()])
     )
     st["avg_equity"] = float(np.mean([m["equity"] for m in meta.values()]))
-    st["turnover"] = float(np.mean(turnover))
+    st["turnover"] = float(np.mean([x[1] for x in turnover])) if turnover else 0.0
     st["holdings"] = [
         {
             "date": t.strftime("%Y-%m-%d"),
@@ -409,7 +224,7 @@ def contribution_analysis(panels: dict, config: dict):
     counter = {}
     for tag, fn in (("to_defensive", _to_def), ("to_core", _to_core)):
         sched = {t: fn(dict(w)) for t, w in base_schedule.items()}
-        s, _, _ = run_schedule(sched, panels)
+        s, _, _ = rc.run_schedule(sched, panels, bt.fee_rate)
         m = bt.metrics(s)
         counter[tag] = {k: float(v) for k, v in m.items()}
 
@@ -440,7 +255,7 @@ def main() -> None:
     p = research_params(config)
     panels = bt.build_panels(sw_file=FILLED_SW)
     ret = panels["ret"]
-    qs = quarter_dates(panels, p["start"])
+    qs = rc.quarter_dates(panels, p["start"])
     rows = []
     for i, t in enumerate(qs):
         nxt = qs[i + 1] if i + 1 < len(qs) else ret.index.max()
@@ -465,7 +280,7 @@ def main() -> None:
         cur_cfg, panels, start=p["start"], fee=True, cache={}, wcache={}, tag="current"
     )
     cur_s = cur_s.sort_index()
-    current = qstats(cur_s, bench_series, rows, "现有 ERP 动态策略")
+    current = rc.qstats(cur_s, bench_series, rows, "现有 ERP 动态策略")
     current["avg_sat"] = float(
         np.mean([
             sum(v for k, v in log["weights"].items() if k.startswith("sw:"))
@@ -483,13 +298,13 @@ def main() -> None:
     excluded, reasons = Counter(), Counter()
     gate_counts, after_counts = [], []
     for t in qs:
-        states = all_states(panels, t, config)
+        states = rc.all_states(panels, t, config)
         gate = [s for s in states if s["val_pct"] <= p["gate_pct"]]
-        after = [s for s in gate if exclusion_reason(s) is None]
+        after = [s for s in gate if rc.exclusion_reason(s) is None]
         gate_counts.append(len(gate))
         after_counts.append(len(after))
         for s in gate:
-            r = exclusion_reason(s)
+            r = rc.exclusion_reason(s)
             if r:
                 excluded[s["name"]] += 1
                 for one in r.split("；"):
@@ -497,7 +312,7 @@ def main() -> None:
     exclusion = {
         "top_excluded": excluded.most_common(15),
         "reasons": [{"reason": k, "count": int(v)} for k, v in reasons.most_common()],
-        "avg_industries": float(np.mean([len(all_states(panels, t, config)) for t in qs])),
+        "avg_industries": float(np.mean([len(rc.all_states(panels, t, config)) for t in qs])),
         "avg_gate": float(np.mean(gate_counts)),
         "avg_after_exclusion": float(np.mean(after_counts)),
     }
@@ -507,6 +322,7 @@ def main() -> None:
     out = {
         "schema_version": model.SCHEMA_VERSION,
         "config_version": str(config.get("meta", {}).get("version", "unknown")),
+        "generated_at": now_str(),
         "data_as_of": str(ret.index.max().date()),
         "meta": {
             "start": rows[0]["date"],

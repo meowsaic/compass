@@ -24,11 +24,14 @@ BASE = Path(__file__).resolve().parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from common import DATA, load_config, read_json  # noqa: E402
-import datasets  # noqa: E402
-import fetch  # noqa: E402
+from core.config import load_config  # noqa: E402
+from core.io import read_json  # noqa: E402
+from core.paths import DATA  # noqa: E402
+from datasource import datasets  # noqa: E402
+from datasource import sources as fetch  # noqa: E402
 import model  # noqa: E402
-import report  # noqa: E402
+from render import dashboard as report  # noqa: E402
+from render import markdown  # noqa: E402
 
 
 def cmd_update(args: argparse.Namespace) -> None:
@@ -36,10 +39,11 @@ def cmd_update(args: argparse.Namespace) -> None:
     raw = fetch.build_raw(config)
     analysis = model.build_analysis(raw, config)
     path = report.generate(analysis, config)
-    md = report.generate_markdown(analysis, config)
+    md = markdown.generate_markdown(analysis, config)
     print_summary(analysis)
     print(f"\n仪表盘已生成：{path}")
     print(f"框架文档已生成：{md}")
+    datasets.rebuild_filled()
     datasets.snapshot()
 
 
@@ -55,7 +59,7 @@ def cmd_report(args: argparse.Namespace) -> None:
     if not analysis:
         raise SystemExit("没有缓存分析结果，请先运行：python invest_system/run.py update")
     path = report.generate(analysis, config)
-    md = report.generate_markdown(analysis, config)
+    md = markdown.generate_markdown(analysis, config)
     print(f"仪表盘已重绘：{path}")
     print(f"框架文档已重写：{md}")
 
@@ -70,36 +74,30 @@ def cmd_check(args: argparse.Namespace) -> None:
 
 
 def cmd_backtest(args: argparse.Namespace) -> None:
-    import backtest
+    from engine import backtest
 
     backtest.main()
 
 
 def cmd_validation(args: argparse.Namespace) -> None:
-    import diagnostics
-    import long_backtest
-    import stress_2007
+    from research import diagnostics, long_window, stress
 
-    long_backtest.main()
-    stress_2007.main()
+    long_window.main()
+    stress.main()
     diagnostics.main()
 
 
 def cmd_research(args: argparse.Namespace) -> None:
-    import cost_comparison
-    import satellite_rules
-    import theme_erp_strategy
-    import timing_research
+    from research import cost, satellite, theme_erp, timing
 
-    theme_erp_strategy.main()
-    satellite_rules.main()
-    timing_research.main()
-    cost_comparison.main()
+    theme_erp.main()
+    satellite.main()
+    timing.main()
+    cost.main()
 
 
 def cmd_all(args: argparse.Namespace) -> None:
     cmd_update(args)
-    datasets.rebuild_filled()
     cmd_backtest(args)
     cmd_validation(args)
     cmd_research(args)

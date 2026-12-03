@@ -24,16 +24,18 @@ import akshare as ak
 import numpy as np
 import pandas as pd
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parents[1]
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-import backtest as bt  # noqa: E402
-import common  # noqa: E402
+from engine import backtest as bt  # noqa: E402
+from render.backtest_report import CSS, svg_drawdown, svg_lines  # noqa: E402
+from core.config import load_config  # noqa: E402
+from core.paths import ARCHIVE_REPORTS, DATA  # noqa: E402
 
-HTML_OUT = common.ARCHIVE_REPORTS / "长周期压力测试.html"
-JSON_OUT = BASE / "data" / "stress_2007_results.json"
-PE_CACHE = BASE / "data" / "csindex_long" / "000300_pe_lg.csv"
+HTML_OUT = ARCHIVE_REPORTS / "长周期压力测试.html"
+JSON_OUT = DATA / "stress_2007_results.json"
+PE_CACHE = DATA / "csindex_long" / "000300_pe_lg.csv"
 
 
 def _log(msg: str) -> None:
@@ -93,24 +95,11 @@ def nav_series(s: pd.Series, start: str, end: str) -> pd.Series:
 
 def pct(x: float, d: int = 1) -> str:
     return f"{x * 100:.{d}f}%"
-
-
-def table(headers: list[str], rows: list[list[str]], highlight: int | None = None) -> str:
-    out = ["<table><thead><tr>"]
-    out += [f"<th>{h}</th>" for h in headers]
-    out += ["</tr></thead><tbody>"]
-    for i, row in enumerate(rows):
-        cls = ' class="hl"' if highlight == i else ""
-        out.append(f"<tr{cls}>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>")
-    out.append("</tbody></table>")
-    return "".join(out)
-
-
 def main() -> None:
     _log("加载面板...")
     panels = bt.build_panels(patch_pe=False)
     pe = load_lg_pe()
-    cfg = common.load_config()
+    cfg = load_config()
 
     p_static, first_cs, filled_static = patch_panels(panels, pe, "static_pe")
     p_roll, _, filled_roll = patch_panels(panels, pe, "rolling_pe")
@@ -191,17 +180,17 @@ def main() -> None:
         ])
 
     # 图
-    chart_cycle = bt.svg_lines({
+    chart_cycle = svg_lines({
         "v3.2 扩展": nav_series(s_ext, "2007-04-01", "2010-12-31"),
         "60/35/5": nav_series(s_bench, "2007-04-01", "2010-12-31"),
         "沪深300": nav_series(s_300, "2007-04-01", "2010-12-31"),
     }, height=360)
-    chart_full = bt.svg_lines({
+    chart_full = svg_lines({
         "v3.2 扩展": nav_series(s_ext, "2007-04-01", "2026-11-30"),
         "主基线 2011 起": nav_series(s_base, "2011-05-01", "2026-11-30"),
         "60/35/5": nav_series(s_bench, "2007-04-01", "2026-11-30"),
     }, height=360)
-    dd_chart = bt.svg_drawdown(s_ext.loc["2007-04-01":"2009-12-31"], "v3.2 扩展")
+    dd_chart = svg_drawdown(s_ext.loc["2007-04-01":"2009-12-31"], "v3.2 扩展")
 
     main_rows = [
         ["v3.2 扩展", "2007-04 ~ 2026-11", pct(ext_m["cagr"], 2), pct(ext_m["max_drawdown"], 2),
@@ -270,7 +259,7 @@ def main() -> None:
     JSON_OUT.parent.mkdir(parents=True, exist_ok=True)
     JSON_OUT.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    css = bt.CSS
+    css = CSS
     html = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">

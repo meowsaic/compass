@@ -18,13 +18,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parents[1]
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-import backtest as bt  # noqa: E402
-import theme_erp_strategy as ts  # noqa: E402
-from common import DATA  # noqa: E402
+from engine import backtest as bt  # noqa: E402
+from research import common as rc  # noqa: E402
+from research import theme_erp as ts  # noqa: E402
+from core.paths import DATA  # noqa: E402
 
 START = "2011-03-31"
 
@@ -122,7 +123,7 @@ def main():
     p = ts.research_params(config)
     theme_params = {k: v for k, v in p.items() if k != "start"}
     panels = bt.build_panels()
-    qs = ts.quarter_dates(panels, p["start"])
+    qs = rc.quarter_dates(panels, p["start"])
     ret = panels["ret"]
     rows = []
     for i, t in enumerate(qs):

@@ -9,8 +9,7 @@ from typing import Any
 
 import pandas as pd
 
-from common import (
-    DATA,
+from core.io import (
     http_get,
     now_str,
     parse_tencent_quotes,
@@ -19,7 +18,8 @@ from common import (
     write_csv,
     write_json,
 )
-from validate import validate_raw
+from core.paths import DATA
+from datasource.validate import validate_raw
 
 SW_MONTHLY = DATA / "sw_monthly.csv"
 SW_DAILY = DATA / "sw_daily.csv"

@@ -1,46 +1,17 @@
 # -*- coding: utf-8 -*-
-"""投资罗盘：公共工具"""
+"""文件与网络 IO：唯一实现。"""
 from __future__ import annotations
 
 import json
-import math
-import re
 import time
-import warnings
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
-import numpy as np
 import requests
 
-warnings.filterwarnings("ignore")
-
-BASE = Path(__file__).resolve().parent
-DATA = BASE / "data"
-CONFIG_PATH = BASE / "config.json"
-OUTPUT_HTML = BASE.parent / "投资仪表盘.html"
-ARCHIVE_REPORTS = BASE.parent / "归档" / "旧报告"
-
-DATA.mkdir(parents=True, exist_ok=True)
-(DATA / "csindex").mkdir(parents=True, exist_ok=True)
-(DATA / "csindex_dy").mkdir(parents=True, exist_ok=True)
-ARCHIVE_REPORTS.mkdir(parents=True, exist_ok=True)
-
-UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-)
-
-
-def load_config() -> dict[str, Any]:
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        config = json.load(f)
-    from validate import validate_config
-
-    validate_config(config)
-    return config
+from core.paths import UA
 
 
 def read_json(path: Path, default: Any = None) -> Any:
@@ -146,55 +117,3 @@ def parse_tencent_quotes(text: str) -> dict[str, dict]:
             "limit_down": num(48),
         }
     return out
-
-
-def pct_rank(series: pd.Series, current: float | None) -> float | None:
-    if current is None or (isinstance(current, float) and math.isnan(current)):
-        return None
-    if isinstance(series, pd.Series):
-        s = pd.to_numeric(series, errors="coerce").to_numpy(dtype="float64")
-    else:
-        s = np.asarray(series, dtype="float64")
-    s = s[~np.isnan(s)]
-    if len(s) < 12:
-        return None
-    return round(float((s <= current).mean() * 100), 1)
-
-
-def safe_float(v: Any) -> float | None:
-    try:
-        if v is None or (isinstance(v, float) and math.isnan(v)):
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
-def band_lookup(score: float | None, bands: list) -> tuple:
-    if score is None:
-        return bands[-1]
-    for item in bands:
-        if score >= item[0]:
-            return item
-    return bands[-1]
-
-
-def fmt_money(x: float | None) -> str:
-    if x is None:
-        return "—"
-    x = float(x)
-    if abs(x) >= 1e8:
-        return f"{x/1e8:.2f}亿"
-    if abs(x) >= 1e4:
-        return f"{x/1e4:.1f}万"
-    return f"{x:,.0f}"
-
-
-def fmt_pct(x: float | None, digits: int = 1) -> str:
-    if x is None:
-        return "—"
-    return f"{x*100:.{digits}f}%"
-
-
-def slug_ref(ref: str) -> str:
-    return re.sub(r"[^A-Za-z0-9]+", "_", ref)

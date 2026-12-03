@@ -25,16 +25,19 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parents[1]
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-import backtest as bt  # noqa: E402
-import common  # noqa: E402
-import fetch  # noqa: E402
-import stress_2007 as stress  # noqa: E402
-from common import ARCHIVE_REPORTS, DATA, load_config, now_str  # noqa: E402
-from datasets import snapshot  # noqa: E402
+from engine import backtest as bt  # noqa: E402
+from render.backtest_report import CSS, svg_drawdown, svg_lines  # noqa: E402
+from datasource import sources as fetch  # noqa: E402
+from research import stress  # noqa: E402
+from core.config import load_config  # noqa: E402
+from core.html import md_table, table
+from core.io import now_str  # noqa: E402
+from core.paths import ARCHIVE_REPORTS, DATA  # noqa: E402
+from datasource.datasets import snapshot  # noqa: E402
 
 START = "2006-12-31"
 DESIGN_END = pd.Timestamp("2018-12-31")
@@ -64,27 +67,6 @@ def num(x: float | None, d: int = 2) -> str:
 def nav_series(s: pd.Series, start: str, end: str) -> pd.Series:
     x = s.loc[start:end]
     return (1 + x).cumprod()
-
-
-def table(headers: list[str], rows: list[list[str]], highlight: int | None = 0) -> str:
-    out = ["<table><thead><tr>"]
-    out += [f"<th>{h}</th>" for h in headers]
-    out += ["</tr></thead><tbody>"]
-    for i, row in enumerate(rows):
-        cls = ' class="hl"' if highlight is not None and i == highlight else ""
-        out.append(f"<tr{cls}>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>")
-    out.append("</tbody></table>")
-    return "".join(out)
-
-
-def md_table(headers: list[str], rows: list[list[str]], align: list[str] | None = None) -> str:
-    a = align or ["---"] * len(headers)
-    lines = ["| " + " | ".join(headers) + " |", "|" + "|".join(a) + "|"]
-    for row in rows:
-        lines.append("| " + " | ".join(str(c) for c in row) + " |")
-    return "\n".join(lines)
-
-
 def _load_panels(sw_file: Path | None = None) -> dict[str, Any]:
     """加载面板；默认用已补齐的申万月度数据，避免缺月导致收益序列中断。"""
     path = sw_file or (DATA / "sw_monthly_filled.csv")
@@ -218,7 +200,7 @@ def main() -> None:
     avg_turnover = total_turnover / max(len(turnover_log), 1)
 
     # 图表
-    chart_full = bt.svg_lines(
+    chart_full = svg_lines(
         {
             "v3.2 长周期": nav_series(s, "2007-01-01", "2026-11-30"),
             "60/35/5": nav_series(s_bench, "2007-01-01", "2026-11-30"),
@@ -226,7 +208,7 @@ def main() -> None:
         },
         height=400,
     )
-    chart_cycle = bt.svg_lines(
+    chart_cycle = svg_lines(
         {
             "v3.2 长周期": nav_series(s, "2007-01-01", "2010-12-31"),
             "60/35/5": nav_series(s_bench, "2007-01-01", "2010-12-31"),
@@ -234,7 +216,7 @@ def main() -> None:
         },
         height=340,
     )
-    dd_chart = bt.svg_drawdown(s, "v3.2 长周期", height=230)
+    dd_chart = svg_drawdown(s, "v3.2 长周期", height=230)
 
     main_rows = [
         ["v3.2 长周期", "2007-01 ~ 2026-11", pct(full["total_return"]),
@@ -307,7 +289,7 @@ def main() -> None:
     # ------------------------------------------------------------------
     # HTML 报告
     # ------------------------------------------------------------------
-    css = bt.CSS
+    css = CSS
     html = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">

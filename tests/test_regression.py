@@ -58,8 +58,7 @@ def test_erp_matches_latest_inputs() -> None:
 
 @pytest.fixture(scope="module")
 def panels() -> dict:
-    import fetch
-    import backtest
+    from engine import backtest
 
     sw_path = DATA / "sw_monthly.csv"
     if not sw_path.exists():
@@ -73,7 +72,7 @@ def panels() -> dict:
 
 
 def test_backtest_matches_baseline(panels: dict) -> None:
-    import backtest
+    from engine import backtest
 
     s, _, _ = backtest.run_weights(
         backtest.load_config(), panels, start="2011-03-31", cache={}, wcache={}, tag="regression"
