@@ -266,7 +266,11 @@ th:first-child,td:first-child{{text-align:left}} th{{background:#f7f2e8;color:#6
     full = bt.metrics(s0)
     valid = bt.metrics(bt.slice_period(s0, bt.VALID_START, s0.index.max()))
     summary = {
+        "schema_version": 2,
+        "config_version": str(config.get("meta", {}).get("version", "unknown")),
         "generated_at": now_str(),
+        "data_as_of": str(s0.index.max().date()),
+        "params": {"start": "2011-03-31", "benchmark": "60/35/5", "fees": "同主回测"},
         "window": {"start": str(s0.index.min().date()), "end": str(s0.index.max().date())},
         "metrics": {
             "cagr": float(full["cagr"]),

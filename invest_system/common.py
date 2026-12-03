@@ -36,7 +36,11 @@ UA = (
 
 def load_config() -> dict[str, Any]:
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)
+        config = json.load(f)
+    from validate import validate_config
+
+    validate_config(config)
+    return config
 
 
 def read_json(path: Path, default: Any = None) -> Any:

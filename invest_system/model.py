@@ -11,17 +11,48 @@ import pandas as pd
 
 from common import band_lookup, now_str, pct_rank, safe_float, write_json, DATA
 
-CYCLICAL_CODES = {
-    "801950",  # 煤炭
-    "801960",  # 石油石化
-    "801050",  # 有色金属
-    "801040",  # 钢铁
-    "801030",  # 基础化工
-    "801710",  # 建筑材料
-    "801180",  # 房地产
-    "801880",  # 汽车
-    "801170",  # 交通运输
-}
+SCHEMA_VERSION = 2
+
+
+def cyclical_codes(config: dict) -> set[str]:
+    """周期行业代码的唯一来源：config.industry_meta.cyclical。"""
+    return {str(x) for x in (config.get("industry_meta") or {}).get("cyclical", [])}
+
+
+def name_overrides(config: dict) -> dict[str, str]:
+    return {
+        str(k): str(v)
+        for k, v in ((config.get("industry_meta") or {}).get("name_overrides") or {}).items()
+    }
+
+
+def is_cyclical(code: str, config: dict) -> bool:
+    return str(code) in cyclical_codes(config)
+
+
+def erp_value(pe: float | None, y10: float | None) -> float:
+    """ERP = 1/PE − 10Y 国债（%）。缺数据时显式报错，不编造默认值。"""
+    try:
+        pe_f = float(pe) if pe is not None else float("nan")
+        y10_f = float(y10) if y10 is not None else float("nan")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"ERP 输入非法：PE={pe!r}，10Y={y10!r}") from exc
+    if not np.isfinite(pe_f) or pe_f <= 0:
+        raise ValueError(f"无法计算 ERP：沪深300 PE 非法（{pe!r}）")
+    if not np.isfinite(y10_f):
+        raise ValueError(f"无法计算 ERP：10Y 国债收益率缺失（{y10!r}）")
+    return 100.0 / pe_f - y10_f
+
+
+def erp_series(pe: pd.Series, y10: pd.Series) -> pd.Series:
+    """按日期对齐的 ERP 序列；缺失值由调用方显式 ffill 后传入。"""
+    df = pd.DataFrame({"pe": pd.to_numeric(pe, errors="coerce"), "y10": pd.to_numeric(y10, errors="coerce")}).dropna()
+    if df.empty:
+        return pd.Series(dtype="float64")
+    bad = df[(df["pe"] <= 0) | ~np.isfinite(df["pe"]) | ~np.isfinite(df["y10"])]
+    if len(bad):
+        raise ValueError(f"ERP 序列存在非法值：{bad.head(3).to_dict('index')}")
+    return 100.0 / df["pe"] - df["y10"]
 
 
 def _py(v: Any) -> Any:
@@ -500,13 +531,10 @@ def _erp_from_raw(raw: dict) -> float:
         return float(raw["erp"])
     h = (raw.get("cs_hist") or {}).get("000300")
     tr = raw.get("treasury") or {}
-    if h is not None and len(h):
-        h = h.sort_values("date")
-        pe = safe_float(h.iloc[-1].get("pe"))
-        y10 = safe_float(tr.get("value"))
-        if pe and pe > 0 and y10 is not None:
-            return 100.0 / pe - y10
-    raise ValueError("无法计算 ERP：缺少沪深300 PE 或 10Y 国债收益率")
+    if h is None or not len(h):
+        raise ValueError("无法计算 ERP：缺少沪深300 PE 历史")
+    h = h.sort_values("date")
+    return erp_value(safe_float(h.iloc[-1].get("pe")), safe_float(tr.get("value")))
 
 
 def _pe_pct(hist, months: int = 120) -> float | None:
@@ -564,10 +592,11 @@ def build_analysis(
             if "cyclical" in m:
                 ref_cyclical[m["ref"]] = bool(m["cyclical"])
 
+    cyclical_set = cyclical_codes(config)
     assets: dict[str, dict] = {}
     for a in industries:
         ref = a["ref"]
-        cyclical = ref_cyclical.get(ref, a["code"] in CYCLICAL_CODES)
+        cyclical = ref_cyclical.get(ref, a["code"] in cyclical_set)
         scored = score_asset(a, treasury, config, cyclical=cyclical)
         scored["bucket"] = ref_bucket.get(ref, "other")
         assets[ref] = scored
@@ -594,8 +623,10 @@ def build_analysis(
             )[:pick_n]
         members_by_bucket[b["id"]] = ms
 
-    # 估值纪律：权益桶自身估值分位极端时降权/加回；资源用 PB，其余用 PE
-    base_adj = {b["id"]: float(b["base"]) for b in config["buckets"]}
+    # 估值纪律：权益桶自身估值分位极端时降权/加回；资源用 PB，其余用 PE。
+    # base_config = config 原值；base_adjusted = 估值纪律后的基准，二者分开输出。
+    base_config = {b["id"]: float(b["base"]) for b in config["buckets"]}
+    base_adj = dict(base_config)
     bvc = cfg_rules.get("bucket_valuation_control") or {}
     if bvc:
         for bid in ("broad", "resources", "dividend", "value"):
@@ -619,21 +650,6 @@ def build_analysis(
                 base_adj[bid] *= mult
                 dest = "defensive" if bid == "broad" else "broad"
                 base_adj[dest] = base_adj.get(dest, 0.0) + diff
-    else:
-        div_ctl = cfg_rules.get("dividend_valuation_control") or {}
-        if div_ctl:
-            div_pct = _pe_pct((raw.get("cs_hist") or {}).get("930955"))
-            if div_pct is not None:
-                if div_pct >= float(div_ctl.get("high_pct", 85)):
-                    div_mult = float(div_ctl.get("high_mult", 0.7))
-                elif div_pct <= float(div_ctl.get("low_pct", 30)):
-                    div_mult = float(div_ctl.get("low_mult", 1.2))
-                else:
-                    div_mult = 1.0
-                if div_mult != 1.0 and "dividend" in base_adj:
-                    diff = base_adj["dividend"] * (1 - div_mult)
-                    base_adj["dividend"] *= div_mult
-                    base_adj["broad"] = base_adj.get("broad", 0.0) + diff
 
     # 桶评分
     buckets = []
@@ -679,7 +695,9 @@ def build_analysis(
             {
                 "id": b["id"],
                 "name": b["name"],
-                "base": float(base_adj.get(b["id"], b["base"])),
+                "base": float(base_config.get(b["id"], b["base"])),
+                "base_config": float(base_config.get(b["id"], b["base"])),
+                "base_adjusted": float(base_adj.get(b["id"], b["base"])),
                 "min": float(b.get("min", 0)),
                 "max": float(b.get("max", 1)),
                 "score_type": b.get("score_type", "weighted"),
@@ -699,10 +717,10 @@ def build_analysis(
     scored_ids = ["broad", "resources", "dividend", "value"]
     if config["rules"].get("ai_enabled"):
         scored_ids.append("ai_watch")
-    den = sum(bucket_map[i]["base"] for i in scored_ids if i in bucket_map)
-    overall_v = sum(bucket_map[i]["base"] * bucket_map[i]["valuation_score"] for i in scored_ids if i in bucket_map)
-    overall_c = sum(bucket_map[i]["base"] * bucket_map[i]["certainty_score"] for i in scored_ids if i in bucket_map)
-    overall_o = sum(bucket_map[i]["base"] * bucket_map[i]["score"] for i in scored_ids if i in bucket_map)
+    den = sum(bucket_map[i]["base_adjusted"] for i in scored_ids if i in bucket_map)
+    overall_v = sum(bucket_map[i]["base_adjusted"] * bucket_map[i]["valuation_score"] for i in scored_ids if i in bucket_map)
+    overall_c = sum(bucket_map[i]["base_adjusted"] * bucket_map[i]["certainty_score"] for i in scored_ids if i in bucket_map)
+    overall_o = sum(bucket_map[i]["base_adjusted"] * bucket_map[i]["score"] for i in scored_ids if i in bucket_map)
     if den:
         overall_v, overall_c, overall = overall_v / den, overall_c / den, overall_o / den
     else:
@@ -929,7 +947,8 @@ def build_analysis(
         b["target"] = round(sum(float(i["target_weight"]) for i in instruments if i["bucket"] == b["id"]), 6)
         b["target_amount"] = round(capital * b["target"], 2)
         b["monthly_amount"] = round(monthly * b["target"], 2)
-        b["delta_vs_base"] = round(b["target"] - b["base"], 6)
+        b["delta_vs_base"] = round(b["target"] - b["base_config"], 6)
+        b["delta_vs_adjusted"] = round(b["target"] - b["base_adjusted"], 6)
 
     # 再平衡目标（当前持仓由仪表盘输入）
     rebalance = []
@@ -1002,11 +1021,22 @@ def build_analysis(
     else:
         sw_asof = as_of
     analysis = {
+        "schema_version": SCHEMA_VERSION,
+        "config_version": str(config.get("meta", {}).get("version", "unknown")),
         "generated_at": now_str(),
         "as_of": {
             "sw": sw_asof,
             "cs": max([a["date"] for a in indices], default=None),
             "treasury": raw["treasury"].get("date"),
+        },
+        "params": {
+            "weighting": rules.get("weighting"),
+            "equity_signal": rules.get("equity_signal"),
+            "erp_bands": rules.get("erp_bands"),
+            "max_equity": rules.get("max_equity"),
+            "min_equity": rules.get("min_equity"),
+            "gold_weight": rules.get("gold_weight"),
+            "ai_enabled": rules.get("ai_enabled"),
         },
         "treasury": treasury,
         "erp": round(erp_value, 2) if erp_value is not None else None,

@@ -144,6 +144,66 @@ def validate_quotes(quotes: dict[str, dict], instruments: list[dict]) -> None:
         _fail(name, f"启用标的缺少有效价格：{missing}")
 
 
+def validate_config(config: dict[str, Any]) -> None:
+    """配置结构与枚举校验：非法值直接报错，避免静默切换算法。"""
+    name = "config"
+    if not isinstance(config, dict):
+        _fail(name, "必须是 JSON 对象")
+    meta = config.get("meta") or {}
+    if not str(meta.get("version", "")).strip():
+        _fail(name, "缺少 meta.version")
+    rules = config.get("rules")
+    if not isinstance(rules, dict):
+        _fail(name, "缺少 rules")
+    if rules.get("weighting") not in ("simple", "scored"):
+        _fail(name, f"rules.weighting 非法：{rules.get('weighting')!r}（只允许 simple / scored）")
+    if rules.get("equity_signal") not in ("erp", "score"):
+        _fail(name, f"rules.equity_signal 非法：{rules.get('equity_signal')!r}（只允许 erp / score）")
+    bands = rules.get("erp_bands")
+    if not isinstance(bands, list) or len(bands) < 2:
+        _fail(name, "rules.erp_bands 必须是至少两档的列表")
+    prev = None
+    for item in bands:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            _fail(name, f"erp_bands 档位格式错误：{item!r}")
+        th, w = float(item[0]), float(item[1])
+        if not 0.0 <= w <= 1.0:
+            _fail(name, f"erp_bands 权重超出 0-1：{item!r}")
+        if prev is not None and th >= prev:
+            _fail(name, "erp_bands 阈值必须严格降序")
+        prev = th
+    buckets = config.get("buckets")
+    if not isinstance(buckets, list) or not buckets:
+        _fail(name, "buckets 不能为空")
+    ids: set[str] = set()
+    refs: set[str] = set()
+    for b in buckets:
+        bid = str(b.get("id", ""))
+        if not bid or bid in ids:
+            _fail(name, f"bucket id 为空或重复：{bid!r}")
+        ids.add(bid)
+        lo, hi = float(b.get("min", 0.0)), float(b.get("max", 1.0))
+        if not 0.0 <= lo <= hi <= 1.0:
+            _fail(name, f"bucket {bid} 的 min/max 非法：{lo}/{hi}")
+        if float(b.get("base", 0.0)) < 0:
+            _fail(name, f"bucket {bid} 的 base 不能为负")
+        for m in b.get("members", []):
+            ref = str(m.get("ref", ""))
+            if not ref or ref in refs:
+                _fail(name, f"bucket {bid} 的成员 ref 为空或重复：{ref!r}")
+            refs.add(ref)
+            if float(m.get("weight", 0.0)) < 0:
+                _fail(name, f"成员 {ref} 的 weight 不能为负")
+    for ins in config.get("instruments", []):
+        if ins.get("bucket") not in ids:
+            _fail(name, f"标的 {ins.get('name')} 引用了不存在的 bucket：{ins.get('bucket')!r}")
+        if not str(ins.get("code", "")).strip():
+            _fail(name, f"标的 {ins.get('name')} 缺少 code")
+    cyclical = (config.get("industry_meta") or {}).get("cyclical")
+    if not isinstance(cyclical, list) or not all(isinstance(x, str) for x in cyclical):
+        _fail(name, "industry_meta.cyclical 必须是字符串代码列表")
+
+
 def validate_raw(raw: dict[str, Any], config: dict[str, Any], warn: Warn = print) -> None:
     """校验实时更新链路的全部输入；任一项失败即中止。"""
     validate_sw_monthly(raw.get("sw_monthly"), warn)

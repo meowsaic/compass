@@ -207,11 +207,11 @@ a{color:inherit}
 <body>
 <header class="hero">
   <div class="hero-inner">
-    <div class="eyebrow">PERSONAL INVESTMENT COMPASS · V3.2 SIMPLE</div>
+    <div class="eyebrow">PERSONAL INVESTMENT COMPASS · V4.0 SIMPLE</div>
     <h1>个人投资罗盘</h1>
     <p class="lede">ERP（1/PE − 10Y国债）决定权益总仓位，硬上限 70%、硬下限 0%；当前不配置黄金/豆粕，非固收上限 63%。红利低波 26% 为核心，行业卫星 13%，价值桶医药/食品饮料各半，季度调仓；机会分只作机会温度参考。</p>
     <div class="hero-meta">
-      <span>申万行业 2026-12-01（1 天前）</span><span>中证指数 2026-11-27（5 天前）</span><span>10Y 国债 1.56% 2026-12-01（1 天前）</span>
+      <span>申万行业 2026-12-01（2 天前）</span><span>中证指数 2026-11-27（6 天前）</span><span>10Y 国债 1.56% 2026-12-01（2 天前）</span>
       <span><a href="#validation" style="color:inherit;text-decoration:underline">回测与尽调</a></span>
     </div>
   </div>
@@ -226,6 +226,7 @@ a{color:inherit}
     <button class="tab" data-tab="allocation">配置与执行</button>
     <button class="tab" data-tab="rebalance">再平衡与规则</button>
     <button class="tab" data-tab="validation">验证与尽调</button>
+    <button class="tab" data-tab="research">策略研究</button>
   </div>
   <div class="tab-inputs">
     <label>本金<input id="capital" type="number" min="0" step="10000" value="100000"></label>
@@ -1040,11 +1041,12 @@ a{color:inherit}
   </div>
   <div class="panel table-panel">
     <table class="data-table" id="bucketTable">
-      <thead><tr><th>层级</th><th>基准</th><th>建议</th><th>目标金额</th><th>每月定投</th><th>估值</th><th>确定性</th><th>机会分</th><th>机会温度</th></tr></thead>
+      <thead><tr><th>层级</th><th>配置基准</th><th>估值调整后</th><th>建议</th><th>目标金额</th><th>每月定投</th><th>估值</th><th>确定性</th><th>机会分</th><th>机会温度</th></tr></thead>
       <tbody>
             <tr data-bucket="broad">
               <td><strong>宽基核心</strong></td>
               <td>19%</td>
+              <td>18.8%</td>
               <td>21.8%</td>
               <td class="amt" data-w="0.21808">—</td>
               <td class="amt" data-w="0.21808" data-kind="monthly_new">—</td>
@@ -1057,6 +1059,7 @@ a{color:inherit}
             <tr data-bucket="resources">
               <td><strong>资源与能源</strong></td>
               <td>7%</td>
+              <td>7.0%</td>
               <td>8.1%</td>
               <td class="amt" data-w="0.0812">—</td>
               <td class="amt" data-w="0.0812" data-kind="monthly_new">—</td>
@@ -1069,6 +1072,7 @@ a{color:inherit}
             <tr data-bucket="dividend">
               <td><strong>红利与金融</strong></td>
               <td>18%</td>
+              <td>18.2%</td>
               <td>21.1%</td>
               <td class="amt" data-w="0.21112">—</td>
               <td class="amt" data-w="0.21112" data-kind="monthly_new">—</td>
@@ -1081,6 +1085,7 @@ a{color:inherit}
             <tr data-bucket="value">
               <td><strong>低估值行业</strong></td>
               <td>6%</td>
+              <td>6.0%</td>
               <td>7.0%</td>
               <td class="amt" data-w="0.0696">—</td>
               <td class="amt" data-w="0.0696" data-kind="monthly_new">—</td>
@@ -1094,6 +1099,7 @@ a{color:inherit}
               <td><strong>海外分散</strong></td>
               <td>5%</td>
               <td>5.0%</td>
+              <td>5.0%</td>
               <td class="amt" data-w="0.05">—</td>
               <td class="amt" data-w="0.05" data-kind="monthly_new">—</td>
               <td>50</td>
@@ -1105,6 +1111,7 @@ a{color:inherit}
             <tr data-bucket="defensive">
               <td><strong>债券与货币</strong></td>
               <td>35%</td>
+              <td>35.0%</td>
               <td>37.0%</td>
               <td class="amt" data-w="0.37">—</td>
               <td class="amt" data-w="0.37" data-kind="monthly_new">—</td>
@@ -1464,6 +1471,7 @@ a{color:inherit}
   <div class="section-head">
     <div><span class="kicker">10 / VALIDATION</span><h2>回测、压力与尽调</h2></div>
   </div>
+  <div class="callout" style="border-left-color:#b91c1c;background:#fef2f2"><b>产物新鲜度提示</b><ul><li><b>主回测</b>：缺少 config_version（旧产物）；生成时间早于本次分析</li><li><b>长周期</b>：缺少 config_version（旧产物）；生成时间早于本次分析</li><li><b>压力测试</b>：缺少 config_version（旧产物）；生成时间早于本次分析</li><li><b>尽调</b>：缺少 config_version（旧产物）；生成时间早于本次分析</li><li><b>主题策略</b>：缺少 config_version（旧产物）</li><li><b>卫星规则</b>：缺少 config_version（旧产物）</li><li><b>择时研究</b>：缺少 config_version（旧产物）</li><li><b>成本对照</b>：缺少 config_version（旧产物）</li></ul><p class="note">这些结果不会在 <code>update</code> 中自动刷新。请运行 <code>python -X utf8 invest_system/run.py all</code> 生成同源结果；在此之前，相关页签的数字仅作历史参考。</p></div>
   <p class="lede">把原先分散的 4 份报告压缩成一页：主回测、长周期、压力区间、收益归因、参数与成本敏感性。完整报告已移入 <b>归档/旧报告/</b>，本页只保留会影响决策的结论。</p>
   
     <div class="kpis">
@@ -1502,10 +1510,49 @@ a{color:inherit}
 </div>
 
 
+
+<div class="tab-panel" id="panel-research" data-tab="research">
+<section id="research" class="section">
+  <div class="section-head">
+    <div><span class="kicker">11 / RESEARCH</span><h2>策略研究：候选方案与主策略同口径对比</h2></div>
+  </div>
+  <div class="callout" style="border-left-color:#b91c1c;background:#fef2f2"><b>产物新鲜度提示</b><ul><li><b>主回测</b>：缺少 config_version（旧产物）；生成时间早于本次分析</li><li><b>长周期</b>：缺少 config_version（旧产物）；生成时间早于本次分析</li><li><b>压力测试</b>：缺少 config_version（旧产物）；生成时间早于本次分析</li><li><b>尽调</b>：缺少 config_version（旧产物）；生成时间早于本次分析</li><li><b>主题策略</b>：缺少 config_version（旧产物）</li><li><b>卫星规则</b>：缺少 config_version（旧产物）</li><li><b>择时研究</b>：缺少 config_version（旧产物）</li><li><b>成本对照</b>：缺少 config_version（旧产物）</li></ul><p class="note">这些结果不会在 <code>update</code> 中自动刷新。请运行 <code>python -X utf8 invest_system/run.py all</code> 生成同源结果；在此之前，相关页签的数字仅作历史参考。</p></div>
+  <p class="lede">这里汇总 theme / satellite / timing / cost 四个研究脚本的结果。所有方案使用同一份数据面板、同一费用口径；研究结果只用于判断是否值得替换主策略，不自动进入配置。</p>
+  <div class="panel table-panel">
+    <table class="data-table">
+      <thead><tr><th>来源</th><th>方案</th><th>年化</th><th>最大回撤</th><th>Sharpe</th><th>Calmar</th><th>说明</th></tr></thead>
+      <tbody><tr><td>主题策略</td><td>行业主题 ETF + ERP</td><td>9.6%</td><td>-16.6%</td><td>0.63</td><td>0.58</td><td>90% 行业卫星 + 10% 红利</td></tr><tr><td>主题策略</td><td>同平均仓位静态</td><td>4.5%</td><td>-24.9%</td><td>0.25</td><td>0.18</td><td>全行业等权对照</td></tr><tr><td>主题策略</td><td>60/40 基准</td><td>3.7%</td><td>-24.0%</td><td>0.19</td><td>0.15</td><td>60% 沪深300 + 40% 防御</td></tr><tr><td>卫星规则</td><td>纯估值分位（现状做法）</td><td>5.9%</td><td>-14.5%</td><td>0.41</td><td>0.40</td><td>卫星合计≤10%，单只≤5%</td></tr><tr><td>卫星规则</td><td>估值门槛（≤35%）</td><td>6.1%</td><td>-14.5%</td><td>0.45</td><td>0.42</td><td>卫星合计≤10%，单只≤5%</td></tr><tr><td>卫星规则</td><td>门槛+盈利排除</td><td>6.3%</td><td>-13.2%</td><td>0.47</td><td>0.48</td><td>卫星合计≤10%，单只≤5%</td></tr><tr><td>卫星规则</td><td>现有 ERP 动态策略</td><td>6.5%</td><td>-13.5%</td><td>0.47</td><td>0.48</td><td>主基线同口径</td></tr><tr><td>择时研究</td><td>v3.2 基线（季度）</td><td>6.5%</td><td>—</td><td>0.47</td><td>0.48</td><td>月频/季末风险开关</td></tr><tr><td>择时研究</td><td>仅估值门控 ERP&lt;4.5 减15pp（季末）</td><td>6.9%</td><td>—</td><td>0.54</td><td>0.75</td><td>月频/季末风险开关</td></tr><tr><td>择时研究</td><td>仅估值门控 ERP&lt;4.5 减20pp（季末）</td><td>7.0%</td><td>—</td><td>0.56</td><td>0.80</td><td>月频/季末风险开关</td></tr><tr><td>择时研究</td><td>仅估值门控 ERP&lt;4.5 减30pp（季末）</td><td>7.2%</td><td>—</td><td>0.60</td><td>0.83</td><td>月频/季末风险开关</td></tr><tr><td>成本对照</td><td>静态 80/20</td><td>5.2%</td><td>-36.9%</td><td>0.25</td><td>0.14</td><td>按资产类别计费与单边成本</td></tr><tr><td>成本对照</td><td>静态 + ERP</td><td>7.9%</td><td>-14.6%</td><td>0.47</td><td>0.54</td><td>按资产类别计费与单边成本</td></tr><tr><td>成本对照</td><td>行业轮动 + ERP</td><td>9.5%</td><td>-16.6%</td><td>0.62</td><td>0.57</td><td>按资产类别计费与单边成本</td></tr></tbody>
+    </table>
+  </div>
+  <div class="two-col">
+    <div class="panel">
+      <h3>主题策略最新持仓</h3>
+      <p class="note">调仓日 2026-09-30；ERP 5.92%，权益 82.0%。</p>
+      <p>非银金融</p>
+    </div>
+    <div class="panel">
+      <h3>卫星规则贡献拆解</h3>
+      <p class="note">现有 ERP 动态策略的算术收益贡献。</p>
+      <p>红利低波核心 52.64%（权重 46.2%）；短债/货币 17.58%（权重 15.4%）；宽基核心 12.81%（权重 11.3%）；海外 11.19%（权重 9.8%）；资源卫星 10.02%（权重 8.8%）；价值卫星 5.30%（权重 4.7%）</p>
+    </div>
+  </div>
+  <div class="panel">
+    <h3>择时研究当前状态</h3>
+    <p class="note">ERP 5.94%，10Y-2Y 0.39pp；沪深300 低于 12 月均线；趋势+估值门控 未触发。</p>
+    <ul class="plain-list"><li>可以做到“一定程度的择时”，但有效的是慢速估值择时，不是趋势择时。</li><li>1. 已经有效的择时：ERP 季度调仓本身。</li><li>- 基线平均权益 58.5%；同平均仓位的静态组合全样本年化 6.10%、回撤 -17.47%、Calmar 0.35，而基线 Calmar 0.48。</li><li>- 这说明“估值高时少拿权益、估值低时多拿权益”这层慢择时是真实有效的；它买的是危机保险，不是日常收益。</li></ul>
+  </div>
+  <div class="panel source-panel">
+    <h3>结果来源</h3>
+    <p>theme_erp_results.json / satellite_rules_results.json / timing_research_results.json / cost_comparison_results.json。研究结果需运行 <code>run.py research</code> 刷新；如配置或数据已更新，顶部会提示过期。</p>
+  </div>
+</section>
+</div>
+
+
 </main>
 
 <footer class="footer">
-  <div>个人投资罗盘 · 生成于 2026-12-02 16:44 · 数据截止 2026-12-01（1 天前）</div>
+  <div>个人投资罗盘 · 生成于 2026-12-02 16:44 · 数据截止 2026-12-01（2 天前）</div>
   <div>下一次复盘：季度末 · 更新方式：双击“一键更新.bat”</div>
 </footer>
 
@@ -1771,7 +1818,7 @@ function applySectorFilter(f){
 }
 
 function showTab(id, push=true){
-  const map = {overview:'overview', industries:'industries', sector:'sector', resources:'resources', ai:'resources', allocation:'allocation', plan:'allocation', rebalance:'rebalance', rules:'rebalance', validation:'validation'};
+  const map = {overview:'overview', industries:'industries', sector:'sector', resources:'resources', ai:'resources', allocation:'allocation', plan:'allocation', rebalance:'rebalance', rules:'rebalance', validation:'validation', research:'research'};
   const target = map[id] || 'overview';
   $$('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === target));
   $$('.tab-panel').forEach(p => p.classList.toggle('active', p.dataset.tab === target));

@@ -118,8 +118,11 @@ def metrics(series, bench, rows):
 
 
 def main():
+    config = bt.load_config()
+    p = ts.research_params(config)
+    theme_params = {k: v for k, v in p.items() if k != "start"}
     panels = bt.build_panels()
-    qs = ts.quarter_dates(panels)
+    qs = ts.quarter_dates(panels, p["start"])
     ret = panels["ret"]
     rows = []
     for i, t in enumerate(qs):
@@ -130,10 +133,10 @@ def main():
     static_sched, erp_sched, ind_sched = {}, {}, {}
     for t in qs:
         static_sched[t] = {"cs:000300": 0.80, "cs:930955": 0.20}
-        erp, equity = ts.erp_equity(panels, t)
+        erp, equity = ts.erp_equity(panels, t, p["erp_floor"], p["erp_cap"])
         erp_sched[t] = {"cs:000300": 0.80 * equity, "cs:930955": 0.20 * equity,
                         "defensive": 1 - equity}
-        w, _ = ts.target_weights(panels, t)
+        w, _ = ts.target_weights(panels, t, config, **theme_params)
         ind_sched[t] = w
 
     # 基准：60/40，同成本口径
@@ -178,6 +181,10 @@ def main():
     ind_vs_erp = {y: arms["industry"]["yearly"].get(y, 0) - arms["erp"]["yearly"].get(y, 0)
                   for y in arms["industry"]["yearly"]}
     out = {
+        "schema_version": 2,
+        "config_version": str(bt.load_config().get("meta", {}).get("version", "unknown")),
+        "generated_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M"),
+        "data_as_of": str(bn.index.max().date()),
         "meta": {
             "start": rows[0]["date"], "end": rows[-1]["end"], "quarters": len(rows),
             "months": int(len(bn)),

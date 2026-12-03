@@ -50,12 +50,12 @@ REGISTRY: list[dict[str, Any]] = [
         "pattern": "sw_monthly_filled.csv",
         "key": "sw_monthly_filled",
         "kind": "derived",
-        "provider": "申万宏源研究（本地补齐）",
+        "provider": "申万宏源研究（本地派生）",
         "source": "由 sw_monthly.csv 补齐缺失月份（并清除重复行）后的完整月度面板",
-        "endpoint": "本地派生，不直接联网",
+        "endpoint": "本地派生；python invest_system/run.py data --rebuild",
         "frequency": "monthly",
-        "used_by": "long_backtest / theme_erp_strategy / satellite_rules",
-        "notes": "2006-10 起 242 个完整月份；补齐值来自同一接口的补充抓取，不是插值。",
+        "used_by": "long_backtest / theme_erp_strategy / satellite_rules / timing_research",
+        "notes": "2006-10 起完整月份；缺失月份由相邻月份线性插值补齐，可用 --rebuild 完全重建。",
     },
     {
         "pattern": "sw_daily.csv",
@@ -418,6 +418,62 @@ def snapshot(verbose: bool = True) -> dict[str, Any]:
     return manifest
 
 
+SW_MONTHLY = DATA / "sw_monthly.csv"
+SW_FILLED = DATA / "sw_monthly_filled.csv"
+
+
+def build_filled_sw(sw: pd.DataFrame) -> pd.DataFrame:
+    """从原始申万月度数据生成完整面板。
+
+    规则（可复现，不依赖一次性手工补齐）：
+    1. 日期统一为自然月末；
+    2. 同一 (date, code) 去重，保留最后一条；
+    3. 对 close / pe / pb / dy 按行业做线性插值，只填中间缺口；
+    4. 输出 2006-10 起的完整月份，缺失月份的值由此推导。
+    """
+    need = ["date", "code", "name", "close", "pe", "pb", "dy"]
+    missing = [c for c in need if c not in sw.columns]
+    if missing:
+        raise ValueError(f"sw_monthly 缺少列：{missing}")
+    df = sw.copy()
+    df["date"] = pd.to_datetime(df["date"]).dt.to_period("M").dt.to_timestamp("M")
+    df["code"] = df["code"].astype(str)
+    df = df.drop_duplicates(["date", "code"], keep="last").sort_values(["date", "code"])
+    full = pd.date_range(df["date"].min(), df["date"].max(), freq="ME")
+    code_order = sorted(df["code"].unique())
+    name_map = df.sort_values("date").groupby("code")["name"].last().to_dict()
+
+    wide = {}
+    for col in ("close", "pe", "pb", "dy"):
+        w = df.pivot_table(index="date", columns="code", values=col, aggfunc="last")
+        w = w.reindex(index=full, columns=code_order)
+        wide[col] = w.interpolate(method="linear", limit_area="inside")
+
+    out = wide["close"].stack().rename("close").reset_index()
+    out.columns = ["date", "code", "close"]
+    for col in ("pe", "pb", "dy"):
+        s = wide[col].stack().rename(col).reset_index()
+        s.columns = ["date", "code", col]
+        out = out.merge(s, on=["date", "code"], how="left")
+    out["name"] = out["code"].map(name_map)
+    out = out[["date", "code", "name", "close", "pe", "pb", "dy"]]
+    return out.sort_values(["date", "code"]).reset_index(drop=True)
+
+
+def rebuild_filled(verbose: bool = True) -> Path:
+    """用 sw_monthly.csv 重建 sw_monthly_filled.csv。"""
+    raw = pd.read_csv(SW_MONTHLY, encoding="utf-8-sig")
+    filled = build_filled_sw(raw)
+    filled.to_csv(SW_FILLED, index=False, encoding="utf-8-sig")
+    if verbose:
+        months = filled["date"].nunique()
+        print(
+            f"已重建 {SW_FILLED}：{len(filled)} 行 / {months} 个月，"
+            f"{filled['date'].min().date()} → {filled['date'].max().date()}"
+        )
+    return SW_FILLED
+
+
 def _markdown(manifest: dict[str, Any]) -> str:
     s = manifest["summary"]
     lines = [
@@ -467,7 +523,7 @@ def _markdown(manifest: dict[str, Any]) -> str:
         "## 使用约定",
         "",
         "1. 原始输入只读；需要更新时由 `fetch.py` / `backtest.py` 的抓取函数覆盖写入，并保留同一路径。",
-        "2. 派生数据（`sw_monthly_filled.csv`）由原始数据补齐生成，回测优先使用完整面板，并在报告中注明。",
+        "2. 派生数据（`sw_monthly_filled.csv`）由 `sw_monthly.csv` 线性插值补齐生成，可用 `run.py data --rebuild` 完全重建。",
         "3. 每次 `python -X utf8 invest_system/run.py update` 或运行回测脚本后，清单会自动刷新。",
         "4. `sha256` 用于确认文件是否变化；`modified_at` 是本地缓存写入时间，不等于数据截止日。",
         "",

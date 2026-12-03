@@ -13,8 +13,8 @@ DATA = ROOT / "invest_system" / "data"
 CUTOFF = pd.Timestamp("2026-11-30")
 
 # 主回测基线：2011-03 起、单边 0.1% + 年化持有费，净费后
-BASE_CAGR = 0.0648259
-BASE_MAXDD = -0.1348313
+BASE_CAGR = 0.0654523
+BASE_MAXDD = -0.1347990
 FROZEN_DAY = pd.Timestamp("2026-11-27")
 FROZEN_ERP = 5.9386
 
@@ -65,9 +65,8 @@ def panels() -> dict:
     if not sw_path.exists():
         pytest.skip("缺少 sw_monthly.csv")
     sw = pd.read_csv(sw_path, encoding="utf-8-sig")
-    # 测试不联网：直接用缓存月度数据，避免 akshare 的日期查询
-    fetch.fetch_sw_monthly = lambda **_: sw
-    p = backtest.build_panels()
+    # 测试不联网：显式传入缓存月度数据，避免 akshare 的日期查询
+    p = backtest.build_panels(sw_monthly=sw)
     p["ret"] = p["ret"].loc[:CUTOFF]
     p["all_dates"] = p["ret"].index
     return p

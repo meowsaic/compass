@@ -88,15 +88,9 @@ def md_table(headers: list[str], rows: list[list[str]], align: list[str] | None 
 def _load_panels(sw_file: Path | None = None) -> dict[str, Any]:
     """加载面板；默认用已补齐的申万月度数据，避免缺月导致收益序列中断。"""
     path = sw_file or (DATA / "sw_monthly_filled.csv")
-
-    def _cached_sw(**_: Any) -> pd.DataFrame:
-        df = pd.read_csv(path, encoding="utf-8-sig")
-        df["date"] = pd.to_datetime(df["date"], errors="coerce")
-        return df
-
-    if path.exists():
-        fetch.fetch_sw_monthly = _cached_sw
-    return bt.build_panels()
+    if not path.exists():
+        raise FileNotFoundError(f"缺少申万月度数据：{path}，请先运行 python invest_system/run.py data --rebuild")
+    return bt.build_panels(sw_file=path, patch_pe=False)
 
 
 def _last_on_or_before(df: pd.DataFrame, t: pd.Timestamp, col: str) -> float:
@@ -124,14 +118,13 @@ def main() -> None:
     _log(f"完成：{len(s)} 个月，{s.index.min().date()} → {s.index.max().date()}")
 
     _log("运行对照组合...")
-    bt.START = START
-    s_bench = bt.run_static({"cs:000300": 0.60, "defensive": 0.35, "gold": 0.05}, p_static)
-    s_300 = bt.run_static({"cs:000300": 1.0}, p_static)
-    s_static_now = bt.run_static(dict(wlog[-1]["weights"]), p_static)
+    s_bench = bt.run_static({"cs:000300": 0.60, "defensive": 0.35, "gold": 0.05}, p_static, start=START)
+    s_300 = bt.run_static({"cs:000300": 1.0}, p_static, start=START)
+    s_static_now = bt.run_static(dict(wlog[-1]["weights"]), p_static, start=START)
     static_2008 = bt.metrics(bt.slice_period(s_static_now, "2008-01-01", "2008-12-31"))
 
-    _log("运行 2011 起主基线（原始申万月度、未补 PE，复现现有主回测口径）...")
-    base_panels = _load_panels(DATA / "sw_monthly.csv")
+    _log("运行 2011 起主基线（原始申万月度 + 乐咕 PE 补齐，复现现有主回测口径）...")
+    base_panels = bt.build_panels(sw_file=DATA / "sw_monthly.csv", patch_pe=True)
     s_base, _, _ = bt.run_weights(cfg, base_panels, start="2011-03-31", cache={}, wcache={}, tag="base")
 
     full = bt.metrics(s)
@@ -271,7 +264,11 @@ def main() -> None:
     dd_improve = full["max_drawdown"] - bench["max_drawdown"]
 
     result = {
+        "schema_version": 2,
+        "config_version": str(cfg.get("meta", {}).get("version", "unknown")),
         "generated_at": now_str(),
+        "data_as_of": str(s.index.max().date()),
+        "params": {"start": START, "benchmark": "60/35/5", "fees": "同主回测"},
         "window": {"start": "2006-12-31", "end": str(s.index.max().date()), "months": len(s)},
         "data": {
             "sw_monthly_filled": {

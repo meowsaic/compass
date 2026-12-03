@@ -29,14 +29,12 @@ if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
 import backtest as bt  # noqa: E402
-import fetch  # noqa: E402
 import model  # noqa: E402
-from common import DATA  # noqa: E402
+from common import DATA, load_config  # noqa: E402
 
 FILLED_SW = DATA / "sw_monthly_filled.csv"
-if FILLED_SW.exists():
-    fetch.fetch_sw_monthly = lambda **kw: pd.read_csv(FILLED_SW, encoding="utf-8-sig")
 
+# 默认参数；实际运行由 config.research.theme_erp 覆盖
 START = "2011-03-31"
 ERP_FLOOR = 1.0
 ERP_CAP = 7.0
@@ -47,13 +45,23 @@ MAX_NAMES = 8
 INDUSTRY_SLEEVE = 0.80
 SINGLE_CAP = 0.10
 
-NAME_MAP = {
-    "801040": "钢铁",
-    "801030": "基础化工",
-}
-
 FEE = {"cs:930955": 0.003, "defensive": 0.002}
 INDUSTRY_FEE = 0.006
+
+
+def research_params(config: dict) -> dict:
+    p = dict((config.get("research") or {}).get("theme_erp") or {})
+    return {
+        "start": str(p.get("start", START)),
+        "erp_floor": float(p.get("erp_floor", ERP_FLOOR)),
+        "erp_cap": float(p.get("erp_cap", ERP_CAP)),
+        "gate": float(p.get("gate", GATE)),
+        "safety_pct": float(p.get("safety_pct", SAFETY_PCT)),
+        "min_roe": float(p.get("min_roe", MIN_ROE)),
+        "max_names": int(p.get("max_names", MAX_NAMES)),
+        "industry_sleeve": float(p.get("industry_sleeve", INDUSTRY_SLEEVE)),
+        "single_cap": float(p.get("single_cap", SINGLE_CAP)),
+    }
 
 
 def _fee(key: str) -> float:
@@ -67,7 +75,7 @@ def _last_on_or_before(s: pd.Series, d: pd.Timestamp):
     return float(s.iloc[-1]) if len(s) else None
 
 
-def industry_state(g: pd.DataFrame, t: pd.Timestamp, ret: pd.DataFrame) -> dict | None:
+def industry_state(g: pd.DataFrame, t: pd.Timestamp, ret: pd.DataFrame, config: dict) -> dict | None:
     g = g.sort_values("date")
     g = g[g["date"] <= t]
     if len(g) < 36:
@@ -78,7 +86,7 @@ def industry_state(g: pd.DataFrame, t: pd.Timestamp, ret: pd.DataFrame) -> dict 
     if pe <= 0 or pb <= 0 or close <= 0:
         return None
     code = str(last["code"])
-    cyclical = code in model.CYCLICAL_CODES
+    cyclical = model.is_cyclical(code, config)
 
     pct_series = pd.to_numeric(g["pb" if cyclical else "pe"], errors="coerce").dropna()
     if len(pct_series) < 36:
@@ -111,7 +119,7 @@ def industry_state(g: pd.DataFrame, t: pd.Timestamp, ret: pd.DataFrame) -> dict 
 
     return {
         "code": code,
-        "name": NAME_MAP.get(code, str(last["name"])),
+        "name": model.name_overrides(config).get(code, str(last["name"])),
         "ref": f"sw:{code}",
         "val_pct": val_pct,
         "cyclical": cyclical,
@@ -138,10 +146,10 @@ def exclusion_reason(s: dict) -> str | None:
     return "；".join(reasons) if reasons else None
 
 
-def states_at(panels: dict, t: pd.Timestamp) -> list[dict]:
+def states_at(panels: dict, t: pd.Timestamp, config: dict) -> list[dict]:
     out = []
     for _, g in panels["sw"].groupby("code"):
-        s = industry_state(g, t, panels["ret"])
+        s = industry_state(g, t, panels["ret"], config)
         if s is not None:
             out.append(s)
     vols = [s["vol3"] for s in out if s["vol3"] is not None]
@@ -154,34 +162,48 @@ def states_at(panels: dict, t: pd.Timestamp) -> list[dict]:
     return out
 
 
-def erp_equity(panels: dict, t: pd.Timestamp):
+def erp_equity(panels: dict, t: pd.Timestamp, erp_floor: float = ERP_FLOOR, erp_cap: float = ERP_CAP):
     cs = panels["cs"]["000300"]
     sub = cs[cs["date"] <= t].dropna(subset=["pe"])
-    pe = float(pd.to_numeric(sub.iloc[-1]["pe"], errors="coerce")) if len(sub) else None
+    if sub.empty:
+        raise ValueError(f"{t.date()} 缺少沪深300 PE，无法计算 ERP")
+    pe = float(pd.to_numeric(sub.iloc[-1]["pe"], errors="coerce"))
     tr = panels["treasury"]
     trs = tr[tr["date"] <= t].dropna(subset=["cn10y"])
-    y10 = float(trs.iloc[-1]["cn10y"]) if len(trs) else 1.8
-    erp = (100.0 / pe - y10) if pe and np.isfinite(pe) and pe > 0 else 3.0
-    equity = float(np.clip((erp - ERP_FLOOR) / (ERP_CAP - ERP_FLOOR), 0.0, 1.0))
+    if trs.empty:
+        raise ValueError(f"{t.date()} 缺少 10Y 国债收益率，无法计算 ERP")
+    y10 = float(trs.iloc[-1]["cn10y"])
+    erp = model.erp_value(pe, y10)
+    equity = float(np.clip((erp - erp_floor) / (erp_cap - erp_floor), 0.0, 1.0))
     return erp, equity
 
 
-def target_weights(panels: dict, t: pd.Timestamp, gate=GATE, max_names=MAX_NAMES,
-                   single_cap=SINGLE_CAP, erp_floor=ERP_FLOOR, erp_cap=ERP_CAP,
-                   use_safety=True, use_exclusion=True):
-    erp, equity = erp_equity(panels, t)
-    if (erp_floor, erp_cap) != (ERP_FLOOR, ERP_CAP):
-        equity = float(np.clip((erp - erp_floor) / (erp_cap - erp_floor), 0.0, 1.0))
+def target_weights(
+    panels: dict,
+    t: pd.Timestamp,
+    config: dict,
+    gate=GATE,
+    max_names=MAX_NAMES,
+    single_cap=SINGLE_CAP,
+    erp_floor=ERP_FLOOR,
+    erp_cap=ERP_CAP,
+    safety_pct=SAFETY_PCT,
+    min_roe=MIN_ROE,
+    industry_sleeve=INDUSTRY_SLEEVE,
+    use_safety=True,
+    use_exclusion=True,
+):
+    erp, equity = erp_equity(panels, t, erp_floor, erp_cap)
 
-    states = states_at(panels, t)
+    states = states_at(panels, t, config)
     cand = []
     for s in states:
         if s["val_pct"] > gate:
             continue
         if use_safety:
-            if s["safety"] is None or s["safety"] > SAFETY_PCT:
+            if s["safety"] is None or s["safety"] > safety_pct:
                 continue
-            if s["roe3"] is None or s["roe3"] < MIN_ROE:
+            if s["roe3"] is None or s["roe3"] < min_roe:
                 continue
         if use_exclusion and s["exclusion"] is not None:
             continue
@@ -189,8 +211,8 @@ def target_weights(panels: dict, t: pd.Timestamp, gate=GATE, max_names=MAX_NAMES
     cand.sort(key=lambda s: (s["val_pct"], s["code"]))
     picks = cand[:max_names]
 
-    industry_budget = INDUSTRY_SLEEVE * equity
-    w = {"defensive": 1.0 - equity, "cs:930955": (1.0 - INDUSTRY_SLEEVE) * equity}
+    industry_budget = industry_sleeve * equity
+    w = {"defensive": 1.0 - equity, "cs:930955": (1.0 - industry_sleeve) * equity}
     if picks:
         each = min(industry_budget / len(picks), single_cap)
         for s in picks:
@@ -367,9 +389,20 @@ def drawdown_info(series: pd.Series):
     }
 
 
-def run_all(panels: dict):
+def run_all(panels: dict, config: dict):
+    p = research_params(config)
     ret = panels["ret"]
-    qs = quarter_dates(panels)
+    qs = quarter_dates(panels, p["start"])
+    base_kwargs = {
+        "gate": p["gate"],
+        "max_names": p["max_names"],
+        "single_cap": p["single_cap"],
+        "erp_floor": p["erp_floor"],
+        "erp_cap": p["erp_cap"],
+        "safety_pct": p["safety_pct"],
+        "min_roe": p["min_roe"],
+        "industry_sleeve": p["industry_sleeve"],
+    }
     rows = []
     for i, t in enumerate(qs):
         nxt = qs[i + 1] if i + 1 < len(qs) else ret.index.max()
@@ -378,11 +411,11 @@ def run_all(panels: dict):
     # 主策略
     schedule, meta = {}, {}
     for t in qs:
-        w, info = target_weights(panels, t)
+        w, info = target_weights(panels, t, config, **base_kwargs)
         schedule[t] = w
         meta[t] = info
     series, logs = run_schedule(schedule, panels)
-    bench = bt.run_static({"cs:000300": 0.6, "defensive": 0.4}, panels).sort_index()
+    bench = bt.run_static({"cs:000300": 0.6, "defensive": 0.4}, panels, start=p["start"]).sort_index()
     main = qstats(series, bench, rows, "行业主题 ETF + ERP")
     main["avg_equity"] = float(np.mean([m["equity"] for m in meta.values()]))
     main["avg_industries"] = float(np.mean([m["n"] for m in meta.values()]))
@@ -406,12 +439,13 @@ def run_all(panels: dict):
     static["avg_industries"] = float(np.mean([len(static_sched[t]) - 2 for t in qs]))
 
     # 分段
+    data_end = str(ret.index.max().date())
     segments = [
-        segment_stats(series, bench, "2011-03-31", "2018-12-31"),
-        segment_stats(series, bench, "2018-12-31", "2026-11-30"),
-        segment_stats(series, bench, "2011-03-31", "2015-12-31"),
+        segment_stats(series, bench, p["start"], "2018-12-31"),
+        segment_stats(series, bench, "2018-12-31", data_end),
+        segment_stats(series, bench, p["start"], "2015-12-31"),
         segment_stats(series, bench, "2015-12-31", "2020-12-31"),
-        segment_stats(series, bench, "2020-12-31", "2026-11-30"),
+        segment_stats(series, bench, "2020-12-31", data_end),
     ]
     for seg in segments:
         seg["static_cagr"] = segment_stats(static_series, bench, seg["start"], seg["end"])["cagr"]
@@ -434,8 +468,9 @@ def run_all(panels: dict):
     }
     for tag, kw in variants.items():
         sch = {}
+        merged = {**base_kwargs, **kw}
         for t in qs:
-            w, _ = target_weights(panels, t, **kw)
+            w, _ = target_weights(panels, t, config, **merged)
             sch[t] = w
         s, _ = run_schedule(sch, panels)
         m = bt.metrics(s)
@@ -459,13 +494,13 @@ def run_all(panels: dict):
     ]
 
     return {
+        "schema_version": model.SCHEMA_VERSION,
+        "config_version": str(config.get("meta", {}).get("version", "unknown")),
+        "data_as_of": data_end,
         "meta": {
             "start": rows[0]["date"], "end": rows[-1]["end"],
             "months": int(len(series)), "quarters": len(rows),
-            "erp_floor": ERP_FLOOR, "erp_cap": ERP_CAP,
-            "gate": GATE, "safety_pct": SAFETY_PCT, "min_roe": MIN_ROE,
-            "max_names": MAX_NAMES, "industry_sleeve": INDUSTRY_SLEEVE,
-            "single_cap": SINGLE_CAP,
+            **p,
         },
         "main": main,
         "static": static,
@@ -495,8 +530,9 @@ def run_all(panels: dict):
 
 
 def main():
-    panels = bt.build_panels()
-    out = run_all(panels)
+    config = load_config()
+    panels = bt.build_panels(sw_file=FILLED_SW)
+    out = run_all(panels, config)
     path = DATA / "theme_erp_results.json"
     path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     m = out["main"]

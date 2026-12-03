@@ -56,18 +56,13 @@ def _log(msg: str) -> None:
 # ---------------------------------------------------------------------------
 def load_panels() -> tuple[dict, dict]:
     """离线加载面板；长窗口用乐咕 PE 补齐 2011-06 前的沪深300 PE。"""
-
-    def _cached_sw(**_: object) -> pd.DataFrame:
-        df = pd.read_csv(FILLED_SW, encoding="utf-8-sig")
-        df["date"] = pd.to_datetime(df["date"], errors="coerce")
-        return df
-
-    if FILLED_SW.exists():
-        fetch.fetch_sw_monthly = _cached_sw
-    panels = bt.build_panels()
+    if not FILLED_SW.exists():
+        raise FileNotFoundError(f"缺少申万月度数据：{FILLED_SW}，请先运行 python invest_system/run.py data --rebuild")
+    panels = bt.build_panels(sw_file=FILLED_SW, patch_pe=False)
     pe = stress.load_lg_pe()
     panels_static, _, _ = stress.patch_panels(panels, pe, "static_pe")
-    return panels, panels_static
+    # 主窗口也用补齐后的 PE，避免 2011-06 前 ERP 缺失；长窗口与主窗口同源。
+    return panels_static, panels_static
 
 
 def _monthly_series(df: pd.DataFrame, col: str) -> pd.Series:
@@ -249,12 +244,7 @@ def matched_static(weight_log: list[dict], panels: dict, start: str) -> pd.Serie
         mult = eq / risk_total
         weights = {k: v * mult for k, v in avg.items() if k != "defensive" and v > 0}
         weights["defensive"] = 1.0 - eq
-    old = bt.START
-    bt.START = start
-    try:
-        return bt.run_static(weights, panels)
-    finally:
-        bt.START = old
+    return bt.run_static(weights, panels, start=start)
 
 
 def band_config(base_cfg: dict, cut: float) -> dict:
@@ -839,8 +829,16 @@ def main() -> None:
         "trend12_gate4": bool(align(signals["trend12_gate4"], panels["all_dates"]).iloc[-1]),
     }
     results = {
+        "schema_version": 2,
+        "config_version": str(config.get("meta", {}).get("version", "unknown")),
         "generated_at": now_str(),
         "data_as_of": str(panels["all_dates"].max().date()),
+        "params": {
+            "start": START,
+            "long_start": LONG_START,
+            "design_end": DESIGN_END,
+            "valid_start": VALID_START,
+        },
         "main": {"2011-2026": main_rows},
         "long": {"2007-2026": long_rows},
         "signal_stats": signal_stats,

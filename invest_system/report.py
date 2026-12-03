@@ -179,13 +179,15 @@ def render_bucket_bars(buckets: list[dict]) -> str:
         if b["id"] in ("ai_watch", "gold", "commodity") and b["target"] <= 0:
             continue
         target = b["target"]
-        base = b["base"]
+        base = b.get("base_config", b["base"])
+        adj = b.get("base_adjusted", base)
+        adj_txt = f" · 调整后 {adj*100:.1f}%" if abs(adj - base) > 1e-9 else ""
         width = max(0.5, target * 100)
         base_width = max(0.5, base * 100)
         rows.append(
             f"""
             <div class="bar-row">
-              <div class="bar-label"><strong>{esc(b['name'])}</strong><span>{target*100:.1f}% <em>基准 {base*100:.0f}%</em></span></div>
+              <div class="bar-label"><strong>{esc(b['name'])}</strong><span>{target*100:.1f}% <em>基准 {base*100:.0f}%{adj_txt}</em></span></div>
               <div class="bar-track">
                 <div class="bar-target" style="width:{width:.1f}%"></div>
                 <div class="bar-base" style="left:{base_width:.1f}%"></div>
@@ -265,8 +267,61 @@ def _report_num(v: Any, digits: int = 2) -> str:
         return "—"
 
 
-def render_validation_panel() -> str:
+def artifact_issues(data: dict, analysis: dict, config: dict) -> list[str]:
+    """判断产物是否与当前配置/分析同源；返回人类可读的问题列表。"""
+    if not data:
+        return ["尚未生成"]
+    issues: list[str] = []
+    current_ver = str((config.get("meta") or {}).get("version", ""))
+    ver = str(data.get("config_version", "") or "")
+    if not ver:
+        issues.append("缺少 config_version（旧产物）")
+    elif current_ver and ver != current_ver:
+        issues.append(f"基于旧配置 v{ver}")
+    as_of = str(data.get("data_as_of", "") or "")[:10]
+    ref = str((analysis.get("as_of") or {}).get("cs", "") or "")[:10]
+    if as_of and ref and as_of < ref:
+        issues.append(f"数据截止 {as_of}，早于本次分析 {ref}")
+    gen = str(data.get("generated_at", "") or "")
+    ref_gen = str(analysis.get("generated_at", "") or "")
+    if gen and ref_gen and gen < ref_gen:
+        issues.append("生成时间早于本次分析")
+    return issues
+
+
+def staleness_banner(analysis: dict, config: dict) -> str:
+    specs = [
+        ("主回测", "backtest_results.json"),
+        ("长周期", "long_backtest_results.json"),
+        ("压力测试", "stress_2007_results.json"),
+        ("尽调", "diagnostics_results.json"),
+        ("主题策略", "theme_erp_results.json"),
+        ("卫星规则", "satellite_rules_results.json"),
+        ("择时研究", "timing_research_results.json"),
+        ("成本对照", "cost_comparison_results.json"),
+    ]
+    rows = []
+    for label, fname in specs:
+        data = read_json(DATA / fname, {}) or {}
+        issues = artifact_issues(data, analysis, config)
+        if issues:
+            rows.append(f"<li><b>{esc(label)}</b>：{esc('；'.join(issues))}</li>")
+    if not rows:
+        return ""
+    return (
+        '<div class="callout" style="border-left-color:#b91c1c;background:#fef2f2">'
+        "<b>产物新鲜度提示</b><ul>" + "".join(rows) + "</ul>"
+        "<p class=\"note\">这些结果不会在 <code>update</code> 中自动刷新。请运行 "
+        "<code>python -X utf8 invest_system/run.py all</code> 生成同源结果；"
+        "在此之前，相关页签的数字仅作历史参考。</p></div>"
+    )
+
+
+def render_validation_panel(analysis: dict | None = None, config: dict | None = None) -> str:
     """把回测、长周期、压力测试和尽调压缩成一个标签页。"""
+    analysis = analysis or {}
+    config = config or {}
+    bs = staleness_banner(analysis, config)
     bt = read_json(DATA / "backtest_results.json", {}) or {}
     lb = read_json(DATA / "long_backtest_results.json", {}) or {}
     st = read_json(DATA / "stress_2007_results.json", {}) or {}
@@ -397,6 +452,7 @@ def render_validation_panel() -> str:
   <div class="section-head">
     <div><span class="kicker">10 / VALIDATION</span><h2>回测、压力与尽调</h2></div>
   </div>
+  {bs}
   <p class="lede">把原先分散的 4 份报告压缩成一页：主回测、长周期、压力区间、收益归因、参数与成本敏感性。完整报告已移入 <b>归档/旧报告/</b>，本页只保留会影响决策的结论。</p>
   {kpis}
   <div class="two-col">
@@ -419,6 +475,109 @@ def render_validation_panel() -> str:
   <div class="panel source-panel">
     <h3>报告归档</h3>
     <p>原来的《回测报告》《长周期回测》《长周期压力测试》《机构化尽调报告》已移到 <b>归档/旧报告/</b>，不再放在根目录；本页由同一批 JSON 摘要自动生成。回测/压力/尽调摘要需在数据更新后运行对应脚本刷新，仪表盘只负责读取 JSON。</p>
+  </div>
+</section>
+</div>
+"""
+
+
+def _metric_row(source: str, name: str, data: dict, note: str = "") -> list[str]:
+    if not data:
+        return [esc(source), esc(name), "—", "—", "—", "—", esc(note)]
+    cagr = data.get("cagr")
+    mdd = data.get("mdd", data.get("max_drawdown"))
+    return [
+        esc(source), esc(name), _report_pct(cagr), _report_pct(mdd),
+        _report_num(data.get("sharpe")), _report_num(data.get("calmar")), esc(note),
+    ]
+
+
+def render_research_panel(analysis: dict, config: dict) -> str:
+    """策略研究页签：把 theme / satellite / timing / cost 放在同一张可比表里。"""
+    analysis = analysis or {}
+    config = config or {}
+    theme = read_json(DATA / "theme_erp_results.json", {}) or {}
+    sat = read_json(DATA / "satellite_rules_results.json", {}) or {}
+    timing = read_json(DATA / "timing_research_results.json", {}) or {}
+    cost = read_json(DATA / "cost_comparison_results.json", {}) or {}
+
+    rows: list[list[str]] = []
+    if theme:
+        rows.append(_metric_row("主题策略", "行业主题 ETF + ERP", theme.get("main") or {}, "90% 行业卫星 + 10% 红利"))
+        rows.append(_metric_row("主题策略", "同平均仓位静态", theme.get("static") or {}, "全行业等权对照"))
+        rows.append(_metric_row("主题策略", "60/40 基准", theme.get("benchmark") or {}, "60% 沪深300 + 40% 防御"))
+    if sat:
+        labels = {"valuation": "纯估值分位（现状做法）", "gate": "估值门槛（≤35%）", "gate_ex": "门槛+盈利排除"}
+        for key, label in labels.items():
+            rows.append(_metric_row("卫星规则", label, (sat.get("arms") or {}).get(key) or {}, "卫星合计≤10%，单只≤5%"))
+        rows.append(_metric_row("卫星规则", "现有 ERP 动态策略", sat.get("current") or {}, "主基线同口径"))
+    main_timing = (timing.get("main") or {}).get("2011-2026") or {}
+    if main_timing:
+        for name in (
+            "v3.2 基线（季度）",
+            "仅估值门控 ERP<4.5 减15pp（季末）",
+            "仅估值门控 ERP<4.5 减20pp（季末）",
+            "仅估值门控 ERP<4.5 减30pp（季末）",
+        ):
+            item = main_timing.get(name)
+            if item:
+                rows.append(_metric_row("择时研究", name, item.get("full") or {}, "月频/季末风险开关"))
+    if cost:
+        for key, label in (("static", "静态 80/20"), ("erp", "静态 + ERP"), ("industry", "行业轮动 + ERP")):
+            arm = (cost.get("arms") or {}).get(key) or {}
+            rows.append(_metric_row("成本对照", label, arm.get("net") or {}, "按资产类别计费与单边成本"))
+    table = _report_table(["来源", "方案", "年化", "最大回撤", "Sharpe", "Calmar", "说明"], rows) if rows else '<p class="note">尚未生成策略研究结果。</p>'
+
+    latest_theme = theme.get("latest") or {}
+    theme_picks = "、".join(latest_theme.get("picks") or []) or "—"
+    sat_items = (sat.get("contribution") or {}).get("items") or []
+    sat_txt = "；".join(
+        f"{esc(str(x.get('bucket')))} {_report_pct(x.get('contribution'), 2)}（权重 {_report_pct(x.get('share'), 1)}）"
+        for x in sat_items[:6]
+    ) or "—"
+    cur = timing.get("current") or {}
+    timing_txt = (
+        f"ERP {_report_num(cur.get('erp'), 2)}%，10Y-2Y {_report_num(cur.get('term'), 2)}pp；"
+        f"沪深300 {'低于' if cur.get('trend12') else '高于'} 12 月均线；"
+        f"趋势+估值门控 {'触发' if cur.get('trend12_gate4') else '未触发'}。"
+    ) if cur else "—"
+    conclusion = [str(x).replace("**", "").strip() for x in (timing.get("conclusion") or []) if str(x).strip()]
+    conclusion_html = "".join(f"<li>{esc(x)}</li>" for x in conclusion[:4]) or "<li>尚未生成。</li>"
+
+    return f"""
+<div class="tab-panel" id="panel-research" data-tab="research">
+<section id="research" class="section">
+  <div class="section-head">
+    <div><span class="kicker">11 / RESEARCH</span><h2>策略研究：候选方案与主策略同口径对比</h2></div>
+  </div>
+  {staleness_banner(analysis, config)}
+  <p class="lede">这里汇总 theme / satellite / timing / cost 四个研究脚本的结果。所有方案使用同一份数据面板、同一费用口径；研究结果只用于判断是否值得替换主策略，不自动进入配置。</p>
+  <div class="panel table-panel">
+    <table class="data-table">
+      <thead><tr><th>来源</th><th>方案</th><th>年化</th><th>最大回撤</th><th>Sharpe</th><th>Calmar</th><th>说明</th></tr></thead>
+      <tbody>{''.join('<tr>' + ''.join(f'<td>{c}</td>' for c in r) + '</tr>' for r in rows)}</tbody>
+    </table>
+  </div>
+  <div class="two-col">
+    <div class="panel">
+      <h3>主题策略最新持仓</h3>
+      <p class="note">调仓日 {esc(latest_theme.get('date', '—'))}；ERP {_report_num(latest_theme.get('erp'), 2)}%，权益 {_report_pct(latest_theme.get('equity'), 1)}。</p>
+      <p>{theme_picks}</p>
+    </div>
+    <div class="panel">
+      <h3>卫星规则贡献拆解</h3>
+      <p class="note">现有 ERP 动态策略的算术收益贡献。</p>
+      <p>{sat_txt}</p>
+    </div>
+  </div>
+  <div class="panel">
+    <h3>择时研究当前状态</h3>
+    <p class="note">{timing_txt}</p>
+    <ul class="plain-list">{conclusion_html}</ul>
+  </div>
+  <div class="panel source-panel">
+    <h3>结果来源</h3>
+    <p>theme_erp_results.json / satellite_rules_results.json / timing_research_results.json / cost_comparison_results.json。研究结果需运行 <code>run.py research</code> 刷新；如配置或数据已更新，顶部会提示过期。</p>
   </div>
 </section>
 </div>
@@ -528,7 +687,8 @@ def generate(analysis: dict, config: dict) -> Path:
             f"""
             <tr data-bucket="{esc(b['id'])}">
               <td><strong>{esc(b['name'])}</strong></td>
-              <td>{b['base']*100:.0f}%</td>
+              <td>{b.get('base_config', b['base'])*100:.0f}%</td>
+              <td>{b.get('base_adjusted', b['base'])*100:.1f}%</td>
               <td>{b['target']*100:.1f}%</td>
               <td class="amt" data-w="{b['target']}">—</td>
               <td class="amt" data-w="{b['target']}" data-kind="monthly_new">—</td>
@@ -613,7 +773,7 @@ def generate(analysis: dict, config: dict) -> Path:
 <body>
 <header class="hero">
   <div class="hero-inner">
-    <div class="eyebrow">PERSONAL INVESTMENT COMPASS · V3.2 SIMPLE</div>
+    <div class="eyebrow">PERSONAL INVESTMENT COMPASS · V{esc(config.get('meta',{}).get('version','4.0'))} SIMPLE</div>
     <h1>个人投资罗盘</h1>
     <p class="lede">{lede}</p>
     <div class="hero-meta">
@@ -632,6 +792,7 @@ def generate(analysis: dict, config: dict) -> Path:
     <button class="tab" data-tab="allocation">配置与执行</button>
     <button class="tab" data-tab="rebalance">再平衡与规则</button>
     <button class="tab" data-tab="validation">验证与尽调</button>
+    <button class="tab" data-tab="research">策略研究</button>
   </div>
   <div class="tab-inputs">
     <label>本金<input id="capital" type="number" min="0" step="10000" value="{int(config['profile'].get('capital',100000))}"></label>
@@ -795,7 +956,7 @@ def generate(analysis: dict, config: dict) -> Path:
   </div>
   <div class="panel table-panel">
     <table class="data-table" id="bucketTable">
-      <thead><tr><th>层级</th><th>基准</th><th>建议</th><th>目标金额</th><th>每月定投</th><th>估值</th><th>确定性</th><th>机会分</th><th>机会温度</th></tr></thead>
+      <thead><tr><th>层级</th><th>配置基准</th><th>估值调整后</th><th>建议</th><th>目标金额</th><th>每月定投</th><th>估值</th><th>确定性</th><th>机会分</th><th>机会温度</th></tr></thead>
       <tbody>{''.join(bucket_table_rows)}</tbody>
     </table>
   </div>
@@ -925,7 +1086,9 @@ def generate(analysis: dict, config: dict) -> Path:
 </section>
 </div>
 
-{render_validation_panel()}
+{render_validation_panel(analysis, config)}
+
+{render_research_panel(analysis, config)}
 
 </main>
 
@@ -981,7 +1144,7 @@ def generate_markdown(analysis: dict, config: dict) -> Path:
     erp_bands = rules.get("erp_bands", [])
     erp_cap = max((float(w) for _, w in erp_bands), default=max_eq)
     lines: list[str] = []
-    lines.append("# 个人投资框架 v3.8（ERP 定仓位 × 红利核心 × 质量价值）")
+    lines.append(f"# 个人投资框架 v{config['meta'].get('version','4.0')}（ERP 定仓位 × 红利核心 × 质量价值）")
     lines.append("")
     lines.append(f"> 配置版本：v{config['meta'].get('version','3.2')} ｜ 生成时间：{analysis['generated_at']} ｜ 数据截止：申万 {as_of.get('sw','—')}、中证 {as_of.get('cs','—')}、国债 {as_of.get('treasury','—')}")
     lines.append("> 配套仪表盘：根目录 `投资仪表盘.html` ｜ 软件目录：根目录 `invest_system/` ｜ 本文由程序自动生成，不构成投资建议。")
@@ -1005,7 +1168,8 @@ def generate_markdown(analysis: dict, config: dict) -> Path:
             continue
         rows.append([
             b["name"],
-            f"{b['base']*100:.0f}%",
+            f"{b.get('base_config', b['base'])*100:.0f}%",
+            f"{b.get('base_adjusted', b['base'])*100:.1f}%",
             f"{b['target']*100:.1f}%",
             fmt_money(b["target_amount"]),
             fmt_money(b["monthly_amount"]),
@@ -1014,7 +1178,7 @@ def generate_markdown(analysis: dict, config: dict) -> Path:
             f"{b['score']:.0f}",
             b["temperature"],
         ])
-    lines.append(_md_table(["层级", "基准", "建议", "目标金额", "每月定投", "估值", "确定性", "机会分", "机会温度"], rows))
+    lines.append(_md_table(["层级", "配置基准", "估值调整后", "建议", "目标金额", "每月定投", "估值", "确定性", "机会分", "机会温度"], rows))
     lines.append("")
 
     lines.append("## 3. 行业估值全景")
@@ -1662,7 +1826,7 @@ function applySectorFilter(f){
 }
 
 function showTab(id, push=true){
-  const map = {overview:'overview', industries:'industries', sector:'sector', resources:'resources', ai:'resources', allocation:'allocation', plan:'allocation', rebalance:'rebalance', rules:'rebalance', validation:'validation'};
+  const map = {overview:'overview', industries:'industries', sector:'sector', resources:'resources', ai:'resources', allocation:'allocation', plan:'allocation', rebalance:'rebalance', rules:'rebalance', validation:'validation', research:'research'};
   const target = map[id] || 'overview';
   $$('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === target));
   $$('.tab-panel').forEach(p => p.classList.toggle('active', p.dataset.tab === target));

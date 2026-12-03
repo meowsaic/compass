@@ -108,7 +108,7 @@ def table(headers: list[str], rows: list[list[str]], highlight: int | None = Non
 
 def main() -> None:
     _log("加载面板...")
-    panels = bt.build_panels()
+    panels = bt.build_panels(patch_pe=False)
     pe = load_lg_pe()
     cfg = common.load_config()
 
@@ -130,9 +130,8 @@ def main() -> None:
     )
 
     _log("运行对照...")
-    bt.START = "2007-03-31"
-    s_bench = bt.run_static({"cs:000300": 0.60, "defensive": 0.35, "gold": 0.05}, p_static)
-    s_300 = bt.run_static({"cs:000300": 1.0}, p_static)
+    s_bench = bt.run_static({"cs:000300": 0.60, "defensive": 0.35, "gold": 0.05}, p_static, start="2007-03-31")
+    s_300 = bt.run_static({"cs:000300": 1.0}, p_static, start="2007-03-31")
 
     # 静态当前配置：假设 ERP 没有减仓，2007-10 高点起持有当前目标权重
     w_static_now = {
@@ -239,7 +238,11 @@ def main() -> None:
     ]
 
     result = {
+        "schema_version": 2,
+        "config_version": str(cfg.get("meta", {}).get("version", "unknown")),
         "generated_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M"),
+        "data_as_of": str(s_ext.index.max().date()),
+        "params": {"start": "2007-03-31", "benchmark": "60/35/5", "fees": "同主回测"},
         "data_start": "2007-04",
         "data_end": str(s_ext.index.max().date()),
         "pe_source": "乐咕乐股 stock_index_pe_lg 静态市盈率 2005-04 起；2011-06 后接中证 PE",

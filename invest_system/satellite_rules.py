@@ -28,14 +28,11 @@ if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
 import backtest as bt  # noqa: E402
-import fetch  # noqa: E402
 import model  # noqa: E402
 from common import DATA, band_lookup, load_config  # noqa: E402
 
 # 使用已补齐的申万月度数据；原 sw_monthly.csv 保留不动
 FILLED_SW = DATA / "sw_monthly_filled.csv"
-if FILLED_SW.exists():
-    fetch.fetch_sw_monthly = lambda **kw: pd.read_csv(FILLED_SW, encoding="utf-8-sig")
 
 SAT_TOTAL = 0.10
 SAT_SINGLE = 0.05
@@ -44,12 +41,6 @@ OVERSEAS = 0.05
 BROAD_BASE = 11.0
 DIVIDEND_BASE = 26.0
 START = "2011-03-31"
-
-# 申万行业改名：同一代码在不同年份名称不同，统一成常用名，避免统计被拆成两行
-CANON_NAME = {
-    "801040": "钢铁",
-    "801030": "基础化工",
-}
 
 NAME_BUCKET = {
     "cs:000300": "宽基核心",
@@ -69,7 +60,20 @@ def _last_on_or_before(s: pd.Series, d: pd.Timestamp):
     return float(s.iloc[-1])
 
 
-def industry_state(g: pd.DataFrame, t: pd.Timestamp) -> dict | None:
+def research_params(config: dict) -> dict:
+    p = dict((config.get("research") or {}).get("satellite") or {})
+    return {
+        "start": str(p.get("start", START)),
+        "sat_total": float(p.get("sat_total", SAT_TOTAL)),
+        "sat_single": float(p.get("sat_single", SAT_SINGLE)),
+        "gate_pct": float(p.get("gate_pct", GATE_PCT)),
+        "overseas": float(p.get("overseas", OVERSEAS)),
+        "broad_base": float(p.get("broad_base", BROAD_BASE)),
+        "dividend_base": float(p.get("dividend_base", DIVIDEND_BASE)),
+    }
+
+
+def industry_state(g: pd.DataFrame, t: pd.Timestamp, config: dict) -> dict | None:
     """单个行业在 t 时点的估值分位、盈利趋势。"""
     g = g.sort_values("date")
     g = g[g["date"] <= t]
@@ -81,7 +85,7 @@ def industry_state(g: pd.DataFrame, t: pd.Timestamp) -> dict | None:
     if pe <= 0 or pb <= 0 or close <= 0:
         return None
     code = str(last["code"])
-    cyclical = code in model.CYCLICAL_CODES
+    cyclical = model.is_cyclical(code, config)
     pct_series = pd.to_numeric(g["pb" if cyclical else "pe"], errors="coerce").dropna()
     if len(pct_series) < 36:
         return None
@@ -106,7 +110,7 @@ def industry_state(g: pd.DataFrame, t: pd.Timestamp) -> dict | None:
     roe3 = float(roe_recent.mean()) if len(roe_recent) >= 24 else None
     return {
         "code": code,
-        "name": CANON_NAME.get(code, str(last["name"])),
+        "name": model.name_overrides(config).get(code, str(last["name"])),
         "ref": f"sw:{code}",
         "val_pct": val_pct,
         "cyclical": cyclical,
@@ -130,25 +134,25 @@ def exclusion_reason(s: dict) -> str | None:
     return "；".join(reasons) if reasons else None
 
 
-def all_states(panels: dict, t: pd.Timestamp) -> list[dict]:
+def all_states(panels: dict, t: pd.Timestamp, config: dict) -> list[dict]:
     out = []
     for _, g in panels["sw"].groupby("code"):
-        st = industry_state(g, t)
+        st = industry_state(g, t, config)
         if st is not None:
             out.append(st)
     return out
 
 
-def select(panels: dict, t: pd.Timestamp, mode: str) -> tuple[list[dict], list[dict]]:
-    states = all_states(panels, t)
+def select(panels: dict, t: pd.Timestamp, config: dict, mode: str, gate_pct: float = GATE_PCT) -> tuple[list[dict], list[dict]]:
+    states = all_states(panels, t, config)
     if mode == "valuation":
         cand = list(states)
     elif mode == "gate":
-        cand = [s for s in states if s["val_pct"] <= GATE_PCT]
+        cand = [s for s in states if s["val_pct"] <= gate_pct]
     elif mode == "gate_ex":
         cand = [
             s for s in states
-            if s["val_pct"] <= GATE_PCT and exclusion_reason(s) is None
+            if s["val_pct"] <= gate_pct and exclusion_reason(s) is None
         ]
     else:
         raise ValueError(f"未知规则：{mode}")
@@ -159,20 +163,35 @@ def select(panels: dict, t: pd.Timestamp, mode: str) -> tuple[list[dict], list[d
 
 def erp_at(panels: dict, t: pd.Timestamp) -> float:
     cs = panels["cs"]["000300"]
-    sub = cs[cs["date"] <= t]
-    pe = float(pd.to_numeric(sub.iloc[-1]["pe"], errors="coerce")) if len(sub) else None
+    sub = cs[cs["date"] <= t].dropna(subset=["pe"])
+    if sub.empty:
+        raise ValueError(f"{t.date()} 缺少沪深300 PE，无法计算 ERP")
+    pe = float(pd.to_numeric(sub.iloc[-1]["pe"], errors="coerce"))
     tr = panels["treasury"]
     trs = tr[tr["date"] <= t].dropna(subset=["cn10y"])
-    y10 = float(trs.iloc[-1]["cn10y"]) if len(trs) else 1.8
-    return (100.0 / pe - y10) if pe and pe > 0 else 3.0
+    if trs.empty:
+        raise ValueError(f"{t.date()} 缺少 10Y 国债收益率，无法计算 ERP")
+    y10 = float(trs.iloc[-1]["cn10y"])
+    return model.erp_value(pe, y10)
 
 
-def target_weights(panels: dict, config: dict, t: pd.Timestamp, mode: str):
+def target_weights(
+    panels: dict,
+    config: dict,
+    t: pd.Timestamp,
+    mode: str,
+    sat_total: float = SAT_TOTAL,
+    sat_single: float = SAT_SINGLE,
+    gate_pct: float = GATE_PCT,
+    overseas: float = OVERSEAS,
+    broad_base: float = BROAD_BASE,
+    dividend_base: float = DIVIDEND_BASE,
+):
     erp = erp_at(panels, t)
     equity = float(band_lookup(erp, config["rules"]["erp_bands"])[1])
     equity = min(equity, float(config["rules"].get("max_equity", 0.70)))
 
-    picks, states = select(panels, t, mode)
+    picks, states = select(panels, t, config, mode, gate_pct)
     if equity <= 0:
         return {"defensive": 1.0}, {
             "erp": erp,
@@ -183,21 +202,21 @@ def target_weights(panels: dict, config: dict, t: pd.Timestamp, mode: str):
             "picks": [],
             "states": states,
         }
-    sat_budget = min(SAT_TOTAL, max(0.0, equity - OVERSEAS))
-    used = len(picks) * SAT_SINGLE
-    core_budget = max(0.0, equity - OVERSEAS - sat_budget)
+    sat_budget = min(sat_total, max(0.0, equity - overseas))
+    used = len(picks) * sat_single
+    core_budget = max(0.0, equity - overseas - sat_budget)
     max_div = float(config["rules"].get("max_dividend", 0.30))
-    dividend = min(core_budget * DIVIDEND_BASE / (BROAD_BASE + DIVIDEND_BASE), max_div)
+    dividend = min(core_budget * dividend_base / (broad_base + dividend_base), max_div)
     broad = max(0.0, core_budget - dividend)
 
     w = {
         "cs:000300": broad,
         "cs:930955": dividend,
-        "overseas": OVERSEAS,
+        "overseas": overseas,
         "defensive": 1.0 - equity + (sat_budget - used),
     }
     for s in picks:
-        w[s["ref"]] = SAT_SINGLE
+        w[s["ref"]] = sat_single
     total = sum(w.values())
     w = {k: v / total for k, v in w.items() if v > 0}
     info = {
@@ -303,10 +322,12 @@ def qstats(series: pd.Series, bench: pd.Series, rows: list[dict], label: str) ->
 
 
 def run_rule_arm(panels: dict, config: dict, mode: str, label: str, bench, rows):
-    qs = quarter_dates(panels)
+    p = research_params(config)
+    qs = quarter_dates(panels, p["start"])
+    params = {k: p[k] for k in ("sat_total", "sat_single", "gate_pct", "overseas", "broad_base", "dividend_base")}
     schedule, meta = {}, {}
     for t in qs:
-        w, info = target_weights(panels, config, t, mode)
+        w, info = target_weights(panels, config, t, mode, **params)
         schedule[t] = w
         meta[t] = info
     series, logs, turnover = run_schedule(schedule, panels)
@@ -343,7 +364,7 @@ def contribution_analysis(panels: dict, config: dict):
     """现有策略的卫星桶贡献拆解 + 反事实。"""
     cur_cfg = bt.overlay_config(config, "static_weights")
     series, logs, _ = bt.run_weights(
-        cur_cfg, panels, fee=True, cache={}, wcache={}, tag="current"
+        cur_cfg, panels, start=research_params(config)["start"], fee=True, cache={}, wcache={}, tag="current"
     )
     series = series.sort_index()
     ret = panels["ret"]
@@ -416,15 +437,16 @@ def contribution_analysis(panels: dict, config: dict):
 
 def main() -> None:
     config = load_config()
-    panels = bt.build_panels()
+    p = research_params(config)
+    panels = bt.build_panels(sw_file=FILLED_SW)
     ret = panels["ret"]
-    qs = quarter_dates(panels)
+    qs = quarter_dates(panels, p["start"])
     rows = []
     for i, t in enumerate(qs):
         nxt = qs[i + 1] if i + 1 < len(qs) else ret.index.max()
         rows.append({"date": t.strftime("%Y-%m-%d"), "end": nxt.strftime("%Y-%m-%d")})
 
-    bench_series = bt.run_static({"cs:000300": 0.60, "defensive": 0.40}, panels).sort_index()
+    bench_series = bt.run_static({"cs:000300": 0.60, "defensive": 0.40}, panels, start=p["start"]).sort_index()
     bench = {k: float(v) for k, v in bt.metrics(bench_series).items()}
 
     arms = {}
@@ -440,7 +462,7 @@ def main() -> None:
 
     cur_cfg = bt.overlay_config(config, "static_weights")
     cur_s, cur_logs, _ = bt.run_weights(
-        cur_cfg, panels, fee=True, cache={}, wcache={}, tag="current"
+        cur_cfg, panels, start=p["start"], fee=True, cache={}, wcache={}, tag="current"
     )
     cur_s = cur_s.sort_index()
     current = qstats(cur_s, bench_series, rows, "现有 ERP 动态策略")
@@ -461,8 +483,8 @@ def main() -> None:
     excluded, reasons = Counter(), Counter()
     gate_counts, after_counts = [], []
     for t in qs:
-        states = all_states(panels, t)
-        gate = [s for s in states if s["val_pct"] <= GATE_PCT]
+        states = all_states(panels, t, config)
+        gate = [s for s in states if s["val_pct"] <= p["gate_pct"]]
         after = [s for s in gate if exclusion_reason(s) is None]
         gate_counts.append(len(gate))
         after_counts.append(len(after))
@@ -475,7 +497,7 @@ def main() -> None:
     exclusion = {
         "top_excluded": excluded.most_common(15),
         "reasons": [{"reason": k, "count": int(v)} for k, v in reasons.most_common()],
-        "avg_industries": float(np.mean([len(all_states(panels, t)) for t in qs])),
+        "avg_industries": float(np.mean([len(all_states(panels, t, config)) for t in qs])),
         "avg_gate": float(np.mean(gate_counts)),
         "avg_after_exclusion": float(np.mean(after_counts)),
     }
@@ -483,15 +505,18 @@ def main() -> None:
     contrib = contribution_analysis(panels, config)
 
     out = {
+        "schema_version": model.SCHEMA_VERSION,
+        "config_version": str(config.get("meta", {}).get("version", "unknown")),
+        "data_as_of": str(ret.index.max().date()),
         "meta": {
             "start": rows[0]["date"],
             "end": rows[-1]["end"],
             "months": int(len(cur_s)),
             "quarters": len(rows),
-            "sat_total_cap": SAT_TOTAL,
-            "sat_single_cap": SAT_SINGLE,
-            "gate_pct": GATE_PCT,
-            "overseas": OVERSEAS,
+            "sat_total_cap": p["sat_total"],
+            "sat_single_cap": p["sat_single"],
+            "gate_pct": p["gate_pct"],
+            "overseas": p["overseas"],
             "core_rule": "ERP 定总权益；宽基/红利固定比例（红利≤30%）；防御为剩余",
         },
         "arms": arms,

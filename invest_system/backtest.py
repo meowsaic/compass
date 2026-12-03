@@ -150,11 +150,53 @@ def to_monthly(df: pd.DataFrame, value: str = "close") -> pd.Series:
     return s
 
 
-def build_panels() -> dict[str, Any]:
-    sw = fetch.fetch_sw_monthly(years=20)
+def _patch_pe_with_lg(cs: dict[str, pd.DataFrame]) -> tuple[dict[str, pd.DataFrame], str]:
+    """用乐咕静态 PE 补齐 000300 在 2011-06 之前的缺失段。
+
+    中证官网 PE 从 2011-06 才有；主回测若直接用空值会退化成默认 ERP。
+    这里只补“中证 PE 起点之前”的区间，之后仍用中证口径，并在结果里注明。
+    """
+    cache = LONG_DIR / "000300_pe_lg.csv"
+    if not cache.exists() or "000300" not in cs:
+        return cs, "csindex"
+    pe = read_csv(cache)
+    if pe.empty:
+        return cs, "csindex"
+    pe["date"] = pd.to_datetime(pe["date"]).dt.to_period("M").dt.to_timestamp("M")
+    col = "static_pe" if "static_pe" in pe.columns else "rolling_pe"
+    m = pe[["date", col]].rename(columns={col: "pe_lg"}).dropna().sort_values("date")
+    out = {k: v.copy() for k, v in cs.items()}
+    x = out["000300"].copy()
+    x["date"] = pd.to_datetime(x["date"])
+    x = x.sort_values("date")
+    x = pd.merge_asof(x, m, on="date", direction="backward")
+    first_cs = x.loc[x["pe"].notna(), "date"].min()
+    mask = (x["date"] < first_cs) & x["pe"].isna() & x["pe_lg"].notna()
+    x.loc[mask, "pe"] = x.loc[mask, "pe_lg"]
+    out["000300"] = x[["date", "close", "pe", "name"]].copy()
+    return out, "legulegu_static_pe_until_2011-06 + csindex_pe"
+
+
+def build_panels(
+    sw_monthly: pd.DataFrame | None = None,
+    sw_file: Path | None = None,
+    patch_pe: bool = True,
+) -> dict[str, Any]:
+    """构建回测面板。
+
+    sw_monthly / sw_file 显式指定申万月度数据源，供回测与研究脚本复用；
+    不再通过 monkeypatch fetch.fetch_sw_monthly 传递上下文。
+    """
+    if sw_monthly is None and sw_file is not None:
+        sw_monthly = read_csv(sw_file)
+    sw = sw_monthly if sw_monthly is not None else fetch.fetch_sw_monthly(years=20)
+    sw = sw.copy()
     sw["date"] = pd.to_datetime(sw["date"]).dt.to_period("M").dt.to_timestamp("M")
     sw = sw.sort_values(["date", "code"])
     cs = {code: fetch_cs_long(code) for code in CS_CODES}
+    pe_source = "csindex"
+    if patch_pe:
+        cs, pe_source = _patch_pe_with_lg(cs)
     treasury = fetch_treasury_long()
     validate_treasury_long(treasury)
     gold = fetch_gold()
@@ -218,6 +260,7 @@ def build_panels() -> dict[str, Any]:
         "money_ret": money_ret,
         "def_ret": def_ret,
         "all_dates": all_dates,
+        "pe_source": pe_source,
     }
 
 
@@ -258,20 +301,21 @@ def weights_at(
     tr = panels["treasury"]
     tr_slice = tr[tr["date"] <= t].dropna(subset=["cn10y"])
     if tr_slice.empty:
-        y10 = 1.8
-        tr_date = as_of
-    else:
-        y10 = float(tr_slice.iloc[-1]["cn10y"])
-        tr_date = str(pd.to_datetime(tr_slice.iloc[-1]["date"]).date())
+        raise ValueError(f"{as_of} 缺少 10Y 国债收益率，无法计算 ERP")
+    y10 = float(tr_slice.iloc[-1]["cn10y"])
+    tr_date = str(pd.to_datetime(tr_slice.iloc[-1]["date"]).date())
 
-    # ERP 必须显式传入：缓存命中时快速路径没有完整 cs_hist，不能让它退化成默认值
+    # ERP 缺数据时显式报错：不静默退化成默认值
     cs300 = panels["cs"].get("000300")
-    pe300 = None
-    if cs300 is not None and len(cs300):
-        sub = cs300[cs300["date"] <= t]
-        if len(sub):
-            pe300 = pd.to_numeric(sub.iloc[-1]["pe"], errors="coerce")
-    erp_val = float(100.0 / pe300 - y10) if pe300 is not None and pe300 > 0 else 3.0
+    if cs300 is None or not len(cs300):
+        raise ValueError(f"{as_of} 缺少沪深300 PE 历史，无法计算 ERP")
+    # 中证官网 PE 只在部分交易日有值；取 t 之前最后一个有效 PE，避免
+    # 取到 NaN 后又静默退回默认值（这是旧实现的主要误导来源）。
+    sub = cs300[cs300["date"] <= t].dropna(subset=["pe"])
+    if sub.empty:
+        raise ValueError(f"{as_of} 之前没有有效的沪深300 PE，无法计算 ERP")
+    pe300 = pd.to_numeric(sub.iloc[-1]["pe"], errors="coerce")
+    erp_val = model.erp_value(pe300, y10)
 
     # 滚动波动率（风险平价变体用）：只用 t 及之前的数据，无未来函数
     ret_hist = panels["ret"].loc[panels["ret"].index <= t]
@@ -733,6 +777,7 @@ def run_weights(
 def run_vol_monthly(
     config: dict,
     panels: dict,
+    start: str = START,
     vol_threshold: float = 0.15,
     cut: float = 0.10,
     window: int = 12,
@@ -750,7 +795,7 @@ def run_vol_monthly(
     用于排除牛市急涨引起的波动误报。
     """
     dates = panels["all_dates"]
-    first_q = next(d for d in dates if d >= pd.Timestamp(START) and d.month in (3, 6, 9, 12))
+    first_q = next(d for d in dates if d >= pd.Timestamp(start) and d.month in (3, 6, 9, 12))
     months = [d for d in dates if d >= first_q]
     ret = panels["ret"]
     strat_ret: list[float] = []
@@ -828,10 +873,11 @@ def run_static(
     panels: dict,
     fee: bool = True,
     rebalance_months: tuple[int, ...] = (3, 6, 9, 12),
+    start: str = START,
 ) -> pd.Series:
     """固定权重组合：只在指定月份调回目标，其余时间随行情漂移。"""
     dates = panels["all_dates"]
-    q_dates = [d for d in dates if d >= pd.Timestamp(START) and d.month in rebalance_months]
+    q_dates = [d for d in dates if d >= pd.Timestamp(start) and d.month in rebalance_months]
     ret = panels["ret"]
     vals: list[float] = []
     idx: list[pd.Timestamp] = []
@@ -896,11 +942,12 @@ def run_band(
     panels: dict,
     band: float = 0.05,
     fee: bool = True,
+    start: str = START,
 ):
     """涨跌幅触发：每月末检查，任一大类偏离目标达到 band 才整体调回。"""
     dates = panels["all_dates"]
     ret = panels["ret"]
-    months = [d for d in dates if d > pd.Timestamp(START)]
+    months = [d for d in dates if d > pd.Timestamp(start)]
     w = dict(weights)
     vals: list[float] = []
     idx: list[pd.Timestamp] = []
@@ -943,12 +990,13 @@ def run_target_band(
     cache: dict | None = None,
     wcache: dict | None = None,
     tag: str | None = None,
+    start: str = START,
 ):
     """季度更新目标、偏离达标才动手：把“估值决定仓位”和“涨跌带省操作”合在一起。"""
     dates = panels["all_dates"]
     ret = panels["ret"]
-    months = [d for d in dates if d > pd.Timestamp(START)]
-    target = weights_at(config, panels, pd.Timestamp(START), cache=cache, wcache=wcache, tag=tag)
+    months = [d for d in dates if d > pd.Timestamp(start)]
+    target = weights_at(config, panels, pd.Timestamp(start), cache=cache, wcache=wcache, tag=tag)
     current = dict(target)
     kb = config_key_bucket(config)
     vals: list[float] = []
@@ -986,6 +1034,7 @@ def run_trigger(
     cache: dict | None = None,
     wcache: dict | None = None,
     tag: str | None = None,
+    start: str = START,
 ):
     """季度调仓 + 条件触发（低频）：
     - single_gain：单一持仓自上次调仓涨幅达到阈值，减回目标，差额转入防御；
@@ -993,8 +1042,8 @@ def run_trigger(
     """
     dates = panels["all_dates"]
     ret = panels["ret"]
-    months = [d for d in dates if d > pd.Timestamp(START)]
-    target = weights_at(config, panels, pd.Timestamp(START), cache=cache, wcache=wcache, tag=tag)
+    months = [d for d in dates if d > pd.Timestamp(start)]
+    target = weights_at(config, panels, pd.Timestamp(start), cache=cache, wcache=wcache, tag=tag)
     current = dict(target)
     nav = {k: 1.0 for k in current}
     port_nav = 1.0
@@ -1063,6 +1112,7 @@ def run_asset_rules(
     cache: dict | None = None,
     wcache: dict | None = None,
     tag: str | None = None,
+    start: str = START,
 ):
     """季度调仓 + 单资产条件：
     - asset_band：单资产权重偏离目标达到阈值，调回目标；
@@ -1071,8 +1121,8 @@ def run_asset_rules(
     """
     dates = panels["all_dates"]
     ret = panels["ret"]
-    months = [d for d in dates if d > pd.Timestamp(START)]
-    target = weights_at(config, panels, pd.Timestamp(START), cache=cache, wcache=wcache, tag=tag)
+    months = [d for d in dates if d > pd.Timestamp(start)]
+    target = weights_at(config, panels, pd.Timestamp(start), cache=cache, wcache=wcache, tag=tag)
     current = dict(target)
     nav = {k: 1.0 for k in current}
     armed = {k: True for k in current}
@@ -1167,7 +1217,7 @@ def erp_panel(panels: dict) -> pd.Series:
     tr["date"] = pd.to_datetime(tr["date"])
     y10 = tr.set_index("date")["cn10y"].resample("ME").last()
     df = pd.DataFrame({"pe": pe, "y10": y10}).ffill()
-    return (100.0 / df["pe"] - df["y10"]).dropna()
+    return model.erp_series(df["pe"], df["y10"])
 
 
 def erp_target(
@@ -1179,7 +1229,9 @@ def erp_target(
     gold: float = 0.05,
 ) -> dict[str, float]:
     hist = erp[erp.index <= t]
-    e = float(hist.iloc[-1]) if len(hist) else 3.0
+    if hist.empty:
+        raise ValueError(f"{t.date()} 缺少 ERP 数据")
+    e = float(hist.iloc[-1])
     eq = bands[-1][1]
     for th, w in bands:
         if e >= th:
@@ -1199,11 +1251,12 @@ def run_dynamic_target(
     panels: dict,
     rebalance_months: tuple[int, ...] = (3, 6, 9, 12),
     fee: bool = True,
+    start: str = START,
 ) -> pd.Series:
     """按给定目标函数做季度调仓，用于 ERP 等外部信号。"""
     dates = panels["all_dates"]
     ret = panels["ret"]
-    q_dates = [d for d in dates if d >= pd.Timestamp(START) and d.month in rebalance_months]
+    q_dates = [d for d in dates if d >= pd.Timestamp(start) and d.month in rebalance_months]
     current: dict[str, float] = {"defensive": 1.0}
     vals: list[float] = []
     idx: list[pd.Timestamp] = []
@@ -1973,10 +2026,36 @@ def main() -> None:
             "per_year": len(singles) / years,
         }
 
+    config_refs = {
+        str(m.get("ref"))
+        for b in config.get("buckets", [])
+        for m in b.get("members", [])
+        if m.get("ref")
+    }
+    available_refs_set = {f"sw:{c}" for c in panels["sw"]["code"].astype(str).unique()}
+    available_refs_set |= {f"cs:{c}" for c, d in panels["cs"].items() if d is not None and len(d)}
+    missing_refs = sorted(config_refs - available_refs_set)
+
     write_json(
         RESULT_JSON,
         {
+            "schema_version": model.SCHEMA_VERSION,
+            "config_version": str(config.get("meta", {}).get("version", "unknown")),
             "generated_at": now_str(),
+            "data_as_of": str(panels["all_dates"].max().date()),
+            "params": {
+                "start": START,
+                "final_variant": FINAL_VARIANT,
+                "fees": FEE_RATES,
+                "cs_codes": CS_CODES,
+                "cs_dividend_yield": "DY_CONST 固定股息率近似（回测）；仪表盘用中证官网最新股息率分位",
+            },
+            "data_coverage": {
+                "missing_refs": missing_refs,
+                "sw_months": int(panels["sw"]["date"].nunique()),
+                "sw_start": str(panels["sw"]["date"].min().date()),
+                "sw_end": str(panels["sw"]["date"].max().date()),
+            },
             "start": df.index.min().strftime("%Y-%m-%d"),
             "end": df.index.max().strftime("%Y-%m-%d"),
             "design_period": [str(pd.Timestamp(START).date()), str(DESIGN_END.date())],
