@@ -84,6 +84,7 @@ def _last_on_or_before(df: pd.DataFrame, t: pd.Timestamp, col: str) -> float:
 
 def main() -> None:
     cfg = load_config()
+    start = str(((cfg.get("research") or {}).get("long_window") or {}).get("start", START))
     _log("加载长周期面板...")
     panels = _load_panels()
     pe = stress.load_lg_pe()
@@ -95,14 +96,14 @@ def main() -> None:
 
     _log("运行 v3.2 长周期回测...")
     s, wlog, turnover_log = bt.run_weights(
-        cfg, p_static, start=START, cache={}, wcache={}, tag="long"
+        cfg, p_static, start=start, cache={}, wcache={}, tag="long"
     )
     _log(f"完成：{len(s)} 个月，{s.index.min().date()} → {s.index.max().date()}")
 
     _log("运行对照组合...")
-    s_bench = bt.run_static({"cs:000300": 0.60, "defensive": 0.35, "gold": 0.05}, p_static, start=START)
-    s_300 = bt.run_static({"cs:000300": 1.0}, p_static, start=START)
-    s_static_now = bt.run_static(dict(wlog[-1]["weights"]), p_static, start=START)
+    s_bench = bt.run_static({"cs:000300": 0.60, "defensive": 0.35, "gold": 0.05}, p_static, start=start)
+    s_300 = bt.run_static({"cs:000300": 1.0}, p_static, start=start)
+    s_static_now = bt.run_static(dict(wlog[-1]["weights"]), p_static, start=start)
     static_2008 = bt.metrics(bt.slice_period(s_static_now, "2008-01-01", "2008-12-31"))
 
     _log("运行 2011 起主基线（原始申万月度 + 乐咕 PE 补齐，复现现有主回测口径）...")
@@ -250,8 +251,8 @@ def main() -> None:
         "config_version": str(cfg.get("meta", {}).get("version", "unknown")),
         "generated_at": now_str(),
         "data_as_of": str(s.index.max().date()),
-        "params": {"start": START, "benchmark": "60/35/5", "fees": "同主回测"},
-        "window": {"start": "2006-12-31", "end": str(s.index.max().date()), "months": len(s)},
+        "params": {"start": start, "benchmark": "60/35/5", "fees": "同主回测"},
+        "window": {"start": start, "end": str(s.index.max().date()), "months": len(s)},
         "data": {
             "sw_monthly_filled": {
                 "start": str(panels["ret"].index.min().date()),

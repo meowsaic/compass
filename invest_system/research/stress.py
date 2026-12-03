@@ -31,6 +31,7 @@ if str(BASE) not in sys.path:
 from engine import backtest as bt  # noqa: E402
 from render.backtest_report import CSS, svg_drawdown, svg_lines  # noqa: E402
 from core.config import load_config  # noqa: E402
+from core.html import md_table, table  # noqa: E402
 from core.paths import ARCHIVE_REPORTS, DATA  # noqa: E402
 
 HTML_OUT = ARCHIVE_REPORTS / "长周期压力测试.html"
@@ -100,6 +101,7 @@ def main() -> None:
     panels = bt.build_panels(patch_pe=False)
     pe = load_lg_pe()
     cfg = load_config()
+    start = str(((cfg.get("research") or {}).get("stress") or {}).get("start", "2007-03-31"))
 
     p_static, first_cs, filled_static = patch_panels(panels, pe, "static_pe")
     p_roll, _, filled_roll = patch_panels(panels, pe, "rolling_pe")
@@ -107,20 +109,20 @@ def main() -> None:
 
     _log("运行扩展版（静态 PE）...")
     s_ext, wlog_ext, _ = bt.run_weights(
-        cfg, p_static, start="2007-03-31", cache={}, wcache={}, tag="ext_static"
+        cfg, p_static, start=start, cache={}, wcache={}, tag="ext_static"
     )
     _log("运行扩展版（滚动 PE 敏感性）...")
     s_roll, _, _ = bt.run_weights(
-        cfg, p_roll, start="2007-03-31", cache={}, wcache={}, tag="ext_roll"
+        cfg, p_roll, start=start, cache={}, wcache={}, tag="ext_roll"
     )
     _log("运行主基线...")
     s_base, _, _ = bt.run_weights(
-        common.load_config(), bt.build_panels(), start="2011-03-31", cache={}, wcache={}, tag="base"
+        load_config(), bt.build_panels(), start="2011-03-31", cache={}, wcache={}, tag="base"
     )
 
     _log("运行对照...")
-    s_bench = bt.run_static({"cs:000300": 0.60, "defensive": 0.35, "gold": 0.05}, p_static, start="2007-03-31")
-    s_300 = bt.run_static({"cs:000300": 1.0}, p_static, start="2007-03-31")
+    s_bench = bt.run_static({"cs:000300": 0.60, "defensive": 0.35, "gold": 0.05}, p_static, start=start)
+    s_300 = bt.run_static({"cs:000300": 1.0}, p_static, start=start)
 
     # 静态当前配置：假设 ERP 没有减仓，2007-10 高点起持有当前目标权重
     w_static_now = {
@@ -231,7 +233,7 @@ def main() -> None:
         "config_version": str(cfg.get("meta", {}).get("version", "unknown")),
         "generated_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M"),
         "data_as_of": str(s_ext.index.max().date()),
-        "params": {"start": "2007-03-31", "benchmark": "60/35/5", "fees": "同主回测"},
+        "params": {"start": start, "benchmark": "60/35/5", "fees": "同主回测"},
         "data_start": "2007-04",
         "data_end": str(s_ext.index.max().date()),
         "pe_source": "乐咕乐股 stock_index_pe_lg 静态市盈率 2005-04 起；2011-06 后接中证 PE",

@@ -650,9 +650,15 @@ def build_report(results: dict, config: dict) -> str:
 
 
 def main() -> None:
+    global START, LONG_START, DESIGN_END, VALID_START
     _log("加载面板...")
     panels, panels_static = load_panels()
     config = load_config()
+    p = (config.get("research") or {}).get("timing") or {}
+    START = str(p.get("start", START))
+    LONG_START = str(p.get("long_start", LONG_START))
+    DESIGN_END = str(p.get("design_end", DESIGN_END))
+    VALID_START = str(p.get("valid_start", VALID_START))
     base_cfg = bt.overlay_config(config, "static_weights")
     signals = build_signals(panels_static)
 

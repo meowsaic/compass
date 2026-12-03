@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03 10:10",
+  "generated_at": "2026-12-03 10:14",
   "root": "E:\\onedrive\\test",
   "data_dir": "E:\\onedrive\\test\\invest_system\\data",
   "summary": {
@@ -787,7 +787,7 @@
       "notes": "2006-10 起；2011-04、2018-12、2019-03、2020-01、2022-03、2022-08 六个月份缺失，长回测使用 filled 版本。",
       "bytes": 312088,
       "sha256": "d183496627f83e21ed01c09c74f04148237ad5c73a0b80f524be6106360ddb79",
-      "modified_at": "2026-12-03 10:09",
+      "modified_at": "2026-12-03 10:14",
       "rows": 5798,
       "columns": [
         "date",
@@ -1032,8 +1032,8 @@
       "used_by": "归档/旧报告/长周期回测_2006-2026.html",
       "notes": "2006-12 起，覆盖 2008 崩盘与 2026 最新数据。",
       "bytes": 34268,
-      "sha256": "6f78e93fb8fed73defb83d341d80f65288fda25ddf9214aa4fa28466c37cebd3",
-      "modified_at": "2026-12-03 09:53",
+      "sha256": "c5a4f2487eca443661ccff9bac461e7449c5e79578a0ef7d0a535a63fb15bc98",
+      "modified_at": "2026-12-03 10:14",
       "rows": null,
       "columns": [
         "schema_version",
@@ -1069,8 +1069,8 @@
       "used_by": "数据集说明.md",
       "notes": "本文件。",
       "bytes": 43096,
-      "sha256": "2ce850bc11809e87fa196eb985e93440e7f42c1dd70201776b7cde4f0f68aa42",
-      "modified_at": "2026-12-03 10:05",
+      "sha256": "db6683a0814349c1d90a1c3d1f4f940bf74d81cdd406726725d3e61e4c40eb93",
+      "modified_at": "2026-12-03 10:10",
       "rows": null,
       "columns": [
         "generated_at",

@@ -86,3 +86,34 @@ def test_dashboard_panels_render() -> None:
     research = dashboard.render_research_panel(a, cfg)
     assert "策略研究" in research
     assert "主题策略" in research or "卫星规则" in research
+
+
+def test_dashboard_handles_missing_artifacts(monkeypatch) -> None:
+    from render import dashboard
+
+    monkeypatch.setattr(dashboard, "read_json", lambda *args, **kwargs: {})
+    assert "回测" in dashboard.render_validation_panel({}, {})
+    assert "策略研究" in dashboard.render_research_panel({}, {})
+
+
+def test_research_smoke_uses_shared_engine() -> None:
+    from datasource.panels import build_panels
+    from research import satellite, theme_erp
+
+    cfg = _config()
+    panels = build_panels(sw_file=DATA / "sw_monthly_filled.csv", patch_pe=True)
+    t = pd.Timestamp("2024-03-31")
+
+    p = theme_erp.research_params(cfg)
+    w, info = theme_erp.target_weights(
+        panels, t, cfg, **{k: v for k, v in p.items() if k != "start"}
+    )
+    assert abs(sum(w.values()) - 1.0) < 1e-6
+    assert info["equity"] >= 0.0
+
+    s = satellite.research_params(cfg)
+    w2, info2 = satellite.target_weights(
+        panels, cfg, t, "gate_ex", **{k: v for k, v in s.items() if k != "start"}
+    )
+    assert abs(sum(w2.values()) - 1.0) < 1e-6
+    assert info2["sat_used"] <= s["sat_total"] + 1e-9
