@@ -1,9 +1,33 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
 .venv/
 venv/
 logs/
 *.log
 .DS_Store
 .trae/
+
+# 运行时数据库与派生产物（数据库才是唯一事实来源）
+data/compass.db
+data/compass.db-wal
+data/compass.db-shm
+data/cache/
+data/exports/
+data/*.json
+data/*.jsonl
+
+# 自动生成的归档 HTML
+报告/
+
+# 数据备份（体积较大，按需手动保存）
+归档/数据快照/
+
+# 前端依赖与测试产物（web/dist 是随仓库提供的构建产物，不忽略）
+web/node_modules/
+web/snapshot-public/
+web/dist-snapshot/
+web/test-results/
+web/playwright-report/
+web/*.tsbuildinfo

@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+import pytest
+
+from compass.cli import build_parser
+
+
+def test_no_args_defaults_to_web(monkeypatch) -> None:
+    import compass.cli as cli
+
+    parser = build_parser()
+    args = parser.parse_args([])
+    assert args.cmd is None
+    called = []
+    monkeypatch.setattr(cli, "cmd_web", lambda a: called.append(a))
+    cli.main([])
+    assert called and called[0].host == "127.0.0.1"
+
+
+def test_parser_has_core_commands() -> None:
+    parser = build_parser()
+    actions = [a for a in parser._actions if a.dest == "cmd"]
+    commands = set(actions[0].choices) if actions else set()
+    assert {"web", "update", "all", "check", "backtest", "portfolio", "data", "validation", "docs"} <= commands
+
+
+@pytest.mark.integration
+def test_flows_human_output_handles_stale_aggregate(store, tmp_path, capsys) -> None:
+    import json
+
+    import pandas as pd
+
+    from compass.cli import main
+    from compass.config import save_config
+    from compass.paths import CONFIG
+
+    raw = json.loads(CONFIG.read_text(encoding="utf-8"))
+    save_config(raw, tmp_path / "config.json")
+    broad = [i["code"] for i in raw["flows"]["national_team"]["etfs"] if i.get("kind") == "broad"][:2]
+    for code, dates in ((broad[0], ["2026-11-25", "2026-11-26", "2026-11-27"]), (broad[1], ["2026-01-05", "2026-01-06"])):
+        store.market.upsert_series("nt_shares", code, pd.DataFrame({"date": dates, "shares": [1.0e8] * len(dates)}), ["shares"])
+        store.market.upsert_series("nt_prices", code, pd.DataFrame({"date": dates, "close": [4.0] * len(dates)}), ["close"])
+
+    main(["--db", str(store.path), "--config", str(tmp_path / "config.json"), "flows"])
+    out = capsys.readouterr().out
+    assert "宽基合计 缺失" in out
+    assert "份额陈旧" in out
+    assert "宽基合计 0 亿份" not in out
+
+
+@pytest.mark.integration
+def test_flows_json_is_pure_json(db_store, capsys) -> None:
+    import json
+
+    from compass.cli import main
+
+    main(["--db", str(db_store.path), "flows", "--json"])
+    output = capsys.readouterr().out
+    payload = json.loads(output)
+    assert "margin" in payload and "national_team" in payload
+
+
+def test_data_verify_missing_db_does_not_create(tmp_path, capsys) -> None:
+    import json
+
+    from compass.cli import main
+
+    missing = tmp_path / "none.db"
+    with pytest.raises(SystemExit) as info:
+        main(["--db", str(missing), "data", "verify", "--json"])
+    assert info.value.code == 1
+    assert not missing.exists()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["checks"]["database_exists"] is False
+
+
+def test_readonly_commands_never_create_or_migrate(tmp_path) -> None:
+    from compass.cli import main
+    from compass.storage import db
+    from compass.storage.repositories import Store
+
+    missing = tmp_path / "absent.db"
+    with pytest.raises(SystemExit, match="不存在"):
+        main(["--db", str(missing), "check"])
+    assert not missing.exists()
+
+    old = tmp_path / "old.db"
+    Store(old).init()
+    with db.transaction(old) as conn:
+        conn.execute("PRAGMA user_version=4")
+    with pytest.raises(SystemExit, match="data migrate"):
+        main(["--db", str(old), "check"])
+    with pytest.raises(SystemExit, match="data migrate"):
+        main(["--db", str(old), "data", "status"])
+
+
+def test_data_migrate_reports_actual_backup(tmp_path, capsys) -> None:
+    from compass.cli import main
+    from compass.storage import db
+    from compass.storage.repositories import Store
+
+    path = tmp_path / "v4.db"
+    Store(path).init()
+    with db.transaction(path) as conn:
+        conn.execute("PRAGMA user_version=4")
+    main(["--db", str(path), "data", "migrate"])
+    out = capsys.readouterr().out
+    # 迁移必须由 init_db 一次完成并如实报告备份，不能被预初始化静默吞掉。
+    assert "迁移前备份" in out
+    assert "无需迁移" not in out
+    assert list(tmp_path.glob("*.bak.db"))
+
+
+def test_cli_and_web_share_current_profile_amounts(store, tmp_path, capsys) -> None:
+    import json
+
+    from compass.cli import main
+    from compass.config import save_config
+
+    config_path = tmp_path / "config.json"
+    from compass.paths import CONFIG
+
+    raw = json.loads(CONFIG.read_text(encoding="utf-8"))
+    raw["profile"] = {"capital": 120000, "monthly": 800}
+    save_config(raw, config_path)
+    store.init()
+    store.artifacts.put("analysis", {"profile": {"capital": 1, "monthly": 1}, "buckets": [], "instruments": []}, config_version="1", data_as_of=None)
+    main(["--db", str(store.path), "--config", str(config_path), "check", "--json"])
+    output = json.loads(capsys.readouterr().out)
+    assert output["profile"]["capital"] == 120000
+    assert store.artifacts.get("analysis")["profile"]["capital"] == 1
+
+
+@pytest.mark.integration
+def test_check_json(db_store, capsys) -> None:
+    from compass.cli import main
+
+    main(["--db", str(db_store.path), "check", "--json"])
+    out = capsys.readouterr().out
+    assert '"equity_target"' in out

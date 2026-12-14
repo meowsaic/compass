@@ -1,0 +1,838 @@
+"""SQLite 门面：时序、产物、持仓。"""
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Iterable
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from compass import SCHEMA_VERSION, __version__
+from compass.domain.types import ArtifactInfo, DatasetInfo, Quote, Transaction
+from compass.paths import DB
+from compass.storage import db
+
+
+def now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def clean_json(value: Any) -> Any:
+    """把 pandas/numpy 标量与 NaN/Inf 转成可 JSON 化的值。"""
+    if isinstance(value, dict):
+        return {str(k): clean_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [clean_json(x) for x in value]
+    if hasattr(value, "item"):
+        try:
+            value = value.item()
+        except Exception:
+            pass
+    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+        return None
+    if isinstance(value, (pd.Timestamp, datetime)):
+        return value.strftime("%Y-%m-%d")
+    return value
+
+
+class MarketStore:
+    def __init__(self, path: Path | str | None = None, *, readonly: bool = False) -> None:
+        self.path = Path(path or DB)
+        self.readonly = readonly
+
+    def init(self) -> None:
+        db.init_db(self.path)
+
+    def register_dataset(
+        self,
+        key: str,
+        title: str,
+        kind: str = "input",
+        *,
+        provider: str = "",
+        source: str = "",
+        endpoint: str = "",
+        frequency: str = "",
+        notes: str = "",
+    ) -> None:
+        with db.transaction(self.path) as conn:
+            conn.execute(
+                """
+                INSERT INTO datasets(key,title,kind,provider,source,endpoint,frequency,notes,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(key) DO UPDATE SET
+                  title=excluded.title, kind=excluded.kind, provider=excluded.provider,
+                  source=excluded.source, endpoint=excluded.endpoint,
+                  frequency=excluded.frequency, notes=excluded.notes, updated_at=excluded.updated_at
+                """,
+                (key, title, kind, provider, source, endpoint, frequency, notes, now_str()),
+            )
+
+    def upsert_series(
+        self,
+        dataset: str,
+        ref: str,
+        df: pd.DataFrame,
+        fields: list[str],
+        *,
+        name: str = "",
+        unit: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> int:
+        if df is None or df.empty:
+            return 0
+        frame = df.copy()
+        if "date" in frame.columns:
+            dates = pd.to_datetime(frame["date"], errors="coerce")
+        else:
+            dates = pd.to_datetime(frame.index, errors="coerce")
+            frame = frame.reset_index(drop=True)
+        frame = frame.assign(_date=dates)
+        frame = frame.dropna(subset=["_date"])
+        if frame.empty:
+            return 0
+
+        rows: list[tuple[str, str, str, str, float]] = []
+        for field in fields:
+            if field not in frame.columns:
+                continue
+            values = pd.to_numeric(frame[field], errors="coerce")
+            for date, value in zip(frame["_date"], values, strict=False):
+                if pd.isna(value):
+                    continue
+                rows.append((dataset, ref, date.strftime("%Y-%m-%d"), field, float(value)))
+        if not rows:
+            return 0
+
+        with db.transaction(self.path) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO datasets(key,title,kind,updated_at) VALUES(?,?,?,?)",
+                (dataset, dataset, "input", now_str()),
+            )
+            conn.executemany(
+                """
+                INSERT INTO observations(dataset,ref,date,field,value) VALUES(?,?,?,?,?)
+                ON CONFLICT(dataset,ref,date,field) DO UPDATE SET value=excluded.value
+                """,
+                rows,
+            )
+            attrs = json.dumps(clean_json(meta or {}), ensure_ascii=False)
+            for field in fields:
+                stat = conn.execute(
+                    """
+                    SELECT MIN(date), MAX(date), COUNT(*)
+                    FROM observations WHERE dataset=? AND ref=? AND field=?
+                    """,
+                    (dataset, ref, field),
+                ).fetchone()
+                conn.execute(
+                    """
+                    INSERT INTO series_meta(dataset,ref,field,name,unit,attrs,first_date,last_date,row_count,updated_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(dataset,ref,field) DO UPDATE SET
+                      name=excluded.name, unit=excluded.unit, attrs=excluded.attrs,
+                      first_date=excluded.first_date, last_date=excluded.last_date,
+                      row_count=excluded.row_count, updated_at=excluded.updated_at
+                    """,
+                    (dataset, ref, field, name, unit, attrs, stat[0], stat[1], stat[2], now_str()),
+                )
+            conn.execute(
+                "UPDATE datasets SET updated_at=? WHERE key=?",
+                (now_str(), dataset),
+            )
+        return len(rows)
+
+    def replace_series(
+        self,
+        dataset: str,
+        ref: str,
+        df: pd.DataFrame,
+        fields: list[str],
+        *,
+        name: str = "",
+        unit: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> int:
+        """重算派生序列：先清空同一 dataset/ref 的旧观测，再写入新口径。
+
+        仅用于可再生的派生数据（如 ERP 历史）。原始观测不得调用本方法。
+        """
+        if df is None or df.empty:
+            return 0
+        with db.transaction(self.path) as conn:
+            conn.execute("DELETE FROM observations WHERE dataset=? AND ref=?", (dataset, ref))
+            conn.execute("DELETE FROM series_meta WHERE dataset=? AND ref=?", (dataset, ref))
+        return self.upsert_series(dataset, ref, df, fields, name=name, unit=unit, meta=meta)
+
+    def load_series(
+        self,
+        dataset: str,
+        ref: str | None = None,
+        fields: list[str] | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> pd.DataFrame:
+        sql = "SELECT dataset,ref,date,field,value FROM observations WHERE dataset=?"
+        args: list[Any] = [dataset]
+        if ref is not None:
+            sql += " AND ref=?"
+            args.append(ref)
+        if fields:
+            sql += " AND field IN ({})".format(",".join("?" for _ in fields))
+            args.extend(fields)
+        if start:
+            sql += " AND date>=?"
+            args.append(str(start)[:10])
+        if end:
+            sql += " AND date<=?"
+            args.append(str(end)[:10])
+        sql += " ORDER BY date, ref, field"
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            out = pd.read_sql_query(sql, conn, params=args)
+        if out.empty:
+            return pd.DataFrame(columns=["dataset", "ref", "date", "field", "value"])
+        out["date"] = pd.to_datetime(out["date"])
+        return out
+
+    def load_frame(
+        self,
+        dataset: str,
+        ref: str = "",
+        fields: list[str] | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> pd.DataFrame:
+        long = self.load_series(dataset, ref=ref, fields=fields, start=start, end=end)
+        if long.empty:
+            return pd.DataFrame()
+        out = long.pivot_table(index="date", columns="field", values="value", aggfunc="last").sort_index()
+        return out
+
+    def load_wide(
+        self,
+        dataset: str,
+        field: str,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> pd.DataFrame:
+        long = self.load_series(dataset, fields=[field], start=start, end=end)
+        if long.empty:
+            return pd.DataFrame()
+        return long.pivot_table(index="date", columns="ref", values="value", aggfunc="last").sort_index()
+
+    def series_names(self, dataset: str) -> dict[str, str]:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                "SELECT ref, MAX(name) AS name FROM series_meta WHERE dataset=? GROUP BY ref",
+                (dataset,),
+            ).fetchall()
+        return {str(r["ref"]): str(r["name"] or "") for r in rows}
+
+    def upsert_nt_holders(self, df: pd.DataFrame) -> int:
+        if df is None or df.empty:
+            return 0
+        rows = [
+            (
+                str(r.get("code", "")), str(r.get("period", "")), str(r.get("holder", "")),
+                float(r.get("shares", 0) or 0),
+                None if pd.isna(r.get("pct")) else float(r.get("pct")),
+                str(r.get("group", "")),
+            )
+            for _, r in df.iterrows()
+        ]
+        with db.transaction(self.path) as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO nt_holders(code,period,holder,shares,pct,grp) VALUES(?,?,?,?,?,?)",
+                rows,
+            )
+        return len(rows)
+
+    def load_nt_holders(self) -> pd.DataFrame:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                'SELECT code,period,holder,shares,pct,grp AS "group" FROM nt_holders ORDER BY period, code'
+            ).fetchall()
+        return pd.DataFrame([dict(r) for r in rows])
+
+    def nt_holders_summary(self) -> dict[str, Any]:
+        """定期报告持仓的轻量统计；nt_holders 不在 observations 目录中，质量检查需单独读取。"""
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT code), MIN(period), MAX(period) FROM nt_holders"
+            ).fetchone()
+        return {
+            "rows": int(row[0] or 0),
+            "refs": int(row[1] or 0),
+            "first_period": row[2],
+            "last_period": row[3],
+        }
+
+    def upsert_etf_catalog(self, rows: list[dict[str, Any]]) -> int:
+        """写入/更新 ETF 目录；tracking 为空时保留已有值，避免一次抓取失败抹掉映射。"""
+        if not rows:
+            return 0
+        payload = [
+            (
+                str(r.get("code", "")),
+                str(r.get("name", "")),
+                str(r.get("market", "")),
+                str(r.get("tracking", "")),
+                now_str(),
+            )
+            for r in rows
+            if r.get("code")
+        ]
+        with db.transaction(self.path) as conn:
+            conn.executemany(
+                """
+                INSERT INTO etf_catalog(code,name,market,tracking,updated_at) VALUES(?,?,?,?,?)
+                ON CONFLICT(code) DO UPDATE SET
+                  name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE etf_catalog.name END,
+                  market=CASE WHEN excluded.market<>'' THEN excluded.market ELSE etf_catalog.market END,
+                  tracking=CASE WHEN excluded.tracking<>'' THEN excluded.tracking ELSE etf_catalog.tracking END,
+                  updated_at=excluded.updated_at
+                """,
+                payload,
+            )
+        return len(payload)
+
+    def load_etf_catalog(self) -> pd.DataFrame:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                "SELECT code,name,market,tracking FROM etf_catalog ORDER BY code"
+            ).fetchall()
+        return pd.DataFrame([dict(r) for r in rows], columns=["code", "name", "market", "tracking"])
+
+    def missing_tracking_codes(self, limit: int) -> list[str]:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                "SELECT code FROM etf_catalog WHERE tracking='' ORDER BY code LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [str(r["code"]) for r in rows]
+
+    def upsert_fund_catalog(self, rows: list[dict[str, Any]]) -> int:
+        """写入场外基金目录（代码/名称/类型/份额归并键）；空名称不覆盖已有值。"""
+        if not rows:
+            return 0
+        payload = [
+            (
+                str(r.get("code", "")),
+                str(r.get("name", "")),
+                str(r.get("type", "")),
+                str(r.get("base", "")),
+                now_str(),
+            )
+            for r in rows
+            if r.get("code")
+        ]
+        with db.transaction(self.path) as conn:
+            conn.executemany(
+                """
+                INSERT INTO fund_catalog(code,name,type,base,updated_at) VALUES(?,?,?,?,?)
+                ON CONFLICT(code) DO UPDATE SET
+                  name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE fund_catalog.name END,
+                  type=CASE WHEN excluded.type<>'' THEN excluded.type ELSE fund_catalog.type END,
+                  base=CASE WHEN excluded.base<>'' THEN excluded.base ELSE fund_catalog.base END,
+                  updated_at=excluded.updated_at
+                """,
+                payload,
+            )
+        return len(payload)
+
+    def load_fund_catalog(self) -> pd.DataFrame:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                "SELECT code,name,type,base FROM fund_catalog ORDER BY code"
+            ).fetchall()
+        return pd.DataFrame([dict(r) for r in rows], columns=["code", "name", "type", "base"])
+
+    def pending_codes(self, dataset: str, target_period: str | None) -> list[str]:
+        """待抓清单：目录中无记录，或该数据集最新期早于目标期的代码。
+
+        target_period 为 None 时只补完全没有记录的基金；给出目标期时，
+        已披露新期但库内仍是旧期的基金会重新进入清单，形成可恢复的抓取进度。
+        """
+        sql = """
+        SELECT f.code FROM fund_catalog f
+        LEFT JOIN (
+          SELECT ref, MAX(date) AS last FROM observations WHERE dataset=? GROUP BY ref
+        ) o ON o.ref=f.code
+        WHERE o.last IS NULL
+        """
+        args: list[Any] = [dataset]
+        if target_period:
+            sql += " OR o.last < ?"
+            args.append(str(target_period)[:10])
+        sql += " ORDER BY f.code"
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(sql, args).fetchall()
+        return [str(r["code"]) for r in rows]
+
+    def upsert_stock_industry(self, rows: list[dict[str, Any]]) -> int:
+        """写入股票到申万一级行业的映射；名称随行业成分同步更新。"""
+        if not rows:
+            return 0
+        payload = [
+            (
+                str(r.get("stock", "")),
+                str(r.get("name", "")),
+                str(r.get("industry", "")),
+                str(r.get("industry_name", "")),
+                now_str(),
+            )
+            for r in rows
+            if r.get("stock")
+        ]
+        with db.transaction(self.path) as conn:
+            conn.executemany(
+                """
+                INSERT INTO stock_industry(stock,name,industry,industry_name,updated_at)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(stock) DO UPDATE SET
+                  name=excluded.name, industry=excluded.industry,
+                  industry_name=excluded.industry_name, updated_at=excluded.updated_at
+                """,
+                payload,
+            )
+        return len(payload)
+
+    def load_stock_industry(self) -> pd.DataFrame:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                "SELECT stock,name,industry,industry_name FROM stock_industry ORDER BY stock"
+            ).fetchall()
+        return pd.DataFrame(
+            [dict(r) for r in rows], columns=["stock", "name", "industry", "industry_name"]
+        )
+
+    def fund_codes_missing_period(self, dataset: str, period: str) -> list[str]:
+        """目录中在指定报告期没有记录的代码，用于历史回溯的幂等进度。"""
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                """
+                SELECT f.code FROM fund_catalog f
+                WHERE NOT EXISTS (
+                  SELECT 1 FROM observations o
+                  WHERE o.dataset=? AND o.ref=f.code AND o.date=?
+                )
+                ORDER BY f.code
+                """,
+                (dataset, str(period)[:10]),
+            ).fetchall()
+        return [str(r["code"]) for r in rows]
+
+    def refs_with_data(self, dataset: str, start: str, end: str) -> set[str]:
+        """区间内已有观测的 ref 集合：长历史按年回溯的幂等进度依据。
+
+        一次请求覆盖一整年的报告期，所以进度不能按报告期记，必须按年判断
+        “这批代码在该年是否已经抓过”。
+        """
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT ref FROM observations WHERE dataset=? AND date>=? AND date<=?",
+                (dataset, str(start)[:10], str(end)[:10]),
+            ).fetchall()
+        return {str(r["ref"]) for r in rows}
+
+    def available_dates(self, dataset: str) -> list[str]:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT date FROM observations WHERE dataset=? ORDER BY date", (dataset,)
+            ).fetchall()
+        return [str(r[0]) for r in rows]
+
+    def prune_series(self, dataset: str, keep: int) -> int:
+        """只保留最近 keep 个报告期，返回删除的观测行数。
+
+        只按标准季末（03-31/06-30/09-30/12-31）计数：转型基金会披露 2025-11-05
+        这类临时报告期，若把它们算进期数，会把真正的季报挤掉。
+        """
+        if keep <= 0:
+            return 0
+        dates = [d for d in self.available_dates(dataset) if str(d)[5:] in ("03-31", "06-30", "09-30", "12-31")]
+        if len(dates) <= keep:
+            return 0
+        with db.transaction(self.path) as conn:
+            cursor = conn.execute(
+                "DELETE FROM observations WHERE dataset=? AND date < ?", (dataset, dates[-keep])
+            )
+            removed = int(cursor.rowcount or 0)
+        if removed:
+            db.rebuild_series_meta(self.path)
+        return removed
+
+    def skipped_refs(self, dataset: str, period: str) -> set[str]:
+        """已确认在某个报告期“没有全量数据”的基金，避免回溯每轮重复抓同一批。"""
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT ref FROM fetch_log WHERE dataset=? AND status='skipped' AND message=?",
+                (dataset, str(period)[:10]),
+            ).fetchall()
+        return {str(r["ref"]) for r in rows}
+
+    def confirmed_skipped_refs(self, dataset: str, period: str, min_count: int = 2) -> set[str]:
+        """连续至少 min_count 次空页才永久跳过，避免把限流空页误判成“无数据”。
+
+        第一次空页仍写入 skipped 日志，但下一轮会重新尝试；只有同一标的、同一
+        报告期累计出现 min_count 次 skipped 后才不再抓取。
+        """
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                "SELECT ref FROM fetch_log WHERE dataset=? AND status='skipped' AND message=? "
+                "GROUP BY ref HAVING COUNT(*) >= ?",
+                (dataset, str(period)[:10], max(1, int(min_count))),
+            ).fetchall()
+        return {str(r["ref"]) for r in rows}
+
+    def stock_industry_updated_at(self) -> str | None:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            row = conn.execute("SELECT MAX(updated_at) FROM stock_industry").fetchone()
+        return str(row[0]) if row and row[0] else None
+
+    def latest_date(self, dataset: str, ref: str | None = None) -> str | None:
+        sql = "SELECT MAX(date) FROM observations WHERE dataset=?"
+        args: list[Any] = [dataset]
+        if ref is not None:
+            sql += " AND ref=?"
+            args.append(ref)
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            row = conn.execute(sql, args).fetchone()
+        return str(row[0]) if row and row[0] else None
+
+    def list_datasets(self) -> list[DatasetInfo]:
+        sql = """
+        SELECT d.key,d.title,d.kind,d.provider,d.source,d.endpoint,d.frequency,d.notes,d.updated_at,
+               COALESCE(SUM(s.row_count),0) AS rows,
+               COUNT(DISTINCT NULLIF(s.ref,'')) AS refs,
+               COUNT(s.field) AS fields,
+               MIN(s.first_date) AS first_date,
+               MAX(s.last_date) AS last_date
+        FROM datasets d LEFT JOIN series_meta s ON s.dataset=d.key
+        GROUP BY d.key ORDER BY d.key
+        """
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(sql).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["rows"] = int(d.get("rows") or 0)
+            d["refs"] = int(d.get("refs") or 0)
+            d["fields"] = int(d.get("fields") or 0)
+            out.append(DatasetInfo(**d))
+        return out
+
+    def latest_field_map(self) -> dict[str, dict[str, dict[str, tuple[str, Any]]]]:
+        """全库最新观测：{dataset: {ref: {field: (date, value)}}}。
+
+        series_meta 维护每个系列的最后日期，按主键点查即可拿到最新值；
+        一次查询覆盖全部数据集，避免逐标的 MAX(date) 子查询的 N+1 扫描。
+        """
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                """
+                SELECT s.dataset,s.ref,s.field,s.last_date,o.value
+                FROM series_meta s JOIN observations o
+                  ON o.dataset=s.dataset AND o.ref=s.ref AND o.date=s.last_date AND o.field=s.field
+                """
+            ).fetchall()
+        out: dict[str, dict[str, dict[str, tuple[str, Any]]]] = {}
+        for row in rows:
+            out.setdefault(str(row["dataset"]), {}).setdefault(str(row["ref"]), {})[
+                str(row["field"])
+            ] = (str(row["last_date"]), row["value"])
+        return out
+
+    def coverage_map(self) -> dict[str, dict[str, dict[str, Any]]]:
+        """按 dataset/ref 汇总系列覆盖：{dataset: {ref: {rows,first_date,last_date,fields}}}。"""
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                """
+                SELECT dataset,ref,SUM(row_count) AS rows,MIN(first_date) AS first_date,
+                       MAX(last_date) AS last_date,COUNT(*) AS fields
+                FROM series_meta GROUP BY dataset,ref
+                """
+            ).fetchall()
+        out: dict[str, dict[str, dict[str, Any]]] = {}
+        for row in rows:
+            out.setdefault(str(row["dataset"]), {})[str(row["ref"])] = {
+                "rows": int(row["rows"] or 0),
+                "first_date": row["first_date"],
+                "last_date": row["last_date"],
+                "fields": int(row["fields"] or 0),
+            }
+        return out
+
+    def latest_fetch_status(self) -> dict[str, dict[str, Any]]:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                """
+                SELECT f.dataset,f.ref,f.status,f.message,f.at,f.run_id
+                FROM fetch_log f JOIN (
+                  SELECT dataset,ref,MAX(id) AS id FROM fetch_log GROUP BY dataset,ref
+                ) latest ON latest.id=f.id
+                ORDER BY f.id DESC
+                """
+            ).fetchall()
+        result: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            item = dict(row)
+            dataset = str(item["dataset"])
+            # 同一数据集任一标的最近失败，都不能被另一标的的成功掩盖。
+            if dataset not in result or item["status"] == "failed":
+                result[dataset] = item
+        return result
+
+    def log_fetch(self, dataset: str, ref: str, status: str, message: str = "") -> None:
+        with db.transaction(self.path) as conn:
+            conn.execute(
+                "INSERT INTO fetch_log(dataset,ref,status,message,at) VALUES(?,?,?,?,?)",
+                (dataset, ref, status, message[:500], now_str()),
+            )
+
+    def fetch_log(self, limit: int = 200) -> list[dict[str, Any]]:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                "SELECT dataset,ref,status,message,at FROM fetch_log ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def backup(self, dest: Path | str) -> Path:
+        return db.backup(self.path, dest)
+
+    def integrity_check(self) -> bool:
+        return db.integrity_check(self.path)
+
+
+class ArtifactStore:
+    def __init__(self, path: Path | str | None = None, *, readonly: bool = False) -> None:
+        self.path = Path(path or DB)
+        self.readonly = readonly
+
+    def put(
+        self,
+        name: str,
+        payload: dict[str, Any],
+        *,
+        config_version: str,
+        data_as_of: str | None,
+        config_hash: str = "",
+        engine_version: str = "",
+    ) -> None:
+        text = json.dumps(clean_json(payload), ensure_ascii=False, allow_nan=False)
+        generated_at = str(payload.get("generated_at") or now_str())
+        config_hash = config_hash or str(payload.get("config_hash") or "")
+        engine_version = engine_version or str(payload.get("engine_version") or __version__)
+        with db.transaction(self.path) as conn:
+            conn.execute(
+                """
+                INSERT INTO artifacts(name,schema_version,config_version,config_hash,engine_version,
+                                      data_as_of,generated_at,payload)
+                VALUES(?,?,?,?,?,?,?,?)
+                ON CONFLICT(name) DO UPDATE SET
+                  schema_version=excluded.schema_version, config_version=excluded.config_version,
+                  config_hash=excluded.config_hash, engine_version=excluded.engine_version,
+                  data_as_of=excluded.data_as_of, generated_at=excluded.generated_at,
+                  payload=excluded.payload
+                """,
+                (name, SCHEMA_VERSION, config_version, config_hash, engine_version, data_as_of, generated_at, text),
+            )
+            conn.execute(
+                """
+                INSERT INTO artifact_runs(name,schema_version,config_version,config_hash,engine_version,
+                                          data_as_of,generated_at,payload)
+                VALUES(?,?,?,?,?,?,?,?)
+                """,
+                (name, SCHEMA_VERSION, config_version, config_hash, engine_version, data_as_of, generated_at, text),
+            )
+
+    def history(self, name: str, limit: int = 20) -> list[dict[str, Any]]:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                """
+                SELECT id,name,schema_version,config_version,config_hash,engine_version,data_as_of,generated_at
+                FROM artifact_runs WHERE name=? ORDER BY id DESC LIMIT ?
+                """,
+                (name, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def recent_runs(self, name: str, limit: int = 12) -> list[dict[str, Any]]:
+        """带 payload 的历史快照（新到旧），用于对比两次分析之间的决策变化。"""
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                """
+                SELECT id,config_version,data_as_of,generated_at,payload
+                FROM artifact_runs WHERE name=? ORDER BY id DESC LIMIT ?
+                """,
+                (name, max(1, limit)),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"])
+            except (TypeError, ValueError):
+                payload = {}
+            out.append(
+                {
+                    "id": row["id"],
+                    "config_version": row["config_version"],
+                    "data_as_of": row["data_as_of"],
+                    "generated_at": row["generated_at"],
+                    "payload": payload,
+                }
+            )
+        return out
+
+    def get_run(self, run_id: int) -> dict[str, Any] | None:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            row = conn.execute("SELECT payload FROM artifact_runs WHERE id=?", (run_id,)).fetchone()
+        return json.loads(row["payload"]) if row else None
+
+    def get(self, name: str) -> dict[str, Any] | None:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            row = conn.execute("SELECT payload FROM artifacts WHERE name=?", (name,)).fetchone()
+        return json.loads(row["payload"]) if row else None
+
+    def info(self, name: str) -> ArtifactInfo | None:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            row = conn.execute(
+                "SELECT name,schema_version,config_version,data_as_of,generated_at,config_hash,engine_version FROM artifacts WHERE name=?",
+                (name,),
+            ).fetchone()
+        return ArtifactInfo(**dict(row)) if row else None
+
+    def list(self) -> list[ArtifactInfo]:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                "SELECT name,schema_version,config_version,data_as_of,generated_at,config_hash,engine_version FROM artifacts ORDER BY name"
+            ).fetchall()
+        return [ArtifactInfo(**dict(r)) for r in rows]
+
+
+class PortfolioStore:
+    def __init__(self, path: Path | str | None = None, *, readonly: bool = False) -> None:
+        self.path = Path(path or DB)
+        self.readonly = readonly
+
+    def transactions(self) -> list[Transaction]:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                "SELECT * FROM transactions ORDER BY COALESCE(seq, 9223372036854775807), date, created_at, id"
+            ).fetchall()
+        return [Transaction(**dict(r)) for r in rows]
+
+    def add(self, tx: Transaction, conn=None) -> None:
+        sql = """
+            INSERT INTO transactions(id,date,side,code,market,name,bucket,shares,price,fee,note,created_at,seq)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """
+        if conn is None:
+            with db.transaction(self.path) as own_conn:
+                self.add(tx, conn=own_conn)
+            return
+        row = conn.execute("SELECT COALESCE(MAX(seq),0)+1 FROM transactions").fetchone()
+        seq = int(row[0])
+        args = (
+            tx.id, tx.date, tx.side, tx.code, tx.market, tx.name, tx.bucket,
+            tx.shares, tx.price, tx.fee, tx.note, tx.created_at or now_str(), seq,
+        )
+        conn.execute(sql, args)
+
+    def remove(self, ref: str) -> Transaction:
+        rows = self.transactions()
+        target: Transaction | None = None
+        for tx in rows:
+            if tx.id == ref:
+                target = tx
+                break
+        if target is None and str(ref).isdigit():
+            idx = int(ref) - 1
+            if 0 <= idx < len(rows):
+                target = rows[idx]
+        if target is None:
+            raise ValueError(f"找不到交易记录：{ref}")
+        with db.transaction(self.path) as conn:
+            conn.execute("DELETE FROM transactions WHERE id=?", (target.id,))
+        return target
+
+    def cash(self) -> float:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            row = conn.execute("SELECT cash FROM account WHERE id=1").fetchone()
+        return float(row["cash"]) if row else 0.0
+
+    def has_account(self) -> bool:
+        """是否存在有效建账痕迹。
+
+        旧库迁移可能插入 ``cash=0, updated_at=NULL`` 的占位行，不能视为用户建账。
+        显式保存现金（包括 0）会更新 updated_at；正数余额本身也视为有效账户。
+        """
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM account WHERE id=1 AND (cash > 0 OR updated_at IS NOT NULL)"
+            ).fetchone()
+        return row is not None
+
+    def set_cash(self, amount: float) -> None:
+        if amount < 0:
+            raise ValueError("现金余额不能为负")
+        with db.transaction(self.path) as conn:
+            conn.execute(
+                "INSERT INTO account(id,cash,updated_at) VALUES(1,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET cash=excluded.cash, updated_at=excluded.updated_at",
+                (float(amount), now_str()),
+            )
+
+    def quotes(self) -> dict[str, Quote]:
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute("SELECT * FROM quotes").fetchall()
+        return {r["key"]: Quote(**dict(r)) for r in rows}
+
+    def save_quotes(self, quotes: Iterable[Quote]) -> None:
+        rows = [
+            (q.key, q.code, q.market, q.name, q.price, q.pre_close, q.change_pct, q.pe_ttm, q.pb, q.updated_at or now_str())
+            for q in quotes
+        ]
+        if not rows:
+            return
+        with db.transaction(self.path) as conn:
+            conn.executemany(
+                """
+                INSERT INTO quotes(key,code,market,name,price,pre_close,change_pct,pe_ttm,pb,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(key) DO UPDATE SET
+                  code=excluded.code, market=excluded.market, name=excluded.name,
+                  price=excluded.price, pre_close=excluded.pre_close, change_pct=excluded.change_pct,
+                  pe_ttm=excluded.pe_ttm, pb=excluded.pb, updated_at=excluded.updated_at
+                """,
+                rows,
+            )
+
+
+class Store:
+    """同一 DB 的三个门面。"""
+
+    def __init__(self, path: Path | str | None = None, *, readonly: bool = False) -> None:
+        self.path = Path(path or DB)
+        self.readonly = readonly
+        self.market = MarketStore(self.path, readonly=readonly)
+        self.artifacts = ArtifactStore(self.path, readonly=readonly)
+        self.portfolio = PortfolioStore(self.path, readonly=readonly)
+
+    def init(self) -> None:
+        self.market.init()
+
+    def data_stamp(self) -> tuple[int, int, int, int]:
+        """数据库内容版本；用于进程内读模型缓存失效。"""
+        return db.data_stamp(self.path)
+
+    def data_fingerprint(self, datasets: Iterable[str]) -> str:
+        """输入数据指纹；用于在产物中区分数据修订和代码变更。"""
+        return db.data_fingerprint(self.path, datasets)
+
+    def close(self) -> None:
+        return None

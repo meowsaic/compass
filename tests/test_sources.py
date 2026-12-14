@@ -1,0 +1,147 @@
+from __future__ import annotations
+
+import pandas as pd
+import pytest
+
+from compass.services.flows import _split_mask
+from compass.sources.margin import _normalize as normalize_margin
+from compass.sources.national_team import _clean_code, _normalize_shares, classify_holder
+
+
+def test_margin_normalize() -> None:
+    raw = pd.DataFrame(
+        {
+            "STATISTICS_DATE": ["2024-01-02", "2024-01-03"],
+            "MARGIN_BALANCE": [100.0, 101.0],
+            "BALANCE_RATIO": [2.0, 2.1],
+            "TRADE_AMT_RATIO": [9.0, 9.1],
+        }
+    )
+    out = normalize_margin(raw)
+    assert list(out["date"].dt.strftime("%Y-%m-%d")) == ["2024-01-02", "2024-01-03"]
+    assert out["margin_balance"].tolist() == [100.0, 101.0]
+
+
+def test_national_team_refresh_logs_success_and_failure(store, monkeypatch) -> None:
+    from compass.config import load_config
+    from compass.sources import national_team
+
+    monkeypatch.setattr(national_team, "fetch_prices", lambda *a, **k: (3, []))
+    monkeypatch.setattr(national_team, "fetch_shares", lambda *a, **k: (5, []))
+
+    def broken(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(national_team, "fetch_holders", broken)
+    out = national_team.refresh(store, load_config())
+    assert set(out["failed"]) == {"holders"}
+    logs = {}
+    for row in store.market.fetch_log():
+        logs.setdefault(row["dataset"], row)
+    assert logs["nt_prices"]["status"] == "ok"
+    assert logs["nt_holders"]["status"] == "failed"
+    assert store.market.latest_fetch_status()["nt_holders"]["status"] == "failed"
+
+    # 下一次成功后必须覆盖历史失败，否则质量清单会永久报警。
+    monkeypatch.setattr(national_team, "fetch_holders", lambda *a, **k: (7, []))
+    out = national_team.refresh(store, load_config())
+    assert not out["failed"]
+    assert store.market.latest_fetch_status()["nt_holders"]["status"] == "ok"
+
+
+def test_national_team_local_failure_is_logged(store, monkeypatch) -> None:
+    from compass.config import load_config
+    from compass.sources import national_team
+
+    monkeypatch.setattr(national_team, "fetch_prices", lambda *a, **k: (3, ["510300"]))
+    monkeypatch.setattr(national_team, "fetch_shares", lambda *a, **k: (5, []))
+    monkeypatch.setattr(national_team, "fetch_holders", lambda *a, **k: (0, []))
+    out = national_team.refresh(store, load_config())
+    assert "prices" in out["failed"]
+    assert store.market.latest_fetch_status()["nt_prices"]["status"] == "failed"
+
+
+def test_national_team_helpers() -> None:
+    assert classify_holder("中央汇金投资有限责任公司") == "汇金投资"
+    assert classify_holder("中央汇金资产管理有限责任公司") == "汇金资管"
+    assert classify_holder("华泰柏瑞沪深300ETF联接基金") == ""
+    df = pd.DataFrame(
+        {
+            "date": ["2024-01-02"],
+            "code": ["SH510300"],
+            "market": ["sh"],
+            "name": ["沪深300ETF"],
+            "shares": [1.0e8],
+        }
+    )
+    out = _normalize_shares(df)
+    assert out["code"].tolist() == ["510300"]
+    assert _clean_code(pd.Series(["510300.SH"])).tolist() == ["510300"]
+
+
+def test_share_history_backfill_requires_explicit_force(store, monkeypatch) -> None:
+    """新增配置代码：日常增量不自动重放历史，显式 force 才从配置起点回补。"""
+    from compass.config import load_config
+    from compass.sources import national_team
+
+    config = load_config()
+    config.flows["national_team"]["etfs"] = [
+        {"code": "510300", "market": "sh", "name": "老代码", "group": "沪深300", "kind": "broad"},
+        {"code": "999999", "market": "sh", "name": "新增代码", "group": "沪深300", "kind": "broad"},
+    ]
+    dates = ["2026-12-08", "2026-12-09", "2026-12-10"]
+    store.market.upsert_series(
+        "nt_prices", "510300", pd.DataFrame({"date": dates, "close": [4.0] * 3}), ["close"]
+    )
+    store.market.upsert_series(
+        "nt_shares", "510300", pd.DataFrame({"date": [dates[-1]], "shares": [1e8]}), ["shares"]
+    )
+    seen: list[pd.Timestamp] = []
+
+    def fake_sse(day: pd.Timestamp, codes: set[str]) -> pd.DataFrame:
+        seen.append(pd.Timestamp(day))
+        if pd.Timestamp(day) == pd.Timestamp(dates[0]):
+            return pd.DataFrame([{
+                "date": pd.Timestamp(day), "code": "999999", "market": "sh",
+                "name": "新增代码", "shares": 2e8,
+            }])
+        return pd.DataFrame(columns=national_team.SHARE_COLUMNS)
+
+    monkeypatch.setattr(national_team, "_sse_shares", fake_sse)
+    monkeypatch.setattr(
+        national_team, "_szse_shares",
+        lambda *a, **k: pd.DataFrame(columns=national_team.SHARE_COLUMNS),
+    )
+    # 日常增量：库内已有成员已到最新，不因“新代码缺数据”自动重放数百个交易日。
+    total, failed = national_team.fetch_shares(store, config)
+    assert not failed
+    assert total == 0 and seen == []
+    # 显式回补：从配置起点重放，新增代码拿到完整历史。
+    total, failed = national_team.fetch_shares(store, config, force=True)
+    assert not failed
+    assert pd.Timestamp(dates[0]) in seen
+    assert total > 0
+    cached = store.market.load_series("nt_shares")
+    assert "999999" in set(cached["ref"].astype(str))
+
+
+def test_split_mask() -> None:
+    shares = [100.0, 100.5, 50.2, 50.4]
+    close = [1.6, 1.6, 1.6, 3.2]
+    mask = _split_mask(pd.Series(shares).to_numpy(), pd.Series(close).to_numpy())
+    assert mask.tolist() == [False, False, True, True]
+
+
+def test_split_mask_ignores_real_subscription() -> None:
+    mask = _split_mask(
+        pd.Series([100.0, 145.0, 146.0]).to_numpy(),
+        pd.Series([2.9, 2.9, 2.88]).to_numpy(),
+    )
+    assert not mask.any()
+
+
+def test_erp_invalid_inputs() -> None:
+    from compass.domain.allocation import erp_value
+
+    with pytest.raises(ValueError):
+        erp_value(None, 2.0)

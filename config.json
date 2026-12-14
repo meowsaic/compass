@@ -1,0 +1,1197 @@
+{
+  "meta": {
+    "name": "个人投资罗盘",
+    "version": "6.0.0",
+    "description": "稳健版：ERP 定权益总仓位（硬上限70%、硬下限0%），ERP = 沪深300 盈利收益率 − 10Y国债，2011-06 起用中证滚动 PE 日频、更早用乐咕静态 PE 月频；不配置黄金/豆粕，非固收=权益；红利低波为核心，行业卫星，价值桶医药/食品饮料各半，季度调仓；海外仓按标普500计价。桶 base 为相对权重，最终按权益预算归一化；base_adjusted 为估值纪律后的基准。"
+  },
+  "profile": {
+    "capital": 10000.0,
+    "monthly": 500.0,
+    "note": "capital 与 monthly 只是默认值，可在仪表盘顶部直接改；所有金额会即时重算。"
+  },
+  "industry_meta": {
+    "cyclical": [
+      "801950",
+      "801960",
+      "801050",
+      "801040",
+      "801030",
+      "801710",
+      "801180",
+      "801880",
+      "801170"
+    ]
+  },
+  "research": {
+    "long_window": {
+      "start": "2006-12-31"
+    },
+    "stress": {
+      "start": "2007-03-31"
+    }
+  },
+  "flows": {
+    "margin": {
+      "start": "2012-09-27",
+      "note": "两融为沪深京合计口径；余额与交易额单位亿元，占比与维持担保比例单位 %，投资者数量单位人。"
+    },
+    "national_team": {
+      "start": "2023-01-01",
+      "holder_periods": 12,
+      "universe": {
+        "start": "2026-01-01",
+        "catalog_limit": 300,
+        "note": "全市场同指数聚合层：份额取沪深交易所日频披露，跟踪标的取天天基金基金概况；括号内为跟踪标的匹配文本，排除名称含增强/联接的产品。",
+        "indexes": [
+          {
+            "name": "沪深300",
+            "match": [
+              "沪深300指数"
+            ]
+          },
+          {
+            "name": "上证50",
+            "match": [
+              "上证50指数"
+            ]
+          },
+          {
+            "name": "中证500",
+            "match": [
+              "中证500指数"
+            ]
+          },
+          {
+            "name": "中证1000",
+            "match": [
+              "中证1000指数"
+            ]
+          },
+          {
+            "name": "中证A500",
+            "match": [
+              "中证A500指数"
+            ]
+          },
+          {
+            "name": "创业板",
+            "match": [
+              "创业板指数",
+              "创业板50指数"
+            ]
+          },
+          {
+            "name": "科创50",
+            "match": [
+              "科创板50"
+            ]
+          },
+          {
+            "name": "中证2000",
+            "match": [
+              "中证2000指数"
+            ]
+          }
+        ],
+        "exclude_names": [
+          "增强",
+          "增指",
+          "指增",
+          "增",
+          "联接",
+          "LOF"
+        ]
+      },
+      "windows": [
+        5,
+        20,
+        60
+      ],
+      "note": "ETF 份额来自沪深交易所日频披露；净申购额 = 份额变化 × 当日收盘价（近似，不剔除非国家队资金）；国家队持仓以定期报告前十大持有人名称匹配为准。",
+      "etfs": [
+        {
+          "code": "510300",
+          "market": "sh",
+          "name": "沪深300ETF华泰柏瑞",
+          "group": "沪深300",
+          "kind": "broad"
+        },
+        {
+          "code": "510310",
+          "market": "sh",
+          "name": "沪深300ETF易方达",
+          "group": "沪深300",
+          "kind": "broad"
+        },
+        {
+          "code": "510330",
+          "market": "sh",
+          "name": "沪深300ETF华夏",
+          "group": "沪深300",
+          "kind": "broad"
+        },
+        {
+          "code": "510360",
+          "market": "sh",
+          "name": "沪深300ETF广发",
+          "group": "沪深300",
+          "kind": "broad"
+        },
+        {
+          "code": "159919",
+          "market": "sz",
+          "name": "沪深300ETF嘉实",
+          "group": "沪深300",
+          "kind": "broad"
+        },
+        {
+          "code": "515330",
+          "market": "sh",
+          "name": "沪深300ETF天弘",
+          "group": "沪深300",
+          "kind": "broad"
+        },
+        {
+          "code": "510050",
+          "market": "sh",
+          "name": "上证50ETF华夏",
+          "group": "上证50",
+          "kind": "broad"
+        },
+        {
+          "code": "510100",
+          "market": "sh",
+          "name": "上证50ETF易方达",
+          "group": "上证50",
+          "kind": "broad"
+        },
+        {
+          "code": "510500",
+          "market": "sh",
+          "name": "中证500ETF南方",
+          "group": "中证500",
+          "kind": "broad"
+        },
+        {
+          "code": "510580",
+          "market": "sh",
+          "name": "中证500ETF易方达",
+          "group": "中证500",
+          "kind": "broad"
+        },
+        {
+          "code": "510510",
+          "market": "sh",
+          "name": "中证500ETF广发",
+          "group": "中证500",
+          "kind": "broad"
+        },
+        {
+          "code": "159922",
+          "market": "sz",
+          "name": "中证500ETF嘉实",
+          "group": "中证500",
+          "kind": "broad"
+        },
+        {
+          "code": "512500",
+          "market": "sh",
+          "name": "中证500ETF华夏",
+          "group": "中证500",
+          "kind": "broad"
+        },
+        {
+          "code": "512100",
+          "market": "sh",
+          "name": "中证1000ETF南方",
+          "group": "中证1000",
+          "kind": "broad"
+        },
+        {
+          "code": "560010",
+          "market": "sh",
+          "name": "中证1000ETF华夏",
+          "group": "中证1000",
+          "kind": "broad"
+        },
+        {
+          "code": "159845",
+          "market": "sz",
+          "name": "中证1000ETF华夏深",
+          "group": "中证1000",
+          "kind": "broad"
+        },
+        {
+          "code": "159633",
+          "market": "sz",
+          "name": "中证1000ETF易方达",
+          "group": "中证1000",
+          "kind": "broad"
+        },
+        {
+          "code": "159629",
+          "market": "sz",
+          "name": "中证1000ETF富国",
+          "group": "中证1000",
+          "kind": "broad"
+        },
+        {
+          "code": "563360",
+          "market": "sh",
+          "name": "A500ETF华泰柏瑞",
+          "group": "中证A500",
+          "kind": "broad"
+        },
+        {
+          "code": "512050",
+          "market": "sh",
+          "name": "A500ETF摩根",
+          "group": "中证A500",
+          "kind": "broad"
+        },
+        {
+          "code": "563800",
+          "market": "sh",
+          "name": "A500ETF龙头",
+          "group": "中证A500",
+          "kind": "broad"
+        },
+        {
+          "code": "159352",
+          "market": "sz",
+          "name": "A500ETF南方",
+          "group": "中证A500",
+          "kind": "broad"
+        },
+        {
+          "code": "159338",
+          "market": "sz",
+          "name": "中证A500ETF国泰",
+          "group": "中证A500",
+          "kind": "broad"
+        },
+        {
+          "code": "159361",
+          "market": "sz",
+          "name": "A500ETF易方达",
+          "group": "中证A500",
+          "kind": "broad"
+        },
+        {
+          "code": "159351",
+          "market": "sz",
+          "name": "A500ETF嘉实",
+          "group": "中证A500",
+          "kind": "broad"
+        },
+        {
+          "code": "563220",
+          "market": "sh",
+          "name": "A500ETF富国",
+          "group": "中证A500",
+          "kind": "broad"
+        },
+        {
+          "code": "560610",
+          "market": "sh",
+          "name": "A500ETF招商",
+          "group": "中证A500",
+          "kind": "broad"
+        },
+        {
+          "code": "159353",
+          "market": "sz",
+          "name": "A500ETF景顺",
+          "group": "中证A500",
+          "kind": "broad"
+        },
+        {
+          "code": "159915",
+          "market": "sz",
+          "name": "创业板ETF易方达",
+          "group": "创业板",
+          "kind": "broad"
+        },
+        {
+          "code": "159949",
+          "market": "sz",
+          "name": "创业板50ETF华安",
+          "group": "创业板",
+          "kind": "broad"
+        },
+        {
+          "code": "159952",
+          "market": "sz",
+          "name": "创业板ETF广发",
+          "group": "创业板",
+          "kind": "broad"
+        },
+        {
+          "code": "159977",
+          "market": "sz",
+          "name": "创业板ETF天弘",
+          "group": "创业板",
+          "kind": "broad"
+        },
+        {
+          "code": "159682",
+          "market": "sz",
+          "name": "创业板50ETF景顺",
+          "group": "创业板",
+          "kind": "broad"
+        },
+        {
+          "code": "159948",
+          "market": "sz",
+          "name": "创业板ETF南方",
+          "group": "创业板",
+          "kind": "broad"
+        },
+        {
+          "code": "159957",
+          "market": "sz",
+          "name": "创业板ETF华夏",
+          "group": "创业板",
+          "kind": "broad"
+        },
+        {
+          "code": "159971",
+          "market": "sz",
+          "name": "创业板ETF富国",
+          "group": "创业板",
+          "kind": "broad"
+        },
+        {
+          "code": "588000",
+          "market": "sh",
+          "name": "科创50ETF华夏",
+          "group": "科创50",
+          "kind": "broad"
+        },
+        {
+          "code": "588080",
+          "market": "sh",
+          "name": "科创50ETF易方达",
+          "group": "科创50",
+          "kind": "broad"
+        },
+        {
+          "code": "588020",
+          "market": "sh",
+          "name": "科创成长ETF工银",
+          "group": "科创成长",
+          "kind": "sector"
+        },
+        {
+          "code": "588090",
+          "market": "sh",
+          "name": "科创50ETF华泰柏瑞",
+          "group": "科创50",
+          "kind": "broad"
+        },
+        {
+          "code": "588060",
+          "market": "sh",
+          "name": "科创50ETF广发",
+          "group": "科创50",
+          "kind": "broad"
+        },
+        {
+          "code": "588050",
+          "market": "sh",
+          "name": "科创50ETF工银",
+          "group": "科创50",
+          "kind": "broad"
+        },
+        {
+          "code": "563300",
+          "market": "sh",
+          "name": "中证2000ETF",
+          "group": "中证2000",
+          "kind": "broad"
+        },
+        {
+          "code": "159531",
+          "market": "sz",
+          "name": "中证2000ETF南方",
+          "group": "中证2000",
+          "kind": "broad"
+        },
+        {
+          "code": "562660",
+          "market": "sh",
+          "name": "中证2000ETF华夏",
+          "group": "中证2000",
+          "kind": "broad"
+        },
+        {
+          "code": "512000",
+          "market": "sh",
+          "name": "券商ETF华宝",
+          "group": "证券",
+          "kind": "sector"
+        },
+        {
+          "code": "512880",
+          "market": "sh",
+          "name": "证券ETF国泰",
+          "group": "证券",
+          "kind": "sector"
+        },
+        {
+          "code": "512800",
+          "market": "sh",
+          "name": "银行ETF华宝",
+          "group": "银行",
+          "kind": "sector"
+        },
+        {
+          "code": "512010",
+          "market": "sh",
+          "name": "医药ETF易方达",
+          "group": "医药",
+          "kind": "sector"
+        },
+        {
+          "code": "512170",
+          "market": "sh",
+          "name": "医疗ETF华宝",
+          "group": "医药",
+          "kind": "sector"
+        },
+        {
+          "code": "512480",
+          "market": "sh",
+          "name": "半导体ETF国联安",
+          "group": "半导体",
+          "kind": "sector"
+        },
+        {
+          "code": "159995",
+          "market": "sz",
+          "name": "芯片ETF华夏",
+          "group": "半导体",
+          "kind": "sector"
+        },
+        {
+          "code": "515980",
+          "market": "sh",
+          "name": "人工智能ETF",
+          "group": "人工智能",
+          "kind": "sector"
+        },
+        {
+          "code": "159819",
+          "market": "sz",
+          "name": "人工智能ETF易方达",
+          "group": "人工智能",
+          "kind": "sector"
+        },
+        {
+          "code": "510880",
+          "market": "sh",
+          "name": "红利ETF华泰柏瑞",
+          "group": "红利",
+          "kind": "sector"
+        },
+        {
+          "code": "512890",
+          "market": "sh",
+          "name": "红利低波ETF华泰柏瑞",
+          "group": "红利",
+          "kind": "sector"
+        },
+        {
+          "code": "512950",
+          "market": "sh",
+          "name": "央企改革ETF",
+          "group": "央国企",
+          "kind": "sector"
+        },
+        {
+          "code": "510810",
+          "market": "sh",
+          "name": "上海国企ETF",
+          "group": "央国企",
+          "kind": "sector"
+        }
+      ]
+    },
+    "fund_position": {
+      "types": [
+        "混合型-偏股",
+        "混合型-灵活",
+        "股票型"
+      ],
+      "workers": 8,
+      "rate_limit": 2.5,
+      "max_fetch": 600,
+      "history_periods": 20,
+      "retain_periods": 0,
+      "probe_codes": [
+        "005827",
+        "000001",
+        "110022"
+      ],
+      "note": "主动权益基金季度股票仓位：取天天基金 F10 仓位页（报告期/股票占净比/债券占净比/现金占净比/净资产），同一基金多份额按名称归并只取一次，单只基金的净资产为该基金合并口径；不纳入指数型（含 ETF 联接，股票占净比会因持有 ETF 计入基金投资而失真）、债券型、QDII、FOF。"
+    },
+    "fund_industry": {
+      "workers": 8,
+      "rate_limit": 2.5,
+      "max_fetch": 600,
+      "top_periods": 1,
+      "retain_periods": 12,
+      "retain_top10": 2,
+      "history_sample": 1000,
+      "history_start": 2014,
+      "history_end": 2024,
+      "history_max_fetch": 1200,
+      "probe_codes": [
+        "005827",
+        "000001"
+      ],
+      "note": "行业配置取天天基金持仓接口：半年报/年报披露全部持仓（全量口径），季报只披露前十大重仓股（近似口径），两者分开计算并标注；行业按申万一级归类，港股单列；行业金额由同期净资产推导。季报前十大只保留最新一期（top_periods/retain_top10），因为它只覆盖约一半净值、单基金结构差异大，多期堆积只会制造不可比的伪趋势；一旦有更新的半年报/年报，该期在视图里标为“已被取代”。长历史（history_start 起）每期按当期净资产取前 history_sample 只滚动选样，用规模变动页的历史净资产补齐排名依据，既避免“用今天的排名回溯历史”的存续偏差，也不随 retain_periods 裁剪。"
+    }
+  },
+  "rules": {
+    "score_bands": [
+      [
+        75,
+        "低估",
+        "超配/分批买"
+      ],
+      [
+        60,
+        "偏低",
+        "加仓/逢低买"
+      ],
+      [
+        45,
+        "合理",
+        "标配/持有"
+      ],
+      [
+        30,
+        "偏高",
+        "低配/暂缓"
+      ],
+      [
+        0,
+        "高估",
+        "回避/只减不加"
+      ]
+    ],
+    "defensive_min": 0.3,
+    "max_equity": 0.7,
+    "min_equity": 0.0,
+    "rebalance_threshold": 0.05,
+    "lump_sum_months": 12,
+    "ai_entry_rules": [
+      "科创50 PE 十年分位回落至 50% 以下，或",
+      "电子/通信 PB 十年分位回落至 50% 以下，或",
+      "AI 主题指数自高点回撤超过 30% 且产业逻辑未变",
+      "任一触发后，AI 仓位上限 5%，分 6 个月建仓"
+    ],
+    "sell_rules": [
+      "加仓要谨慎、减仓要果断：加仓的收益增量有限，减仓能直接削减左尾；A 股的主要损失来自“贵的熊市”，不是“便宜时少赚”",
+      "任一大类偏离目标 ±5 个百分点：季度复盘时调回，优先用新增资金补低配",
+      "ERP 跌破 2%：权益总仓位降到 36%；ERP 转负：权益降到 0%。先减权益，不靠黄金/商品对冲",
+      "指数编制规则发生根本变化、跟踪误差长期偏大或费率明显上升：考虑替换标的",
+      "不按单行业估值分位做轮动，不设目标价，不因为短期涨跌临时加减仓"
+    ],
+    "certainty_caps": {
+      "high": 0.15,
+      "medium": 0.08,
+      "low": 0.04
+    },
+    "certainty_thresholds": {
+      "high": 65,
+      "medium": 50
+    },
+    "erp_bands": [
+      [
+        5.0,
+        0.63
+      ],
+      [
+        4.0,
+        0.585
+      ],
+      [
+        3.0,
+        0.522
+      ],
+      [
+        2.0,
+        0.45
+      ],
+      [
+        0.0,
+        0.36
+      ],
+      [
+        -1.0,
+        0.0
+      ]
+    ],
+    "bucket_valuation_control": {
+      "high_pct": 85,
+      "high_mult": 0.7,
+      "low_pct": 15,
+      "low_mult": 1.2
+    }
+  },
+  "buckets": [
+    {
+      "id": "broad",
+      "name": "宽基核心",
+      "base": 0.11,
+      "min": 0.1,
+      "max": 0.3,
+      "score_type": "weighted",
+      "members": [
+        {
+          "ref": "cs:000300",
+          "name": "沪深300",
+          "weight": 0.3,
+          "kind": "index",
+          "certainty_qual": 3,
+          "active": true
+        },
+        {
+          "ref": "cs:000510",
+          "name": "中证A500",
+          "weight": 0.3,
+          "kind": "index",
+          "certainty_qual": 3,
+          "active": false
+        },
+        {
+          "ref": "cs:000905",
+          "name": "中证500",
+          "weight": 0.25,
+          "kind": "index",
+          "certainty_qual": 3,
+          "active": false
+        },
+        {
+          "ref": "cs:000852",
+          "name": "中证1000",
+          "weight": 0.15,
+          "kind": "index",
+          "certainty_qual": 3,
+          "active": false
+        }
+      ]
+    },
+    {
+      "id": "resources",
+      "name": "资源与能源",
+      "base": 0.07,
+      "min": 0.03,
+      "max": 0.15,
+      "score_type": "weighted",
+      "members": [
+        {
+          "ref": "sw:801950",
+          "name": "煤炭",
+          "weight": 0.2,
+          "kind": "industry",
+          "cyclical": true,
+          "certainty_qual": 4,
+          "active": false
+        },
+        {
+          "ref": "sw:801960",
+          "name": "石油石化",
+          "weight": 0.15,
+          "kind": "industry",
+          "cyclical": true,
+          "certainty_qual": 4,
+          "active": false
+        },
+        {
+          "ref": "sw:801050",
+          "name": "有色金属",
+          "weight": 0.25,
+          "kind": "industry",
+          "cyclical": true,
+          "certainty_qual": 3,
+          "active": true
+        },
+        {
+          "ref": "sw:801040",
+          "name": "钢铁",
+          "weight": 0.1,
+          "kind": "industry",
+          "cyclical": true,
+          "certainty_qual": 3,
+          "active": false
+        },
+        {
+          "ref": "sw:801030",
+          "name": "基础化工",
+          "weight": 0.15,
+          "kind": "industry",
+          "cyclical": true,
+          "certainty_qual": 3,
+          "active": false
+        },
+        {
+          "ref": "sw:801160",
+          "name": "公用事业",
+          "weight": 0.15,
+          "kind": "industry",
+          "cyclical": false,
+          "certainty_qual": 4,
+          "active": false
+        }
+      ]
+    },
+    {
+      "id": "dividend",
+      "name": "红利与金融",
+      "base": 0.26,
+      "min": 0.12,
+      "max": 0.3,
+      "score_type": "weighted",
+      "members": [
+        {
+          "ref": "sw:801780",
+          "name": "银行",
+          "weight": 0.4,
+          "kind": "industry",
+          "cyclical": false,
+          "certainty_qual": 2,
+          "active": false
+        },
+        {
+          "ref": "cs:H30269",
+          "name": "红利低波50",
+          "weight": 0.3,
+          "kind": "index",
+          "certainty_qual": 3,
+          "active": false
+        },
+        {
+          "ref": "cs:930955",
+          "name": "红利低波100",
+          "weight": 0.3,
+          "kind": "index",
+          "certainty_qual": 3,
+          "active": true
+        }
+      ]
+    },
+    {
+      "id": "value",
+      "name": "低估值行业",
+      "base": 0.06,
+      "min": 0.03,
+      "max": 0.12,
+      "score_type": "weighted",
+      "members": [
+        {
+          "ref": "sw:801150",
+          "name": "医药生物",
+          "weight": 0.5,
+          "kind": "industry",
+          "cyclical": false,
+          "certainty_qual": 4,
+          "active": true
+        },
+        {
+          "ref": "sw:801120",
+          "name": "食品饮料",
+          "weight": 0.5,
+          "kind": "industry",
+          "cyclical": false,
+          "certainty_qual": 4,
+          "active": true
+        },
+        {
+          "ref": "sw:801790",
+          "name": "非银金融",
+          "weight": 0.0,
+          "kind": "industry",
+          "cyclical": false,
+          "certainty_qual": 3,
+          "active": false
+        }
+      ]
+    },
+    {
+      "id": "overseas",
+      "name": "海外分散",
+      "base": 0.05,
+      "min": 0.03,
+      "max": 0.08,
+      "score_type": "fixed",
+      "members": []
+    },
+    {
+      "id": "gold",
+      "name": "黄金对冲",
+      "base": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "score_type": "fixed",
+      "members": []
+    },
+    {
+      "id": "commodity",
+      "name": "商品对冲",
+      "base": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "score_type": "fixed",
+      "members": []
+    },
+    {
+      "id": "defensive",
+      "name": "债券与货币",
+      "base": 0.35,
+      "min": 0.2,
+      "max": 0.55,
+      "score_type": "fixed",
+      "members": []
+    },
+    {
+      "id": "ai_watch",
+      "name": "AI/科技观察仓",
+      "base": 0.0,
+      "min": 0.0,
+      "max": 0.08,
+      "score_type": "watch",
+      "members": [
+        {
+          "ref": "cs:000688",
+          "name": "科创50",
+          "weight": 0.3,
+          "kind": "index",
+          "certainty_qual": 2,
+          "active": false
+        },
+        {
+          "ref": "cs:H30184",
+          "name": "全指半导体",
+          "weight": 0.25,
+          "kind": "index",
+          "certainty_qual": 2,
+          "active": false
+        },
+        {
+          "ref": "sw:801080",
+          "name": "电子",
+          "weight": 0.2,
+          "kind": "industry",
+          "cyclical": false,
+          "certainty_qual": 2,
+          "active": false
+        },
+        {
+          "ref": "sw:801770",
+          "name": "通信",
+          "weight": 0.15,
+          "kind": "industry",
+          "cyclical": false,
+          "certainty_qual": 2,
+          "active": false
+        },
+        {
+          "ref": "sw:801750",
+          "name": "计算机",
+          "weight": 0.1,
+          "kind": "industry",
+          "cyclical": false,
+          "certainty_qual": 2,
+          "active": false
+        }
+      ]
+    }
+  ],
+  "instruments": [
+    {
+      "bucket": "broad",
+      "name": "沪深300ETF华泰柏瑞",
+      "code": "510300",
+      "market": "sh",
+      "weight": 0.3,
+      "otc": "场外搜：沪深300指数基金 / ETF联接A",
+      "ref": "cs:000300",
+      "active": true
+    },
+    {
+      "bucket": "broad",
+      "name": "A500ETF华泰柏瑞",
+      "code": "563360",
+      "market": "sh",
+      "weight": 0.3,
+      "otc": "场外搜：中证A500指数基金 / ETF联接A",
+      "ref": "cs:000510",
+      "active": false
+    },
+    {
+      "bucket": "broad",
+      "name": "中证500ETF南方",
+      "code": "510500",
+      "market": "sh",
+      "weight": 0.25,
+      "otc": "场外搜：中证500指数基金 / ETF联接A",
+      "ref": "cs:000905",
+      "active": false
+    },
+    {
+      "bucket": "broad",
+      "name": "中证1000ETF南方",
+      "code": "512100",
+      "market": "sh",
+      "weight": 0.15,
+      "otc": "场外搜：中证1000指数基金 / ETF联接A",
+      "ref": "cs:000852",
+      "active": false
+    },
+    {
+      "bucket": "resources",
+      "name": "煤炭ETF国泰",
+      "code": "515220",
+      "market": "sh",
+      "weight": 0.2,
+      "otc": "场外搜：中证煤炭指数基金 / ETF联接A",
+      "ref": "sw:801950",
+      "active": false
+    },
+    {
+      "bucket": "resources",
+      "name": "石油ETF国泰",
+      "code": "561360",
+      "market": "sh",
+      "weight": 0.15,
+      "otc": "场外搜：中证石油天然气指数基金 / ETF联接A",
+      "ref": "sw:801960",
+      "active": false
+    },
+    {
+      "bucket": "resources",
+      "name": "有色金属ETF南方",
+      "code": "512400",
+      "market": "sh",
+      "weight": 0.25,
+      "otc": "场外搜：中证有色金属指数基金 / ETF联接A",
+      "ref": "sw:801050",
+      "active": true
+    },
+    {
+      "bucket": "resources",
+      "name": "钢铁ETF国泰",
+      "code": "515210",
+      "market": "sh",
+      "weight": 0.1,
+      "otc": "场外搜：中证钢铁指数基金 / ETF联接A",
+      "ref": "sw:801040",
+      "active": false
+    },
+    {
+      "bucket": "resources",
+      "name": "化工ETF鹏华",
+      "code": "159870",
+      "market": "sz",
+      "weight": 0.15,
+      "otc": "场外搜：中证细分化工指数基金 / ETF联接A",
+      "ref": "sw:801030",
+      "active": false
+    },
+    {
+      "bucket": "resources",
+      "name": "电力ETF广发",
+      "code": "159611",
+      "market": "sz",
+      "weight": 0.15,
+      "otc": "场外搜：中证全指电力公用事业指数基金 / ETF联接A",
+      "ref": "sw:801160",
+      "active": false
+    },
+    {
+      "bucket": "dividend",
+      "name": "银行ETF华宝",
+      "code": "512800",
+      "market": "sh",
+      "weight": 0.4,
+      "otc": "场外搜：中证银行指数基金 / ETF联接A",
+      "ref": "sw:801780",
+      "active": false
+    },
+    {
+      "bucket": "dividend",
+      "name": "红利低波ETF华泰柏瑞",
+      "code": "512890",
+      "market": "sh",
+      "weight": 0.3,
+      "otc": "场外搜：中证红利低波动指数基金 / ETF联接A",
+      "ref": "cs:H30269",
+      "active": false
+    },
+    {
+      "bucket": "dividend",
+      "name": "红利低波100ETF景顺",
+      "code": "515100",
+      "market": "sh",
+      "weight": 0.3,
+      "otc": "场外搜：中证红利低波动100指数基金 / ETF联接A",
+      "ref": "cs:930955",
+      "active": true
+    },
+    {
+      "bucket": "value",
+      "name": "医药ETF易方达",
+      "code": "512010",
+      "market": "sh",
+      "weight": 0.5,
+      "otc": "场外搜：沪深300医药 / 全指医药指数基金",
+      "ref": "sw:801150",
+      "active": true
+    },
+    {
+      "bucket": "value",
+      "name": "食品饮料ETF华夏",
+      "code": "515170",
+      "market": "sh",
+      "weight": 0.5,
+      "otc": "场外搜：中证细分食品饮料指数基金 / ETF联接A",
+      "ref": "sw:801120",
+      "active": true
+    },
+    {
+      "bucket": "value",
+      "name": "证券ETF国泰",
+      "code": "512880",
+      "market": "sh",
+      "weight": 0.0,
+      "otc": "场外搜：证券公司指数基金 / ETF联接A",
+      "ref": "sw:801790",
+      "active": false
+    },
+    {
+      "bucket": "overseas",
+      "name": "纳指ETF国泰",
+      "code": "513100",
+      "market": "sh",
+      "weight": 0.5,
+      "otc": "场外搜：纳斯达克100指数基金 / QDII联接A",
+      "ref": null,
+      "active": false
+    },
+    {
+      "bucket": "overseas",
+      "name": "标普500ETF博时",
+      "code": "513500",
+      "market": "sh",
+      "weight": 0.5,
+      "otc": "场外搜：标普500指数基金 / QDII联接A",
+      "ref": null,
+      "active": true
+    },
+    {
+      "bucket": "gold",
+      "name": "黄金ETF华安",
+      "code": "518880",
+      "market": "sh",
+      "weight": 1.0,
+      "otc": "场外搜：黄金ETF联接A",
+      "ref": null,
+      "active": false
+    },
+    {
+      "bucket": "defensive",
+      "name": "短融ETF海富通",
+      "code": "511360",
+      "market": "sh",
+      "weight": 0.6,
+      "otc": "场外搜：短债基金A / 货币基金A",
+      "ref": null,
+      "active": true
+    },
+    {
+      "bucket": "defensive",
+      "name": "华宝添益ETF",
+      "code": "511990",
+      "market": "sh",
+      "weight": 0.4,
+      "otc": "场外搜：货币基金A",
+      "ref": null,
+      "active": false
+    },
+    {
+      "bucket": "ai_watch",
+      "name": "科创50ETF华夏",
+      "code": "588000",
+      "market": "sh",
+      "weight": 0.3,
+      "otc": "场外搜：科创50指数基金 / ETF联接A",
+      "ref": "cs:000688",
+      "active": false
+    },
+    {
+      "bucket": "ai_watch",
+      "name": "半导体ETF国联安",
+      "code": "512480",
+      "market": "sh",
+      "weight": 0.25,
+      "otc": "场外搜：全指半导体指数基金 / ETF联接A",
+      "ref": "cs:H30184",
+      "active": false
+    },
+    {
+      "bucket": "ai_watch",
+      "name": "通信ETF国泰",
+      "code": "515880",
+      "market": "sh",
+      "weight": 0.2,
+      "otc": "场外搜：通信设备指数基金 / ETF联接A",
+      "ref": "sw:801770",
+      "active": false
+    },
+    {
+      "bucket": "ai_watch",
+      "name": "计算机ETF天弘",
+      "code": "159998",
+      "market": "sz",
+      "weight": 0.15,
+      "otc": "场外搜：计算机指数基金 / ETF联接A",
+      "ref": "sw:801750",
+      "active": false
+    },
+    {
+      "bucket": "ai_watch",
+      "name": "人工智能ETF华夏",
+      "code": "515070",
+      "market": "sh",
+      "weight": 0.1,
+      "otc": "场外搜：人工智能主题指数基金 / ETF联接A",
+      "ref": null,
+      "active": false
+    },
+    {
+      "bucket": "commodity",
+      "name": "豆粕ETF华夏",
+      "code": "159985",
+      "market": "sz",
+      "weight": 1.0,
+      "otc": "场外搜：豆粕ETF联接A",
+      "ref": null,
+      "active": false
+    }
+  ],
+  "engine": {
+    "start": "2011-03-31",
+    "design_end": "2018-12-31",
+    "valid_start": "2019-01-01",
+    "cost_rate": 0.001,
+    "fees": {
+      "equity": 0.005,
+      "overseas": 0.008,
+      "gold": 0.005,
+      "defensive": 0.002
+    }
+  }
+}

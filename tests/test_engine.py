@@ -1,0 +1,288 @@
+from __future__ import annotations
+
+import pandas as pd
+import pytest
+
+from compass.domain.metrics import drawdown_detail, metrics
+from compass.domain.types import Panels
+
+
+def test_metrics_known_series() -> None:
+    idx = pd.date_range("2020-01-31", periods=24, freq="ME")
+    ret = pd.Series([0.01] * 24, index=idx)
+    m = metrics(ret)
+    assert m["cagr"] > 0
+    assert m["max_drawdown"] == pytest.approx(0.0)
+    dd = drawdown_detail(pd.Series([0.1, -0.2], index=idx[:2]))
+    assert dd["dd"] < 0
+
+
+def test_fee_drift_keeps_weights_consistent() -> None:
+    from compass.engine.backtest import drift_weights
+
+    weights = {"a": 0.5, "b": 0.5}
+    drifted = drift_weights(weights, {"a": 0.0, "b": 0.0})
+    assert sum(drifted.values()) == pytest.approx(1.0)
+    assert drifted == pytest.approx(weights)
+    drifted = drift_weights(weights, {"a": 0.10, "b": 0.0})
+    assert drifted["a"] == pytest.approx(0.55 / 1.05)
+    assert drifted["b"] == pytest.approx(0.50 / 1.05)
+
+
+def test_zero_return_fee_series_keeps_constant_weights() -> None:
+    from compass.domain.types import Panels
+    from compass.engine.backtest import run_static
+
+    dates = pd.date_range("2020-03-31", periods=4, freq="ME")
+    returns = pd.DataFrame({"a": [0.0] * 4, "b": [0.0] * 4}, index=dates)
+    panels = Panels(
+        sw=pd.DataFrame(), sw_first=pd.Series(dtype="datetime64[ns]"), cs={}, cs_ret={},
+        cs_first={}, treasury=pd.DataFrame(), ret=returns, all_dates=dates,
+    )
+    result = run_static(
+        {"a": 0.5, "b": 0.5}, panels, start="2020-03-31", fee=True,
+        cost_rate=0.0, fee_overrides={"a": 0.0012, "b": 0.0012},
+    )
+    assert len(result) == 3
+    assert result.iloc[0] == pytest.approx(-0.0001)
+    assert result.iloc[1] == pytest.approx(-0.0001)
+    assert result.iloc[2] == pytest.approx(-0.0001)
+
+
+def test_equity_fee_override_applies_to_cs_and_sw() -> None:
+    from compass.domain.types import Panels
+    from compass.engine.backtest import run_static
+
+    dates = pd.date_range("2020-03-31", periods=4, freq="ME")
+    returns = pd.DataFrame({"cs:000300": [0.0] * 4}, index=dates)
+    panels = Panels(
+        sw=pd.DataFrame(), sw_first=pd.Series(dtype="datetime64[ns]"), cs={}, cs_ret={},
+        cs_first={}, treasury=pd.DataFrame(), ret=returns, all_dates=dates,
+    )
+    result = run_static(
+        {"cs:000300": 1.0}, panels, start="2020-03-31", fee=True,
+        cost_rate=0.0, fee_overrides={"equity": 0.02},
+    )
+    assert result.iloc[0] == pytest.approx(-0.02 / 12)
+
+
+def test_sw_dividend_index_is_complete_before_shift(store) -> None:
+    import pandas as pd
+
+    # 5 月有 dy，6 月全缺；reindex 后 7 月应使用 6 月（未知）而不是把 5 月错移。
+    frame = pd.DataFrame({
+        "date": ["2020-05-31", "2020-07-31"],
+        "code": ["801050", "801050"],
+        "close": [100.0, 110.0],
+        "pe": [10.0, 11.0], "pb": [1.0, 1.1],
+        "dy": [2.0, 2.1],
+    })
+    for date in ["2020-05-31", "2020-07-31"]:
+        store.market.upsert_series("sw_monthly", "801050", frame[frame.date == date], ["close", "pe", "pb", "dy"])
+    june = pd.DataFrame({"date": ["2020-06-30"], "close": [105.0], "pe": [10.5], "pb": [1.05]})
+    store.market.upsert_series("sw_monthly", "801050", june, ["close", "pe", "pb"])
+    from compass.engine.panels import sw_frame
+    sw = sw_frame(store)
+    close = sw.pivot_table(index="date", columns="code", values="close")
+    dy = sw.pivot_table(index="date", columns="code", values="dy").reindex(close.index)
+    shifted = dy.shift(1)
+    assert pd.isna(shifted.loc["2020-07-31", "801050"])
+    assert shifted.loc["2020-06-30", "801050"] == pytest.approx(2.0)
+
+
+def test_missing_held_return_blocks_instead_of_zero(tmp_path) -> None:
+    from compass.domain.types import Panels
+    from compass.engine.backtest import run_static
+
+    dates = pd.date_range("2020-03-31", periods=5, freq="ME")
+    returns = pd.DataFrame({
+        "cs:000300": [0.01, float("nan"), 0.02, 0.01, 0.01],
+        "defensive": [0.001] * 5,
+    }, index=dates)
+    panels = Panels(
+        sw=pd.DataFrame({"code": [], "date": []}), sw_first=pd.Series(dtype="datetime64[ns]"),
+        cs={}, cs_ret={}, cs_first={}, treasury=pd.DataFrame(), ret=returns, all_dates=dates,
+    )
+    with pytest.raises(ValueError, match="缺少收益"):
+        run_static({"cs:000300": 1.0}, panels, start="2020-03-31", fee=False)
+
+
+def test_missing_unheld_asset_does_not_block(tmp_path) -> None:
+    from compass.domain.types import Panels
+    from compass.engine.backtest import run_static
+
+    dates = pd.date_range("2020-03-31", periods=4, freq="ME")
+    returns = pd.DataFrame({
+        "cs:000300": [0.01, 0.01, 0.01, 0.01],
+        "defensive": [0.001] * 4,
+        "gold": [float("nan")] * 4,
+    }, index=dates)
+    panels = Panels(
+        sw=pd.DataFrame({"code": [], "date": []}), sw_first=pd.Series(dtype="datetime64[ns]"),
+        cs={}, cs_ret={}, cs_first={}, treasury=pd.DataFrame(), ret=returns, all_dates=dates,
+    )
+    result = run_static({"cs:000300": 1.0}, panels, start="2020-03-31", fee=False)
+    assert len(result) == 3
+    assert result.notna().all()
+
+
+def test_panels_is_plain_dataclass() -> None:
+    p = Panels(
+        sw=pd.DataFrame({"code": ["801050"], "date": [pd.Timestamp("2020-01-31")]}),
+        sw_first=pd.Series(dtype="datetime64[ns]"),
+        cs={}, cs_ret={}, cs_first={}, treasury=pd.DataFrame(),
+        ret=pd.DataFrame(), all_dates=pd.DatetimeIndex(["2020-01-31"]),
+    )
+    assert p.ret.empty
+    assert p.pe_source == "csindex"
+
+
+def _freshness_panels(pe_dates: pd.DatetimeIndex, tr_dates: pd.DatetimeIndex) -> Panels:
+    cs300 = pd.DataFrame({
+        "date": pe_dates,
+        "close": [1.0] * len(pe_dates),
+        "pe": [12.0] * len(pe_dates),
+        "pe_erp": [12.0] * len(pe_dates),
+    })
+    treasury = pd.DataFrame({"date": tr_dates, "cn10y": [3.0] * len(tr_dates)})
+    return Panels(
+        sw=pd.DataFrame(), sw_first=pd.Series(dtype="datetime64[ns]"), cs={"000300": cs300},
+        cs_ret={}, cs_first={}, treasury=treasury, ret=pd.DataFrame(), all_dates=tr_dates,
+    )
+
+
+def test_stale_pe_input_blocks_rebalance() -> None:
+    from compass.engine.panels import (
+        MAX_PE_INPUT_STALE_DAYS,
+        assert_input_fresh,
+        erp_inputs_at,
+    )
+
+    dates = pd.date_range("2020-01-31", periods=3, freq="ME")
+    panels = _freshness_panels(dates[:1], dates)  # PE 停在 1 月，利率最新
+    _, _, tr_date, pe_date = erp_inputs_at(panels, dates[-1])
+    assert tr_date == "2020-03-31"
+    assert pe_date == "2020-01-31"
+    assert_input_fresh("10Y 国债收益率", tr_date, dates[-1], 15)
+    with pytest.raises(ValueError, match="PE"):
+        assert_input_fresh("沪深300 PE", pe_date, dates[-1], MAX_PE_INPUT_STALE_DAYS)
+
+
+def test_stale_rate_input_blocks_rebalance() -> None:
+    from compass.engine.panels import (
+        MAX_RATE_INPUT_STALE_DAYS,
+        assert_input_fresh,
+        erp_inputs_at,
+    )
+
+    dates = pd.date_range("2020-01-31", periods=3, freq="ME")
+    panels = _freshness_panels(dates, dates[:1])  # 利率停在 1 月，PE 最新
+    _, _, tr_date, pe_date = erp_inputs_at(panels, dates[-1])
+    assert pe_date == "2020-03-31"
+    assert tr_date == "2020-01-31"
+    assert_input_fresh("沪深300 PE", pe_date, dates[-1], 31)
+    with pytest.raises(ValueError, match="国债"):
+        assert_input_fresh("10Y 国债收益率", tr_date, dates[-1], MAX_RATE_INPUT_STALE_DAYS)
+
+
+@pytest.mark.integration
+def test_rebalance_records_actual_input_dates(db_store) -> None:
+    from compass.config import load_config
+    from compass.engine import backtest
+    from compass.engine.panels import (
+        MAX_PE_INPUT_STALE_DAYS,
+        MAX_RATE_INPUT_STALE_DAYS,
+        build_panels,
+    )
+
+    cfg = load_config().raw
+    panels = build_panels(db_store, cfg)
+    t = panels.all_dates.max()
+    inputs: dict = {}
+    backtest.weights_at(cfg, panels, t, cache={}, wcache={}, tag="fresh", inputs=inputs)
+    row = inputs[t.strftime("%Y-%m-%d")]
+    assert row["pe_date"] and row["rate_date"]
+    assert (t - pd.Timestamp(row["pe_date"])).days <= MAX_PE_INPUT_STALE_DAYS
+    assert (t - pd.Timestamp(row["rate_date"])).days <= MAX_RATE_INPUT_STALE_DAYS
+    assert row["pe"] > 0 and row["cn10y"] >= 0
+
+
+def test_baseline_compare_policy_check_is_honest() -> None:
+    from compass.config import load_config, policy_fingerprint
+    from compass.services.baseline_compare import compare_baseline
+
+    cfg = load_config().raw
+    old = {"choice": "简版-季度", "returns": [], "full_metrics": {}}
+    new = {"choice": "简版-季度", "returns": [], "full_metrics": {}, "config_hash": policy_fingerprint(cfg)}
+    # 旧 artifact 无指纹时不能凭“空值”宣布策略未变。
+    unknown = compare_baseline(old, new, cfg)
+    assert unknown["policy_unchanged"] is None
+    assert unknown["policy_check_basis"] == "unknown"
+    # 有冻结 policy-config 时可以做间接比对，并标明依据。
+    frozen = compare_baseline(old, new, cfg, frozen_policy=cfg)
+    assert frozen["policy_unchanged"] is True
+    assert frozen["policy_check_basis"] == "frozen_policy_config"
+    # artifact 自带指纹时直接比对。
+    tampered = compare_baseline(dict(old, config_hash="deadbeef"), new, cfg)
+    assert tampered["policy_unchanged"] is False
+    assert tampered["policy_check_basis"] == "artifact_config_hash"
+
+
+@pytest.mark.integration
+def test_internal_missing_month_is_not_zero_return(db_store) -> None:
+    """标普内部整月断档时，该月及恢复月收益都必须是未知，不能填成 0。"""
+    from compass.config import load_config
+    from compass.engine.panels import build_panels
+    from compass.storage import db
+
+    spx = db_store.market.load_frame("spx", ref="")
+    months = sorted(set(pd.to_datetime(spx.index).to_period("M")))
+    mid = months[len(months) // 2]
+    with db.transaction(db_store.path) as conn:
+        conn.execute(
+            "DELETE FROM observations WHERE dataset='spx' AND date BETWEEN ? AND ?",
+            (mid.start_time.strftime("%Y-%m-%d"), mid.end_time.strftime("%Y-%m-%d")),
+        )
+
+    panels = build_panels(db_store, load_config().raw)
+    missing_month = mid.to_timestamp("M")
+    assert pd.isna(panels.ret.loc[missing_month, "overseas"]), "断档月不能显示为 0 收益"
+    next_month = (mid + 1).to_timestamp("M")
+    if next_month in panels.ret.index:
+        assert pd.isna(panels.ret.loc[next_month, "overseas"]), "恢复月缺少上月可比价，收益同样未知"
+
+
+@pytest.mark.integration
+def test_backtest_artifact_baseline(db_store) -> None:
+    bt = db_store.artifacts.get("backtest")
+    m = bt["full_metrics"][bt["choice"]]
+    # v6.1：ERP 改为分段口径（2011-06 起中证滚动 PE 日频，更早乐咕静态 PE
+    # 月频），不再双源各半；月中不再使用上月末 PE，策略指纹未变。
+    assert m["cagr"] == pytest.approx(0.06279279240644864, abs=1e-6)
+    assert m["max_drawdown"] == pytest.approx(-0.13599191998475701, abs=1e-6)
+    v = bt["validation_metrics"][bt["choice"]]
+    assert v["cagr"] == pytest.approx(0.06673998634961031, abs=1e-5)
+    assert bt["config_hash"].startswith("bb52e983f966")
+    assert bt.get("data_fingerprint")
+    assert "signal_lag_1m" in bt["sensitivity"]
+    assert "adjusted_proxies" in bt["sensitivity"]
+    assert bt["attribution"]["by_bucket"]
+
+
+@pytest.mark.integration
+def test_frozen_quarterly_weights(db_store) -> None:
+    from compass.config import load_config
+    from compass.engine import backtest
+    from compass.engine.panels import build_panels
+
+    cfg = load_config().raw
+    panels = build_panels(db_store, cfg)
+    expected = {
+        "2011-03-31": {"cs:000300": 0.1, "cs:930955": 0.2, "defensive": 0.55, "overseas": 0.05, "sw:801050": 0.053846, "sw:801120": 0.023077, "sw:801150": 0.023077},
+        "2020-03-31": {"cs:000300": 0.1, "cs:930955": 0.3, "defensive": 0.37, "overseas": 0.05, "sw:801050": 0.105, "sw:801120": 0.0375, "sw:801150": 0.0375},
+    }
+    cache, wcache = {}, {}
+    for day, weights in expected.items():
+        got = backtest.weights_at(cfg, panels, pd.Timestamp(day), cache=cache, wcache=wcache, tag="frozen")
+        for key, value in weights.items():
+            assert got[key] == pytest.approx(value, abs=1e-9)

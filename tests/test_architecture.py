@@ -1,0 +1,47 @@
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+from pathlib import Path
+
+from compass.config import load_config, policy_fingerprint
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_domain_does_not_depend_on_adapters_or_frameworks() -> None:
+    forbidden = ("compass.storage", "compass.services", "compass.sources", "compass.tui", "compass.render", "fastapi", "textual")
+    violations = []
+    for path in (ROOT / "compass" / "domain").glob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module]
+            for name in names:
+                if name == "compass.domain" or name.startswith("compass.domain."):
+                    continue
+                if name.startswith(forbidden):
+                    violations.append(f"{path.name}:{node.lineno}: {name}")
+    assert violations == []
+
+
+def test_policy_fingerprint_is_stable_and_sensitive() -> None:
+    config = load_config()
+    assert policy_fingerprint(config.raw) == "bb52e983f96639b7dc650aaf0dcc7c1cde66650b8344173896ea74536fc477d3"
+    changed = json.loads(json.dumps(config.raw))
+    changed["rules"]["max_equity"] = 0.71
+    assert policy_fingerprint(changed) != policy_fingerprint(config.raw)
+
+
+def test_frozen_policy_evidence_matches_current_config() -> None:
+    evidence = ROOT / ".trae" / "specs" / "v6-web-architecture" / "evidence" / "baseline" / "policy-config.json"
+    if not evidence.exists():
+        return
+    frozen = json.loads(evidence.read_text(encoding="utf-8"))
+    keys = ("rules", "buckets", "instruments", "engine", "industry_meta")
+    canonical = json.dumps({k: frozen.get(k) for k in keys}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    assert hashlib.sha256(canonical).hexdigest() == policy_fingerprint(load_config().raw)

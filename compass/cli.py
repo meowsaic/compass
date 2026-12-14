@@ -1,0 +1,685 @@
+"""命令行入口：update/check/backtest/portfolio/data/tui 等。"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from compass import __version__
+from compass.config import Config, ConfigError, load_config
+from compass.domain.format import fmt_money, fmt_pct
+from compass.logging import log
+from compass.paths import DB
+from compass.storage.repositories import Store
+
+
+def _store(args: argparse.Namespace, *, initialize: bool = True, require_current: bool = True) -> Store:
+    """写命令负责建库/迁移；只读命令使用只读连接，绝不建库或写库头。"""
+    path = Path(getattr(args, "db", None) or DB)
+    if initialize:
+        store = Store(path)
+        store.init()
+        return store
+    from compass import SCHEMA_VERSION
+    from compass.storage import db as db_module
+
+    if not path.exists():
+        raise SystemExit(f"数据库不存在：{path}；请先运行 python -m compass update 或 data migrate")
+    version = db_module.database_version(path)
+    if require_current and version < SCHEMA_VERSION:
+        raise SystemExit(
+            f"数据库版本 v{version} 低于当前 v{SCHEMA_VERSION}；请先运行 python -m compass data migrate"
+        )
+    return Store(path, readonly=True)
+
+
+def _json_output(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "json", False))
+
+
+def _print_json(payload) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+
+
+def _config(args: argparse.Namespace) -> Config:
+    return load_config(getattr(args, "config", None))
+
+
+def cmd_web(args: argparse.Namespace) -> None:
+    import threading
+    import webbrowser
+
+    import uvicorn
+
+    from compass.application import AppContext
+    from compass.web import create_app
+
+    context = AppContext.open(getattr(args, "db", None), getattr(args, "config", None))
+    app = create_app(context)
+    host = getattr(args, "host", "127.0.0.1")
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        raise ValueError("Web 仅允许绑定回环地址 127.0.0.1/localhost/::1")
+    port = int(getattr(args, "port", 8765))
+    url = f"http://{host}:{port}"
+    if not getattr(args, "no_browser", False):
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    print(f"个人投资罗盘 v{__version__}：{url}（Ctrl+C 退出）")
+    uvicorn.run(app, host=host, port=port, log_level="warning")
+
+
+def cmd_update(args: argparse.Namespace) -> None:
+    from compass.services.update import run_update
+
+    store = _store(args)
+    config = _config(args)
+    if getattr(args, "refresh_quotes", False):
+        from compass.sources.quotes import refresh_portfolio_quotes
+
+        n = refresh_portfolio_quotes(store, config)
+        log(f"[行情] 刷新 {n} 只")
+    run_update(store, config, fetch=not getattr(args, "no_fetch", False), log=log)
+
+
+def cmd_all(args: argparse.Namespace) -> None:
+    cmd_update(args)
+    cmd_backtest(args)
+    cmd_validation(args)
+    try:
+        cmd_docs(args)
+    except Exception as exc:  # noqa: BLE001
+        raise SystemExit(f"[文档] 生成失败：{exc}") from exc
+    from compass.services.docs_check import verify_docs
+
+    if not verify_docs(_store(args), _config(args)):
+        raise SystemExit("[文档] 校验未通过：请同步 使用说明.md 的关键数字后重跑")
+
+
+def print_summary(a: dict) -> None:
+    print("\n" + "=" * 70)
+    print(
+        f"整体机会温度：{a.get('overall_score', 0):.0f}"
+        f"（估值 {a.get('overall_valuation', 0):.0f} · 确定性 {a.get('overall_certainty', 0):.0f}，"
+        f"{a.get('overall_temperature', '—')}）"
+    )
+    print(
+        f"权益总仓位目标：{float(a.get('equity_target', 0)) * 100:.0f}%  |  "
+        f"防御：{float(a.get('defensive_target', 0)) * 100:.0f}%"
+    )
+    if float(a.get("gold_target", 0)) > 0:
+        print(f"黄金：{float(a['gold_target']) * 100:.0f}%")
+    print(f"10Y国债：{float(a.get('treasury', 0)):.2f}%  |  ERP：{a.get('erp')}%")
+    print("-" * 70)
+    print(f"{'桶':<10}{'基准':>8}{'建议':>8}{'机会分':>8}{'估值':>7}{'确定性':>8}  温度")
+    for b in a.get("buckets", []):
+        if float(b.get("target", 0)) <= 0:
+            continue
+        print(
+            f"{b.get('name', ''):<10}{float(b.get('base', 0))*100:>7.0f}%"
+            f"{float(b.get('target', 0))*100:>8.1f}%{b.get('score', 0):>8.0f}"
+            f"{b.get('valuation_score', 0):>7.0f}{b.get('certainty_score', 0):>8.0f}  {b.get('temperature', '')}"
+        )
+    print("=" * 70)
+
+
+def cmd_check(args: argparse.Namespace) -> None:
+    store = _store(args, initialize=False)
+    analysis = store.artifacts.get("analysis")
+    if not analysis:
+        raise SystemExit("没有分析产物，请先运行：python -m compass update")
+    from compass.services.queries import Queries
+
+    analysis = Queries(store, _config(args)).with_current_profile(analysis)
+    if getattr(args, "json", False):
+        print(json.dumps(analysis, ensure_ascii=False, indent=2))
+    else:
+        print_summary(analysis)
+    if getattr(args, "verify_docs", False):
+        from compass.services.docs_check import verify_docs
+
+        if not verify_docs(store, _config(args)):
+            raise SystemExit(1)
+
+
+def cmd_backtest(args: argparse.Namespace) -> None:
+    from compass.engine.backtest import main as run_backtest
+
+    run_backtest(_store(args), _config(args))
+
+
+def cmd_research(args: argparse.Namespace) -> None:
+    from compass.engine.panels import build_panels
+
+    store = _store(args)
+    config = _config(args)
+    panels = build_panels(store, config.raw)
+    what = getattr(args, "what", "bvc")
+    if what == "erp":
+        from compass.research.erp import run_erp_research
+
+        payload = run_erp_research(config, panels)
+        log(f"[研究] 已写入 文档/研究/erp_research.md（{len(payload['variants'])} 个变体）")
+    elif what == "buckets":
+        from compass.research.buckets import run_bucket_research
+
+        payload = run_bucket_research(config, panels)
+        log(f"[研究] 已写入 文档/研究/bucket_research.md（{len(payload['variants'])} 个变体）")
+    else:
+        from compass.research.bvc import run_bvc_research
+
+        payload = run_bvc_research(config, panels, store)
+        log(f"[研究] 已写入 文档/研究/bvc_research.md（{len(payload['variants'])} 个变体）")
+
+
+def cmd_flows(args: argparse.Namespace) -> None:
+    from compass.services.flows import fund_industry_view, fund_position_view, margin_view, national_team_view
+    from compass.sources import etf_universe as universe_src
+    from compass.sources import fund_industry as fund_industry_src
+    from compass.sources import fund_position as fund_position_src
+    from compass.sources import margin as margin_src
+    from compass.sources import national_team as nt_src
+
+    store = _store(
+        args,
+        initialize=bool(getattr(args, "refresh", False)) or bool(getattr(args, "backfill_shares", False)),
+    )
+    config = _config(args)
+    output_log = (lambda message: print(message, file=sys.stderr, flush=True)) if _json_output(args) else log
+    refresh_failures: dict[str, str] = {}
+    if getattr(args, "refresh", False):
+        try:
+            margin_src.fetch_margin(store, force=bool(getattr(args, "force", False)))
+        except Exception as exc:  # noqa: BLE001
+            refresh_failures["margin"] = f"{type(exc).__name__} {str(exc)[:100]}"
+            output_log(f"[两融] 刷新失败：{refresh_failures['margin']}")
+        # refresh() 内部按源收集失败；不能只调用不读结果，否则 CLI 会假装全部成功。
+        outcome = nt_src.refresh(store, config, force=bool(getattr(args, "force", False)))
+        for source, detail in (outcome.get("failed") or {}).items():
+            refresh_failures[f"national_team.{source}"] = str(detail)
+            output_log(f"[国家队] {source} 刷新失败：{detail}")
+        universe = universe_src.refresh(store, config, force=bool(getattr(args, "force", False)))
+        for source, detail in (universe.get("failed") or {}).items():
+            refresh_failures[f"etf_universe.{source}"] = str(detail)
+            output_log(f"[全市场ETF] {source} 刷新失败：{detail}")
+        positions = fund_position_src.refresh(
+            store, config, force=bool(getattr(args, "force", False)), full=bool(getattr(args, "force", False))
+        )
+        for source, detail in (positions.get("failed") or {}).items():
+            refresh_failures[f"fund_position.{source}"] = str(detail)
+            output_log(f"[主动权益] {source} 刷新失败：{detail}")
+        industries = fund_industry_src.refresh(
+            store, config, force=bool(getattr(args, "force", False)), full=bool(getattr(args, "force", False))
+        )
+        for source, detail in (industries.get("failed") or {}).items():
+            refresh_failures[f"fund_industry.{source}"] = str(detail)
+            output_log(f"[行业配置] {source} 刷新失败：{detail}")
+        backfill_periods = int(getattr(args, "backfill", 0) or 0)
+        if backfill_periods > 0:
+            backfilled = fund_industry_src.backfill(
+                store,
+                config,
+                periods=backfill_periods,
+                max_fetch=int((config.flows.get("fund_industry") or {}).get("max_fetch", 600)),
+            )
+            for source, detail in (backfilled.get("failed") or {}).items():
+                refresh_failures[f"fund_industry.backfill.{source}"] = str(detail)
+                output_log(f"[行业配置] 回溯 {source} 失败：{detail}")
+    # 份额历史回补独立于 --refresh：新增配置代码后需一次性重放交易所日频请求，
+    # 不能被日常刷新顺带触发，也不能因某个代码长期失败而在每次刷新时重放。
+    if getattr(args, "backfill_shares", False):
+        try:
+            count, failures = nt_src.fetch_shares(store, config, force=True)
+            if failures:
+                refresh_failures["national_team.shares_backfill"] = (
+                    f"{len(failures)} 个局部失败：" + ", ".join(failures[:8])
+                )
+            output_log(f"[国家队] 份额历史回补 {count} 行")
+        except Exception as exc:  # noqa: BLE001
+            refresh_failures["national_team.shares_backfill"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+            output_log(f"[国家队] 份额历史回补失败：{refresh_failures['national_team.shares_backfill']}")
+    # 长历史回溯独立于 --refresh：它要跑几千次请求，不能被日常刷新顺带触发。
+    if getattr(args, "backfill_history", False):
+        history = fund_industry_src.backfill_history(
+            store, config, size=int(getattr(args, "history_sample", 0) or 0) or None
+        )
+        for source, detail in (history.get("failed") or {}).items():
+            refresh_failures[f"fund_industry.history.{source}"] = str(detail)
+            output_log(f"[行业配置] 长历史 {source} 失败：{detail}")
+    mv = margin_view(store)
+    nv = national_team_view(store, config)
+    fv = fund_position_view(store, config)
+    iv = fund_industry_view(store, config)
+    if _json_output(args):
+        payload: dict[str, Any] = {
+            "margin": mv, "national_team": nv, "fund_position": fv, "fund_industry": iv,
+        }
+        if refresh_failures:
+            payload["refresh_failed"] = refresh_failures
+        _print_json(payload)
+        return
+    if mv:
+        latest = mv["latest"]
+
+        def show(value: Any, digits: int = 0) -> str:
+            return "—" if value is None else f"{float(value):.{digits}f}"
+
+        pct_all = (mv.get("pct_all") or {}).get("balance_ratio")
+        print(
+            f"[两融] {mv['as_of']}：余额 {show(latest.get('margin_balance'))} 亿元"
+            f"（占流通市值 {show(latest.get('balance_ratio'), 2)}%，历史分位 {show(pct_all)}%），"
+            f"交易额占比 {show(latest.get('trade_amt_ratio'), 2)}%，维持担保比例 {show(latest.get('avg_guarantee_ratio'))}%，"
+            f"参与交易投资者 {show(latest.get('investor_num'))} 人"
+        )
+    else:
+        print("[两融] 暂无数据")
+    if nv:
+        broad = nv.get("broad") or {}
+        net_20d = broad.get("net_20d_yi")
+        net_text = "未知（部分价格缺失）" if net_20d is None else f"{net_20d:.1f} 亿元"
+        shares = broad.get("shares_yi")
+        if not broad:
+            shares_text = "缺失（无宽基样本）"
+        elif shares is None:
+            shares_text = f"缺失（{broad.get('stale_count') or 0} 只份额陈旧）"
+        else:
+            shares_text = f"{shares:.0f} 亿份"
+        stale_note = f"、{broad['stale_count']} 只份额陈旧" if broad.get("stale_count") else ""
+        holder_total = nv.get("holders_total") or {}
+        period_note = f"（含较早报告期，最早 {holder_total.get('oldest_period')}）" if holder_total.get("mixed_periods") else ""
+        missing_codes = nv.get("missing_codes") or []
+        missing_note = f"；配置无数据 {len(missing_codes)} 只（{', '.join(missing_codes[:5])}）" if missing_codes else ""
+        shares_asof = nv["as_of"].get("shares") or "—"
+        print(
+            f"[国家队] 份额截至 {shares_asof}：宽基合计 {shares_text}，"
+            f"近 20 日净申购 {net_text}{stale_note}；"
+            f"定期报告持仓 {len(nv['holders'])} 只（最新报告期 {nv['as_of']['holders'] or '—'}{period_note}）{missing_note}"
+        )
+    else:
+        print("[国家队] 暂无数据")
+    if fv and fv.get("latest"):
+        latest_pos = fv["latest"]
+        delta = latest_pos.get("delta_pp")
+        delta_text = "—" if delta is None else f"{delta:+.2f}pp"
+        type_text = "、".join(
+            f"{row['label']} {row['stock_pct']:.1f}%" for row in latest_pos.get("by_type") or []
+            if row.get("stock_pct") is not None
+        )
+        print(
+            f"[主动权益] {latest_pos['period']}：净资产加权股票仓位 {latest_pos['stock_pct']:.2f}%"
+            f"（环比 {delta_text}，历史分位 {latest_pos.get('pct_rank') or '—'}%，"
+            f"{latest_pos['fund_count']}/{fv['catalog_count']} 只）；{type_text}"
+        )
+    else:
+        print("[主动权益] 暂无仓位数据")
+    if iv and iv.get("latest", {}).get("rows"):
+        latest_ind = iv["latest"]
+        top = "、".join(
+            f"{r['name']} {r['weight_pct']:.1f}%" + ("" if r.get("delta_pp") is None else f"({r['delta_pp']:+.1f}pp)")
+            for r in latest_ind["rows"][:6]
+        )
+        print(f"[行业配置] {latest_ind['period']} 全量口径（{latest_ind['fund_count']} 只）：{top}")
+        if iv.get("top10", {}).get("rows"):
+            top10 = iv["top10"]
+            top10_text = "、".join(f"{r['name']} {r['weight_pct']:.1f}%" for r in top10["rows"][:4])
+            print(f"　　　　　 {top10['period']} 前十大口径：{top10_text}")
+    else:
+        print("[行业配置] 暂无行业配置数据")
+    if refresh_failures:
+        detail = "；".join(f"{k}: {v}" for k, v in refresh_failures.items())
+        print(f"[刷新] 部分失败：{detail}")
+
+
+def _print_view(view: dict) -> None:
+    t = view["totals"]
+    print("\n" + "=" * 78)
+    print(
+        f"实盘总资产 {fmt_money(t['total_assets'])} | 持仓 {fmt_money(t['market_value'])}"
+        f" | 现金 {fmt_money(t['cash'])} | 权益仓位 {fmt_pct(t['equity_ratio'], 0)}"
+    )
+    print(
+        f"累计浮盈 {fmt_money(t['pnl'])}（{fmt_pct(t['pnl_pct'])}）"
+        f" | 已实现 {fmt_money(t['realized_pnl'])} | 累计费用 {fmt_money(t['fees'])}"
+    )
+    if not view["positions"]:
+        print("当前没有持仓记录。")
+    else:
+        print("-" * 78)
+        print(f"{'标的':<18}{'代码':<8}{'份额':>10}{'成本价':>9}{'现价':>9}{'市值':>11}{'权重':>8}{'盈亏':>11}")
+        for p in sorted(view["positions"], key=lambda x: x["value"], reverse=True):
+            print(
+                f"{p['name'][:16]:<18}{p['code']:<8}{p['shares']:>10.2f}{p['avg_cost']:>9.3f}"
+                f"{p['price']:>9.3f}{fmt_money(p['value']):>11}{fmt_pct(p['weight']):>8}{fmt_money(p['pnl']):>11}"
+            )
+    if view["buckets"]:
+        print("-" * 78)
+        print(f"{'桶位':<18}{'目标':>8}{'当前':>8}{'偏离':>9}{'动作':>6}{'金额':>11}")
+        for b in view["buckets"]:
+            print(
+                f"{b['name'][:16]:<18}{fmt_pct(b['target']):>8}{fmt_pct(b['current_weight']):>8}"
+                f"{fmt_pct(b['deviation']):>9}{b['action']:>6}{fmt_money(b['amount']):>11}"
+            )
+    if view["advice"]:
+        print("-" * 78)
+        for line in view["advice"]:
+            print(f"  · {line}")
+    print("=" * 78)
+
+
+def cmd_portfolio(args: argparse.Namespace) -> None:
+    from compass.services.portfolio import PortfolioService
+
+    action = args.portfolio_cmd
+    store = _store(args, initialize=action != "list")
+    config = _config(args)
+    svc = PortfolioService(store, config)
+    from compass.services.queries import Queries
+
+    base_analysis = store.artifacts.get("analysis") or {}
+    analysis = Queries(store, config).with_current_profile(base_analysis) if base_analysis else {}
+
+    if action in ("add", "sell"):
+        if not args.code or args.shares is None or args.price is None:
+            raise SystemExit("用法：portfolio add|sell --code 510300 --shares 10000 --price 4.100 [--fee 5] [--date 2026-12-01]")
+        tx = svc.add(
+            side="buy" if action == "add" else "sell",
+            code=args.code, shares=args.shares, price=args.price, fee=args.fee or 0.0,
+            date=args.date, name=args.name or "", market=args.market, bucket=args.bucket or "",
+            note=args.note or "",
+        )
+        print(f"已录入{'买入' if action == 'add' else '卖出'}：{tx['code']} {tx['shares']:g} 份 @ {tx['price']:.3f}")
+        return
+    if action == "remove":
+        if not args.ref:
+            raise SystemExit("用法：portfolio remove --id 序号或ID")
+        removed = svc.remove(args.ref)
+        print(f"已删除：{removed['date']} {removed['side']} {removed['code']} {removed['shares']:g} 份")
+        return
+    if action == "cash":
+        if args.amount is None:
+            raise SystemExit("用法：portfolio cash --amount 50000")
+        print(f"现金余额已设为 {fmt_money(svc.set_cash(args.amount))}")
+        return
+    if action == "refresh":
+        n = svc.refresh_quotes()
+        print(f"持仓行情已刷新 {n} 只")
+    _print_view(svc.view(analysis))
+
+
+def cmd_data(args: argparse.Namespace) -> None:
+    from compass.storage import db as db_module
+    from compass.storage import export as export_mod
+
+    action = args.data_cmd
+    if action == "vacuum":
+        result = db_module.vacuum(Path(getattr(args, "db", None) or DB))
+        before = result["before_bytes"] / 1024 / 1024
+        after = result["after_bytes"] / 1024 / 1024
+        print(f"VACUUM 完成：{before:.1f}MB → {after:.1f}MB（回收 {before - after:.1f}MB）")
+        return
+    if action == "verify":
+        result = db_module.verify_database(Path(getattr(args, "db", None) or DB))
+        if _json_output(args):
+            _print_json(result)
+        else:
+            print("数据库校验：", "通过" if result["ok"] else "发现问题")
+            print(json.dumps(result["checks"], ensure_ascii=False))
+        if not result["ok"]:
+            raise SystemExit(1)
+        return
+    if action == "migrate":
+        # 直接调用 init_db：先经 _store(initialize=True) 会把迁移与备份做掉，
+        # 再调用时只能得到 None 并误报“无需迁移”。
+        from compass import SCHEMA_VERSION
+        from compass.storage.db import init_db
+
+        backup_path = init_db(Path(getattr(args, "db", None) or DB))
+        print(f"数据库已是 v{SCHEMA_VERSION}；迁移前备份：{backup_path or '无需迁移'}")
+        return
+    # 查看/质量不迁移且要求当前结构；备份/导出允许旧库，方便迁移前留档。
+    readonly_any_version = action in ("backup", "export")
+    store = _store(
+        args,
+        initialize=action not in ("status", "backup", "export", "quality"),
+        require_current=not readonly_any_version,
+    )
+    if action == "status":
+        if _json_output(args):
+            _print_json({"datasets": [d.__dict__ for d in store.market.list_datasets()]})
+            return
+        for d in store.market.list_datasets():
+            print(
+                f"{d.key:<20} {d.kind:<8} rows={d.rows:<8} refs={d.refs:<4} "
+                f"{d.first_date or '—'} → {d.last_date or '—'}  {d.updated_at or '—'}"
+            )
+        return
+    if action == "quality":
+        from compass.services.data_quality import assess_data_quality
+        result = assess_data_quality(store, _config(args))
+        if _json_output(args):
+            _print_json(result)
+        else:
+            print(f"决策数据可用：{result['decision_ready']}；问题 {result['issue_count']}（阻断 {result['blocking_issue_count']}）")
+            for issue in result["issues"]:
+                print(f"- [{issue['severity']}] {issue['dataset']}/{issue.get('ref') or '-'} {issue['code']}: {issue['message']}")
+        return
+    if action == "repair-sw":
+        from compass.services.data_repair import repair_sw_from_daily, sw_missing_months
+        config = _config(args)
+        codes = sorted({m["ref"].split(":", 1)[1] for b in config.buckets for m in b.get("members", []) if str(m.get("ref", "")).startswith("sw:")})
+        issues = sw_missing_months(store, codes)
+        if getattr(args, "fill", False):
+            written = repair_sw_from_daily(store, issues, log=log)
+            remaining = sw_missing_months(store, codes)
+            result = {"before": len(issues), "written_rows": written, "remaining": remaining}
+        else:
+            result = {"issues": issues, "hint": "加 --fill 从申万官方日度月内最后有效值补入缺失字段，不覆盖已有值"}
+        _print_json(result) if _json_output(args) else print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    if action == "repair-meta":
+        result = db_module.rebuild_series_meta(store.path)
+        _print_json(result) if _json_output(args) else print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    if action == "backup":
+        path = export_mod.backup(store, Path(args.dest) if args.dest else None)
+        print(f"备份已生成：{path}")
+        return
+    if action == "export":
+        paths = export_mod.export_csv(store, dataset=args.dataset) if args.format == "csv" else export_mod.export_json(store, name=args.dataset)
+        print(f"已导出 {len(paths)} 个文件到 data/exports/")
+        return
+    if action == "refresh-long":
+        from compass.sources.long_history import refresh_long
+
+        print(refresh_long(store, _config(args)))
+        return
+    raise SystemExit(f"未知 data 子命令：{action}")
+
+
+def cmd_snapshot(args: argparse.Namespace) -> None:
+    """导出供静态 Web 读取的只读数据；不写数据库、不联网。"""
+    from compass.services.snapshot import export_snapshot
+
+    result = export_snapshot(
+        Path(args.output),
+        db_path=getattr(args, "db", None),
+        config_path=getattr(args, "config", None),
+    )
+    _print_json(result)
+
+
+def cmd_validation(args: argparse.Namespace) -> None:
+    """长周期 + 压力测试；结果直接写入 artifacts。"""
+    from compass.research import long_window, stress
+
+    store = _store(args)
+    config = _config(args)
+    for name, module in (("long_backtest", long_window), ("stress_2007", stress)):
+        payload = module.main(store, config.raw)
+        store.artifacts.put(
+            name,
+            payload,
+            config_version=str(payload.get("config_version", config.version)),
+            data_as_of=payload.get("data_as_of"),
+            config_hash=str(payload.get("config_hash") or ""),
+            engine_version=str(payload.get("engine_version") or ""),
+        )
+
+
+def cmd_baseline_compare(args: argparse.Namespace) -> None:
+    from compass.services.baseline_compare import main as compare
+
+    result = compare(_store(args), _config(args), Path(args.old), Path(args.out))
+    print(json.dumps({k: v for k, v in result.items() if k != "changed_months"}, ensure_ascii=False, indent=2, default=str))
+
+
+def cmd_docs(args: argparse.Namespace) -> None:
+    from compass.services.reports import generate_docs
+
+    paths = generate_docs(_store(args), _config(args))
+    for p in paths:
+        print(f"已生成：{p}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="compass", description=f"个人投资罗盘 v{__version__}")
+    parser.add_argument("--db", default=None, help="SQLite 路径")
+    parser.add_argument("--config", default=None, help="config.json 路径")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("web", help="启动本地 Web 工作台")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-browser", action="store_true")
+    p.set_defaults(func=cmd_web)
+
+    p = sub.add_parser("update", help="刷新数据、重算分析并写入产物")
+    p.add_argument("--refresh-quotes", action="store_true")
+    p.add_argument("--no-fetch", action="store_true", help="只本地重算，不联网")
+    p.set_defaults(func=cmd_update)
+
+    p = sub.add_parser("all", help="update + backtest + validation")
+    p.add_argument("--refresh-quotes", action="store_true")
+    p.add_argument("--no-fetch", action="store_true", help="只本地重算，不联网")
+    p.set_defaults(func=cmd_all)
+
+    p = sub.add_parser("check", help="终端查看当前结论")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--verify-docs", action="store_true")
+    p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("backtest", help="运行主回测")
+    p.set_defaults(func=cmd_backtest)
+
+    p = sub.add_parser("flows", help="查看/刷新两融与国家队")
+    p.add_argument("--refresh", action="store_true", help="在线刷新两融/国家队数据")
+    p.add_argument("--force", action="store_true", help="忽略增量，全量重抓")
+    p.add_argument("--backfill", type=int, default=0, help="行业配置回溯的半年期数（如 2）")
+    p.add_argument("--backfill-shares", action="store_true", help="按配置起点全量回补 ETF 份额历史（新增配置代码后使用）")
+    p.add_argument("--backfill-history", action="store_true", help="长历史：按年回溯固定样本的半年报全量持仓")
+    p.add_argument("--history-sample", type=int, default=0, help="长历史样本只数（默认取配置）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_flows)
+
+    p = sub.add_parser("portfolio", help="实盘持仓")
+    psub = p.add_subparsers(dest="portfolio_cmd", required=True)
+    for name in ("add", "sell"):
+        q = psub.add_parser(name)
+        q.add_argument("--code")
+        q.add_argument("--market", choices=["sh", "sz", "bj"])
+        q.add_argument("--name", default="")
+        q.add_argument("--shares", type=float)
+        q.add_argument("--price", type=float)
+        q.add_argument("--fee", type=float, default=0.0)
+        q.add_argument("--date")
+        q.add_argument("--bucket", default="")
+        q.add_argument("--note", default="")
+        q.set_defaults(func=cmd_portfolio)
+    q = psub.add_parser("remove")
+    q.add_argument("--id", dest="ref")
+    q.set_defaults(func=cmd_portfolio)
+    q = psub.add_parser("cash")
+    q.add_argument("--amount", type=float)
+    q.set_defaults(func=cmd_portfolio)
+    q = psub.add_parser("list")
+    q.set_defaults(func=cmd_portfolio)
+    q = psub.add_parser("refresh")
+    q.set_defaults(func=cmd_portfolio)
+
+    p = sub.add_parser("data", help="数据状态/备份/导出")
+    dsub = p.add_subparsers(dest="data_cmd", required=True)
+    q = dsub.add_parser("status")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_data)
+    q = dsub.add_parser("verify")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_data)
+    q = dsub.add_parser("migrate", help="初始化/迁移数据库并自动备份")
+    q.set_defaults(func=cmd_data)
+    q = dsub.add_parser("quality", help="检查数据新鲜度与缺失")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_data)
+    q = dsub.add_parser("repair-sw", help="审计/补全申万历史缺失估值字段")
+    q.add_argument("--fill", action="store_true")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_data)
+    q = dsub.add_parser("repair-meta", help="重建可派生的 series_meta 统计")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_data)
+    q = dsub.add_parser("backup")
+    q.add_argument("--dest")
+    q.set_defaults(func=cmd_data)
+    q = dsub.add_parser("vacuum", help="合并 WAL 并回收数据库碎片")
+    q.set_defaults(func=cmd_data)
+    q = dsub.add_parser("export")
+    q.add_argument("--format", choices=["csv", "json"], default="csv")
+    q.add_argument("--dataset")
+    q.set_defaults(func=cmd_data)
+    q = dsub.add_parser("refresh-long")
+    q.set_defaults(func=cmd_data)
+
+    p = sub.add_parser("baseline-compare", help="逐期比较冻结 v5 与当前回测")
+    p.add_argument("--old", default=".trae/specs/v6-web-architecture/evidence/baseline/backtest.json")
+    p.add_argument("--out", default=".trae/specs/v6-web-architecture/evidence")
+    p.set_defaults(func=cmd_baseline_compare)
+
+    p = sub.add_parser("research", help="受控研究实验（不修改正式配置）")
+    p.add_argument("--what", choices=["bvc", "erp", "buckets"], default="bvc")
+    p.set_defaults(func=cmd_research)
+
+    p = sub.add_parser("snapshot", help="导出静态 Web 只读 JSON 快照")
+    p.add_argument("--output", required=True, help="快照 JSON 输出目录")
+    p.set_defaults(func=cmd_snapshot)
+
+    p = sub.add_parser("validation", help="长周期/压力测试")
+    p.set_defaults(func=cmd_validation)
+
+    p = sub.add_parser("docs", help="生成 Markdown/数据说明")
+    p.set_defaults(func=cmd_docs)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "cmd", None):
+        args.func = cmd_web
+        args.host = "127.0.0.1"
+        args.port = 8765
+        args.no_browser = False
+    try:
+        args.func(args)
+    except (ConfigError, ValueError, RuntimeError) as exc:
+        print(f"[错误] {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    except (EOFError, KeyboardInterrupt):
+        raise SystemExit("\n已取消") from None
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    main()

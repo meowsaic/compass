@@ -1,0 +1,324 @@
+"""国家队 ETF：价格、交易所份额、定期报告持有人。"""
+from __future__ import annotations
+
+import re
+import time
+from datetime import datetime
+from typing import Any
+
+import pandas as pd
+
+from compass.config import Config
+from compass.logging import log
+from compass.sources.http import http_get
+from compass.storage.repositories import Store
+
+SHARE_COLUMNS = ["date", "code", "market", "name", "shares"]
+HOLDER_COLUMNS = ["code", "period", "holder", "shares", "pct", "group"]
+
+HOLDER_API = (
+    "https://stock.finance.sina.com.cn/fundInfo/api/openapi.php/"
+    "CaihuiFundInfoService.getFundHolder"
+)
+HOLDER_PAGE = "https://stock.finance.sina.com.cn/fundInfo/view/FundInfo_JJCYR.php"
+
+NT_KEYWORDS = [
+    ("中央汇金资产管理", "汇金资管"),
+    ("中央汇金投资", "汇金投资"),
+    ("中国证券金融", "证金公司"),
+    ("全国社会保障基金", "社保基金"),
+    ("基本养老保险基金", "养老基金"),
+    ("社保基金", "社保基金"),
+    ("养老保险基金", "养老基金"),
+]
+
+
+def _cfg(config: Config) -> dict[str, Any]:
+    return config.flows.get("national_team") or {}
+
+
+def pool(config: Config) -> list[dict[str, str]]:
+    return list(_cfg(config).get("etfs") or [])
+
+
+def classify_holder(name: str) -> str:
+    text = str(name or "").strip()
+    if not text or "联接" in text:
+        return ""
+    for keyword, group in NT_KEYWORDS:
+        if keyword in text:
+            return group
+    return ""
+
+
+def _clean_code(series: pd.Series) -> pd.Series:
+    return series.astype(str).str.extract(r"(\d{6})", expand=False).fillna("")
+
+
+def _normalize_shares(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out["date"] = pd.to_datetime(out["date"], errors="coerce").dt.normalize()
+    out["code"] = _clean_code(out["code"])
+    out["shares"] = pd.to_numeric(out["shares"], errors="coerce")
+    out = out.dropna(subset=["date", "shares"])
+    return out[SHARE_COLUMNS]
+
+
+def fetch_prices(store: Store, config: Config, *, force: bool = False) -> tuple[int, list[str]]:
+    """新浪 ETF 日线收盘价；数据库最新日期为今天/昨天时跳过。"""
+    import akshare as ak
+
+    start = pd.Timestamp(_cfg(config).get("start", "2023-01-01"))
+    latest = store.market.latest_date("nt_prices")
+    if not force and latest and pd.Timestamp(latest) >= pd.Timestamp.today().normalize() - pd.Timedelta(days=1):
+        log("[国家队] 价格已是最新，跳过")
+        return 0, []
+    frames: list[pd.DataFrame] = []
+    failed: list[str] = []
+    for item in pool(config):
+        symbol = f"{item['market']}{item['code']}"
+        try:
+            raw = ak.fund_etf_hist_sina(symbol=symbol)
+            df = raw[["date", "close"]].copy()
+            df["date"] = pd.to_datetime(df["date"], errors="coerce")
+            df["close"] = pd.to_numeric(df["close"], errors="coerce")
+            df["code"] = item["code"]
+            frames.append(df.dropna(subset=["date", "close"]))
+        except Exception as exc:  # noqa: BLE001
+            failed.append(f"{symbol}({type(exc).__name__})")
+        time.sleep(0.03)
+    if not frames:
+        raise RuntimeError("[国家队] ETF 价格抓取失败")
+    out = pd.concat(frames, ignore_index=True)
+    out = out[out["date"] >= start].drop_duplicates(["code", "date"], keep="last")
+    store.market.register_dataset("nt_prices", "国家队ETF价格", "input", provider="新浪财经", frequency="daily")
+    total = 0
+    for code, sub in out.groupby("code"):
+        total += store.market.upsert_series("nt_prices", str(code), sub, ["close"], name=str(code))
+    msg = f"[国家队] 价格 {len(out)} 行，最新 {out['date'].max().date()}"
+    if failed:
+        msg += f"；失败 {len(failed)} 只"
+    log(msg)
+    return total, failed
+
+
+def _with_retry(fn, *, attempts: int = 3, base_delay: float = 1.5):
+    """交易所份额接口偶发超时；同一请求短退避重试，避免单日抖动让整段份额落空。"""
+    last: Exception | None = None
+    for i in range(attempts):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if i < attempts - 1:
+                time.sleep(base_delay * (i + 1))
+    assert last is not None
+    raise last
+
+
+def _sse_shares(date: pd.Timestamp, codes: set[str]) -> pd.DataFrame:
+    import akshare as ak
+
+    raw = ak.fund_etf_scale_sse(date=date.strftime("%Y%m%d"))
+    if raw is None or raw.empty:
+        return pd.DataFrame(columns=SHARE_COLUMNS)
+    df = raw.rename(columns={"基金代码": "code", "基金简称": "name", "基金份额": "shares"})[
+        ["code", "name", "shares"]
+    ].copy()
+    df["code"] = _clean_code(df["code"])
+    df = df[df["code"].isin(codes)]
+    if df.empty:
+        return pd.DataFrame(columns=SHARE_COLUMNS)
+    df["date"] = date
+    df["market"] = "sh"
+    return df[SHARE_COLUMNS]
+
+
+def _szse_shares(start: pd.Timestamp, end: pd.Timestamp, codes: set[str]) -> pd.DataFrame:
+    import akshare as ak
+
+    raw = ak.fund_scale_daily_szse(
+        start_date=start.strftime("%Y%m%d"), end_date=end.strftime("%Y%m%d"), symbol="ETF"
+    )
+    if raw is None or raw.empty:
+        return pd.DataFrame(columns=SHARE_COLUMNS)
+    df = raw.rename(columns={"日期": "date", "基金代码": "code", "基金简称": "name", "基金份额": "shares"})[
+        ["date", "code", "name", "shares"]
+    ].copy()
+    df["code"] = _clean_code(df["code"])
+    df = df[df["code"].isin(codes)]
+    if df.empty:
+        return pd.DataFrame(columns=SHARE_COLUMNS)
+    df["market"] = "sz"
+    return df[SHARE_COLUMNS]
+
+
+def fetch_shares(store: Store, config: Config, *, force: bool = False) -> tuple[int, list[str]]:
+    """交易所日频 ETF 份额，增量补齐到最新交易日。"""
+    items = pool(config)
+    if not items:
+        return 0, []
+    start = pd.Timestamp(_cfg(config).get("start", "2023-01-01"))
+    today = pd.Timestamp(datetime.now().date())
+    prices = store.market.load_wide("nt_prices", "close")
+    if prices.empty:
+        raise RuntimeError("[国家队] 缺少价格数据，无法确定交易日；请先刷新价格")
+    calendar = pd.DatetimeIndex(prices.index)
+    frames: list[pd.DataFrame] = []
+    failed: list[str] = []
+
+    sh_codes = {i["code"] for i in items if i["market"] == "sh"}
+    sz_codes = {i["code"] for i in items if i["market"] == "sz"}
+    cached = store.market.load_series("nt_shares")
+    # force 用于新增配置代码后的历史回补（CLI --backfill-shares）：忽略库内最大日期。
+    # 日常增量不能用“有代码缺数据”自动触发全量，否则一个长期抓取失败的代码会让
+    # 每次刷新都重放数百个交易日请求。
+    sh_last = start - pd.Timedelta(days=1)
+    sz_last = start - pd.Timedelta(days=1)
+    if not force:
+        sh_sub = cached[cached["ref"].isin(sh_codes)] if not cached.empty else cached
+        sz_sub = cached[cached["ref"].isin(sz_codes)] if not cached.empty else cached
+        sh_last = pd.Timestamp(sh_sub["date"].max()) if not sh_sub.empty else sh_last
+        sz_last = pd.Timestamp(sz_sub["date"].max()) if not sz_sub.empty else sz_last
+
+    if sh_codes:
+        todo = [d for d in calendar if start <= d <= today and d > sh_last]
+        log(f"[国家队] 沪市份额待补 {len(todo)} 个交易日")
+        for i, d in enumerate(todo, 1):
+            try:
+                frames.append(_with_retry(lambda d=d: _sse_shares(d, sh_codes)))
+            except Exception as exc:  # noqa: BLE001
+                failed.append(f"shares_sh@{d.date()}({type(exc).__name__})")
+                log(f"[国家队] 沪市 {d.date()} 失败：{type(exc).__name__} {str(exc)[:60]}")
+            if i % 50 == 0:
+                log(f"[国家队] 沪市份额进度 {i}/{len(todo)}")
+            time.sleep(0.03)
+
+    if sz_codes:
+        first = max(start, sz_last + pd.Timedelta(days=1))
+        if first <= today:
+            months = pd.period_range(first.to_period("M"), today.to_period("M"), freq="M")
+            log(f"[国家队] 深市份额待补 {len(months)} 个月")
+            for m in months:
+                seg_start = max(first, m.start_time)
+                seg_end = min(today, m.end_time)
+                try:
+                    frames.append(
+                        _with_retry(lambda a=seg_start, b=seg_end: _szse_shares(a, b, sz_codes))
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    failed.append(f"shares_sz@{m}({type(exc).__name__})")
+                    log(f"[国家队] 深市 {m} 失败：{type(exc).__name__} {str(exc)[:60]}")
+                time.sleep(0.05)
+
+    fresh = [f for f in frames if not f.empty]
+    if not fresh:
+        log("[国家队] 份额无新增")
+        return 0, failed
+    out = _normalize_shares(pd.concat(fresh, ignore_index=True))
+    store.market.register_dataset("nt_shares", "国家队ETF份额", "input", provider="沪深交易所", frequency="daily")
+    total = 0
+    for code, sub in out.groupby("code"):
+        name = str(sub["name"].dropna().iloc[-1]) if sub["name"].notna().any() else ""
+        market = str(sub["market"].iloc[-1])
+        total += store.market.upsert_series("nt_shares", str(code), sub, ["shares"], name=name, meta={"market": market})
+    log(f"[国家队] 份额新增 {len(out)} 行，最新 {out['date'].max().date()}")
+    return total, failed
+
+
+def _holder_periods(code: str) -> list[str]:
+    r = http_get(
+        HOLDER_PAGE,
+        params={"symbol": code},
+        headers={"Referer": f"{HOLDER_PAGE}?symbol={code}"},
+        timeout=25,
+    )
+    r.encoding = r.apparent_encoding or "utf-8"
+    found = re.findall(r'<option value="(\d{4}-\d{2}-\d{2})"', r.text)
+    return sorted(set(found), reverse=True)
+
+
+def _holder_rows(code: str, period: str) -> list[dict[str, Any]]:
+    r = http_get(
+        HOLDER_API,
+        params={"symbol": code, "date": period},
+        headers={"Referer": f"{HOLDER_PAGE}?symbol={code}"},
+        timeout=25,
+    )
+    data = ((r.json() or {}).get("result") or {}).get("data") or []
+    rows = []
+    for x in data:
+        name = str(x.get("cyrmc") or "").strip()
+        rows.append(
+            {
+                "code": code,
+                "period": period,
+                "holder": name,
+                "shares": pd.to_numeric(x.get("cyfe"), errors="coerce"),
+                "pct": pd.to_numeric(x.get("zfeb"), errors="coerce"),
+                "group": classify_holder(name),
+            }
+        )
+    return rows
+
+
+def fetch_holders(store: Store, config: Config, *, force: bool = False) -> tuple[int, list[str]]:
+    """定期报告前十大持有人；只补抓数据库里没有的 (代码, 报告期)。"""
+    items = pool(config)
+    periods_wanted = int(_cfg(config).get("holder_periods", 6))
+    cached = store.market.load_nt_holders()
+    have = set(zip(cached["code"], cached["period"], strict=True)) if not cached.empty else set()
+    rows: list[dict[str, Any]] = []
+    failed: list[str] = []
+    for item in items:
+        code = item["code"]
+        try:
+            periods = _holder_periods(code)[:periods_wanted]
+        except Exception as exc:  # noqa: BLE001
+            failed.append(f"{code}({type(exc).__name__})")
+            continue
+        for period in periods:
+            if not force and (code, period) in have:
+                continue
+            try:
+                rows.extend(_holder_rows(code, period))
+            except Exception as exc:  # noqa: BLE001
+                failed.append(f"{code}@{period}({type(exc).__name__})")
+            time.sleep(0.03)
+    if not rows:
+        log("[国家队] 持有人无新增")
+        return 0, failed
+    fresh = pd.DataFrame(rows)[HOLDER_COLUMNS]
+    total = store.market.upsert_nt_holders(fresh)
+    msg = f"[国家队] 持有人新增 {total} 行"
+    if failed:
+        msg += f"；失败 {len(failed)} 项"
+    log(msg)
+    return total, failed
+
+
+def refresh(store: Store, config: Config, *, force: bool = False) -> dict[str, Any]:
+    """依次刷新价格/份额/持有人；单步失败不影响后续，但状态不得报全成功。"""
+    out: dict[str, Any] = {"counts": {}, "failed": {}}
+    for name, dataset, fn in (
+        ("prices", "nt_prices", lambda: fetch_prices(store, config, force=force)),
+        ("shares", "nt_shares", lambda: fetch_shares(store, config, force=force)),
+        ("holders", "nt_holders", lambda: fetch_holders(store, config, force=force)),
+    ):
+        try:
+            count, partial_failures = fn()
+            out["counts"][name] = count
+            if partial_failures:
+                message = f"{len(partial_failures)} 个局部失败：" + ", ".join(partial_failures[:10])
+                out["failed"][name] = message
+                store.market.log_fetch(dataset, "", "failed", f"{name}: {message}"[:200])
+            else:
+                # 成功也要写日志：否则历史失败会永久停留在质量清单里。
+                store.market.log_fetch(dataset, "", "ok", f"{name}: {count} 条")
+        except Exception as exc:  # noqa: BLE001
+            out["failed"][name] = f"{type(exc).__name__}: {str(exc)[:200]}"
+            log(f"[国家队] {name} 刷新失败：{type(exc).__name__} {str(exc)[:100]}")
+            # 失败必须记到真实数据集名下，质量清单才能按数据集定位；旧代码记在
+            # 合并源 national_team 上，导致 nt_holders 永远看不到抓取失败。
+            store.market.log_fetch(dataset, "", "failed", f"{name}: {str(exc)[:180]}")
+    return out

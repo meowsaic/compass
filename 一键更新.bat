@@ -2,32 +2,22 @@
 setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
+set PYTHONUTF8=1
+
 echo ==========================================
-echo   Personal Investment Compass - Update
+echo   Personal Investment Compass
 echo ==========================================
 echo.
 
-python -X utf8 invest_system\run.py update
+python -m compass all
 if errorlevel 1 (
   echo.
-  echo Update failed. Check the error above.
+  echo Update failed. Check the output above.
   pause
   exit /b 1
 )
 
 echo.
-echo Opening dashboard...
-set "DASH="
-for %%F in ("%~dp0*.html") do (
-  findstr /m /c:"renderSector" "%%~fF" >nul 2>&1 && set "DASH=%%~fF"
-)
-if defined DASH (
-  start "" "%DASH%"
-) else (
-  echo Dashboard HTML not found.
-  pause
-  exit /b 1
-)
-echo.
-echo Done. Double-click this file again next quarter to update.
+echo Opening local Web Workbench...
+python -m compass web
 pause

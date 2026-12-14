@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "investment-compass"
+version = "6.1.0"
+description = "个人投资罗盘：SQLite + 本地 Web 的 ETF 配置、回测与研究系统"
+requires-python = ">=3.12"
+dependencies = [
+  "pandas>=2.3,<3.1",
+  "numpy>=2.3,<3",
+  "requests>=2.32,<3",
+  "akshare==1.20.70",
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.30,<1",
+  "pydantic>=2.7,<3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==9.0.2", "ruff>=0.6"]
+
+[project.scripts]
+compass = "compass.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["compass*"]
+
+[tool.setuptools.package-data]
+compass = ["storage/schema.sql"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+  "integration: 需要本地 compass.db 或旧数据归档的集成测试",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
+ignore = ["E501"]
