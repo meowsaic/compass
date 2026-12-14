@@ -226,8 +226,8 @@ def test_refresh_fetches_only_new_funds_until_new_period(store, monkeypatch) -> 
     assert fp.refresh(store, config)["counts"]["mode"] == "new"
 
 
-def test_refresh_marks_funds_without_pages_as_skipped(store, monkeypatch) -> None:
-    """后端份额、B 类份额与新发基金没有仓位页，属于“无数据”而非抓取失败。"""
+def test_refresh_keeps_empty_pages_recoverable(store, monkeypatch) -> None:
+    """空页是可恢复的失败记录，不再连续两次后永久移出待抓。"""
     config = load_config()
     pool = pd.DataFrame([{"code": "000001", "name": "甲基金A", "type": "股票型", "base": "甲基金"}])
     monkeypatch.setattr(fp, "fund_pool", lambda cfg: pool)
@@ -235,13 +235,62 @@ def test_refresh_marks_funds_without_pages_as_skipped(store, monkeypatch) -> Non
     monkeypatch.setattr(fp, "_fetch_one", lambda code, history, **kw: pd.DataFrame(columns=["date", *fp.FIELDS]))
     out = fp.refresh(store, config)
     assert out["counts"]["fetched"] == 0
-    assert out["counts"]["skipped_count"] == 1
-    assert out["counts"]["failed_sample"] == []
-    # 无数据不代表口径不完整，不能把健康度长期标成失败。
-    assert "fetch" not in out["failed"]
-    # 第一次空页只记 skipped，下一轮仍重试；连续两次空页后才永久跳过。
+    assert out["counts"]["failed_count"] == 1
+    assert out["counts"]["failed_sample"] == ["000001"]
+    # 空页计入失败：整批都是空页时必须让上层看到“聚合不完整”。
+    assert "fetch" in out["failed"]
+    assert store.market.latest_fetch_status()["fund_positions"]["status"] == "failed"
+    # 不会永久跳过：连续多轮都仍在待抓清单里，数据恢复后能写回。
     assert fp.refresh(store, config)["counts"]["pending"] == 1
-    assert fp.refresh(store, config)["counts"]["pending"] == 0
+    assert fp.refresh(store, config)["counts"]["pending"] == 1
+
+    fresh = pd.DataFrame(
+        {"date": ["2026-09-30"], "stock_pct": [85.0], "bond_pct": [0.0], "cash_pct": [15.0], "nav_yi": [10.0]}
+    )
+    monkeypatch.setattr(fp, "_fetch_one", lambda code, history, **kw: fresh)
+    out = fp.refresh(store, config)
+    assert out["counts"]["fetched"] == 1
+    # 恢复成功后必须清除历史失败，健康度不能永久停在 failed。
+    assert store.market.latest_fetch_status()["fund_positions"]["status"] == "ok"
+
+    calls: list[str] = []
+    monkeypatch.setattr(fp, "fund_pool", lambda cfg: pool)
+    monkeypatch.setattr(fp, "_fetch_one", lambda code, history, **kw: calls.append(code) or fresh)
+    out = fp.refresh(store, config)
+    # 库内最新期已经追平，成功抓取的基金不再重复入队。
+    assert out["counts"]["pending"] == 0
+    assert calls == []
+
+
+def test_refresh_backfills_missing_report_period(store, monkeypatch) -> None:
+    """单只基金的中期报告期缺失，不能被它自己的“最新日期”掩盖。"""
+    config = load_config()
+    pool = pd.DataFrame(
+        [
+            {"code": "000001", "name": "甲基金A", "type": "股票型", "base": "甲基金"},
+            {"code": "000002", "name": "乙基金A", "type": "股票型", "base": "乙基金"},
+        ]
+    )
+    monkeypatch.setattr(fp, "fund_pool", lambda cfg: pool)
+    monkeypatch.setattr(fp, "_probe_latest", lambda codes, **kw: "2026-12-31")
+    # 000001 缺 2026-09-30；000002 三期齐全，因此该报告期在库内是存在的。
+    _write(store, "000001", [("2026-06-30", 80.0, 10.0), ("2026-12-31", 85.0, 10.0)])
+    _write(store, "000002", [("2026-06-30", 70.0, 20.0), ("2026-09-30", 72.0, 20.0), ("2026-12-31", 75.0, 20.0)])
+
+    calls: list[str] = []
+    full = pd.DataFrame(
+        [
+            {"date": "2026-06-30", "stock_pct": 80.0, "bond_pct": 0.0, "cash_pct": 20.0, "nav_yi": 10.0},
+            {"date": "2026-09-30", "stock_pct": 82.0, "bond_pct": 0.0, "cash_pct": 18.0, "nav_yi": 10.0},
+            {"date": "2026-12-31", "stock_pct": 85.0, "bond_pct": 0.0, "cash_pct": 15.0, "nav_yi": 10.0},
+        ]
+    )
+    monkeypatch.setattr(fp, "_fetch_one", lambda code, history, **kw: calls.append(code) or full)
+    out = fp.refresh(store, config)
+    assert out["counts"]["gap_codes"] == 1
+    assert calls == ["000001"]
+    stored = store.market.load_series("fund_positions")
+    assert "2026-09-30" in set(stored["date"].dt.strftime("%Y-%m-%d"))
 
 
 def test_refresh_reports_network_failures(store, monkeypatch) -> None:

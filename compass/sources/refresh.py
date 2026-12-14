@@ -2,8 +2,19 @@
 from __future__ import annotations
 
 from compass.config import Config
+from compass.engine.panels import cs_codes_from_config
 from compass.logging import log
-from compass.sources import csindex, etf_universe, fund_industry, fund_position, margin, national_team, sw, treasury
+from compass.sources import (
+    csindex,
+    etf_universe,
+    fund_industry,
+    fund_position,
+    long_history,
+    margin,
+    national_team,
+    sw,
+    treasury,
+)
 from compass.sources.legulegu import load_lg_pe
 from compass.sources.quotes import refresh_etf_quotes, refresh_portfolio_quotes
 from compass.storage.repositories import Store
@@ -30,7 +41,14 @@ def refresh_core(store: Store, config: Config, *, force: bool = False) -> dict[s
         run(f"cs_index/{code}", lambda c=code: csindex.refresh_history(store, c))
         run(f"cs_dividend/{code}", lambda c=code: csindex.refresh_dividend(store, c))
     run("treasury", lambda: treasury.refresh(store))
-    run("legulegu_pe", lambda: load_lg_pe(refresh=True, store=store))
+    # 刷新失败时即使有缓存也要记失败，否则“用了旧缓存”会被当成抓取成功。
+    run("legulegu_pe", lambda: load_lg_pe(refresh=True, store=store, raise_on_failure=True))
+    # 长历史是回测、周频净值与 ERP 历史的输入，必须与日常更新同频，
+    # 否则尾部会一直落后到 max_age 才被发现。代码列表从配置派生，避免新增中证标的被漏抓。
+    for code in cs_codes_from_config(config.raw):
+        run(f"cs_index_long/{code}", lambda c=code: long_history.refresh_cs_long(store, c))
+    for dataset in ("gold", "spx", "soybean"):
+        run(dataset, lambda d=dataset: long_history.refresh_asset(store, d))
     run("etf_quotes", lambda: refresh_etf_quotes(store, config))
     run("portfolio_quotes", lambda: refresh_portfolio_quotes(store, config))
     run("margin", lambda: margin.fetch_margin(store, force=force))

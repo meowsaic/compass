@@ -59,16 +59,16 @@ def refresh_portfolio_quotes(store: Store, config: Config) -> int:
     if not rows:
         return 0
     items = [{"code": tx.code, "market": tx.market} for tx in rows]
-    quotes = fetch_quotes(items, strict=False)
-    if not quotes:
-        return 0
+    # 失败必须抛错：返回 0 会让编排层把“行情没抓到”记成成功。
+    quotes = fetch_quotes(items, strict=True)
     store.portfolio.save_quotes(_to_quote(k, v) for k, v in quotes.items())
     return len(quotes)
 
 
 def refresh_etf_quotes(store: Store, config: Config, *, force: bool = False) -> int:
     items = [{"code": i.get("code"), "market": i.get("market", "sh")} for i in config.instruments]
-    quotes = fetch_quotes(items, strict=False)
-    if quotes:
-        store.portfolio.save_quotes(_to_quote(k, v) for k, v in quotes.items())
+    if not items:
+        return 0
+    quotes = fetch_quotes(items, strict=True)
+    store.portfolio.save_quotes(_to_quote(k, v) for k, v in quotes.items())
     return len(quotes)

@@ -15,6 +15,9 @@ from compass.storage.repositories import Store
 
 SHARE_COLUMNS = ["date", "code", "market", "name", "shares"]
 HOLDER_COLUMNS = ["code", "period", "holder", "shares", "pct", "group"]
+# 单只标的掉队时最多自动回补的日历天数；更早的长期空档需要显式 --backfill-shares，
+# 否则一个长期停更的代码会让每次刷新都重放数百个请求。
+MAX_GAP_DAYS = 20
 
 HOLDER_API = (
     "https://stock.finance.sina.com.cn/fundInfo/api/openapi.php/"
@@ -65,30 +68,38 @@ def _normalize_shares(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def fetch_prices(store: Store, config: Config, *, force: bool = False) -> tuple[int, list[str]]:
-    """新浪 ETF 日线收盘价；数据库最新日期为今天/昨天时跳过。"""
+    """新浪 ETF 日线收盘价；按标的判断是否已是最新，避免单只 ETF 掉队。"""
     import akshare as ak
 
     start = pd.Timestamp(_cfg(config).get("start", "2023-01-01"))
-    latest = store.market.latest_date("nt_prices")
-    if not force and latest and pd.Timestamp(latest) >= pd.Timestamp.today().normalize() - pd.Timedelta(days=1):
-        log("[国家队] 价格已是最新，跳过")
-        return 0, []
+    cutoff = pd.Timestamp.today().normalize() - pd.Timedelta(days=1)
+    last_by_code = {} if force else store.market.latest_dates("nt_prices")
     frames: list[pd.DataFrame] = []
     failed: list[str] = []
+    skipped = 0
     for item in pool(config):
-        symbol = f"{item['market']}{item['code']}"
+        code = str(item["code"])
+        last = last_by_code.get(code)
+        # 数据集级最新日期不能代表这只 ETF 已更新：逐只比较自己的最后日期。
+        if not force and last and pd.Timestamp(last) >= cutoff:
+            skipped += 1
+            continue
+        symbol = f"{item['market']}{code}"
         try:
             raw = ak.fund_etf_hist_sina(symbol=symbol)
             df = raw[["date", "close"]].copy()
             df["date"] = pd.to_datetime(df["date"], errors="coerce")
             df["close"] = pd.to_numeric(df["close"], errors="coerce")
-            df["code"] = item["code"]
+            df["code"] = code
             frames.append(df.dropna(subset=["date", "close"]))
         except Exception as exc:  # noqa: BLE001
             failed.append(f"{symbol}({type(exc).__name__})")
         time.sleep(0.03)
     if not frames:
-        raise RuntimeError("[国家队] ETF 价格抓取失败")
+        if failed:
+            raise RuntimeError(f"[国家队] ETF 价格抓取失败 {len(failed)} 只")
+        log(f"[国家队] 价格已是最新，跳过 {skipped} 只")
+        return 0, []
     out = pd.concat(frames, ignore_index=True)
     out = out[out["date"] >= start].drop_duplicates(["code", "date"], keep="last")
     store.market.register_dataset("nt_prices", "国家队ETF价格", "input", provider="新浪财经", frequency="daily")
@@ -153,6 +164,43 @@ def _szse_shares(start: pd.Timestamp, end: pd.Timestamp, codes: set[str]) -> pd.
     return df[SHARE_COLUMNS]
 
 
+def _have_dates(cached: pd.DataFrame, codes: set[str]) -> dict[str, set[pd.Timestamp]]:
+    """从份额长表提取每个标的已有日期集合，用于按标的查缺口。"""
+    if cached.empty:
+        return {}
+    out: dict[str, set[pd.Timestamp]] = {}
+    for ref, sub in cached.groupby("ref"):
+        code = str(ref)
+        if code in codes:
+            out[code] = set(pd.to_datetime(sub["date"]))
+    return out
+
+
+def _gap_days(
+    calendar: pd.DatetimeIndex,
+    have_by_code: dict[str, set[pd.Timestamp]],
+    watermark: pd.Timestamp,
+    start: pd.Timestamp,
+    today: pd.Timestamp,
+) -> set[pd.Timestamp]:
+    """最近窗口内单只标的缺失的交易日。
+
+    长期停更的标的（最后日期早于窗口）不参与自动回补，避免每次刷新重放数百天。
+    """
+    window_start = max(start, watermark - pd.Timedelta(days=MAX_GAP_DAYS))
+    expected = [d for d in calendar if window_start <= d <= min(today, watermark)]
+    active = {
+        code: dates for code, dates in have_by_code.items()
+        if dates and max(dates) >= window_start
+    }
+    gaps: set[pd.Timestamp] = set()
+    for dates in active.values():
+        # 标的首次出现之前的日期不是缺口（新上市 ETF 不该被当成缺数据）。
+        first = min(dates)
+        gaps.update(d for d in expected if d >= first and d not in dates)
+    return gaps
+
+
 def fetch_shares(store: Store, config: Config, *, force: bool = False) -> tuple[int, list[str]]:
     """交易所日频 ETF 份额，增量补齐到最新交易日。"""
     items = pool(config)
@@ -169,20 +217,21 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> tuple[
 
     sh_codes = {i["code"] for i in items if i["market"] == "sh"}
     sz_codes = {i["code"] for i in items if i["market"] == "sz"}
-    cached = store.market.load_series("nt_shares")
-    # force 用于新增配置代码后的历史回补（CLI --backfill-shares）：忽略库内最大日期。
-    # 日常增量不能用“有代码缺数据”自动触发全量，否则一个长期抓取失败的代码会让
-    # 每次刷新都重放数百个交易日请求。
-    sh_last = start - pd.Timedelta(days=1)
-    sz_last = start - pd.Timedelta(days=1)
-    if not force:
-        sh_sub = cached[cached["ref"].isin(sh_codes)] if not cached.empty else cached
-        sz_sub = cached[cached["ref"].isin(sz_codes)] if not cached.empty else cached
-        sh_last = pd.Timestamp(sh_sub["date"].max()) if not sh_sub.empty else sh_last
-        sz_last = pd.Timestamp(sz_sub["date"].max()) if not sz_sub.empty else sz_last
+    # 按标的而不是数据集水位判断进度：某只 ETF 某天抓取失败后，全市场水位已经
+    # 推进，只看全局最大日期会让它的缺口永远补不上。
+    cached = pd.DataFrame() if force else store.market.load_series("nt_shares", fields=["shares"])
+    last_by_ref = {} if force else store.market.latest_dates("nt_shares")
+    sh_last_by_code = {c: pd.Timestamp(last_by_ref[c]) for c in sh_codes if last_by_ref.get(c)}
+    sz_last_by_code = {c: pd.Timestamp(last_by_ref[c]) for c in sz_codes if last_by_ref.get(c)}
+    sh_last = max(sh_last_by_code.values(), default=start - pd.Timedelta(days=1))
+    sz_last = max(sz_last_by_code.values(), default=start - pd.Timedelta(days=1))
 
     if sh_codes:
         todo = [d for d in calendar if start <= d <= today and d > sh_last]
+        gap_days = _gap_days(calendar, _have_dates(cached, sh_codes), sh_last, start, today)
+        if gap_days:
+            log(f"[国家队] 沪市 {len(gap_days)} 个交易日存在单只 ETF 缺口，重新回补")
+            todo = sorted(set(todo) | gap_days)
         log(f"[国家队] 沪市份额待补 {len(todo)} 个交易日")
         for i, d in enumerate(todo, 1):
             try:
@@ -195,7 +244,11 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> tuple[
             time.sleep(0.03)
 
     if sz_codes:
-        first = max(start, sz_last + pd.Timedelta(days=1))
+        sz_gaps = _gap_days(calendar, _have_dates(cached, sz_codes), sz_last, start, today)
+        lag_start = min(sz_gaps) if sz_gaps else sz_last
+        first = max(start, lag_start + pd.Timedelta(days=1))
+        if sz_gaps:
+            log(f"[国家队] 深市 {len(sz_gaps)} 个交易日存在单只 ETF 缺口，从 {first.date()} 重新回补")
         if first <= today:
             months = pd.period_range(first.to_period("M"), today.to_period("M"), freq="M")
             log(f"[国家队] 深市份额待补 {len(months)} 个月")

@@ -107,8 +107,12 @@ def refresh_weekly(store: Store, *, start: str = "2006-10-01", force: bool = Fal
     ]
     total = 0
     written = 0
+    request_errors: list[str] = []
+    parse_regressions: list[str] = []
     for i, d in enumerate(use_dates, 1):
         frame = None
+        payload_seen = False
+        probe_errors = 0
         # 日历接口给出的“周日期”与数据接口的发布日期偶尔差一天（如 2009-11-05
         # 实际发布在 11-06），且部分早期周只返回十几个行业。先在邻近日期里找一份
         # 完整数据，找不到就跳过——不要把数据源缺字段当成程序异常反复报错。
@@ -117,8 +121,12 @@ def refresh_weekly(store: Store, *, start: str = "2006-10-01", force: bool = Fal
             try:
                 candidate = ak.index_analysis_weekly_sw(symbol="一级行业", date=probe.strftime("%Y%m%d"))
             except Exception:  # noqa: BLE001
+                probe_errors += 1
                 continue
-            if candidate is None or candidate.empty or "发布日期" not in candidate.columns:
+            if candidate is None or candidate.empty:
+                continue
+            payload_seen = True
+            if "发布日期" not in candidate.columns:
                 continue
             normalized = _normalize(candidate)
             if normalized["code"].nunique() < 5:
@@ -126,6 +134,11 @@ def refresh_weekly(store: Store, *, start: str = "2006-10-01", force: bool = Fal
             frame = normalized
             break
         if frame is None:
+            if payload_seen:
+                # 有返回但年份/字段结构不可用：这是解析回归，不是“节假日无报告”。
+                parse_regressions.append(str(d.date()))
+            elif probe_errors:
+                request_errors.append(str(d.date()))
             log(f"[申万周度] {d.date()} 附近无完整数据，跳过")
             time.sleep(0.02)
             continue
@@ -138,6 +151,7 @@ def refresh_weekly(store: Store, *, start: str = "2006-10-01", force: bool = Fal
                 )
             written += 1
         except Exception as exc:  # noqa: BLE001
+            request_errors.append(str(d.date()))
             log(f"[申万周度] {d.date()} 写入失败：{type(exc).__name__} {str(exc)[:80]}")
         if i % 50 == 0:
             log(f"[申万周度] 进度 {i}/{len(use_dates)}")
@@ -146,6 +160,15 @@ def refresh_weekly(store: Store, *, start: str = "2006-10-01", force: bool = Fal
         store.market.register_dataset(
             "sw_weekly", "申万一级行业周度估值", "input", provider="申万宏源", frequency="weekly"
         )
+    if request_errors or parse_regressions:
+        # 逐周 continue 不能变成“整源成功”：失败周数必须让质量清单立即看到。
+        raise RuntimeError(
+            f"[申万周度] 请求失败 {len(request_errors)} 周、解析异常 {len(parse_regressions)} 周，"
+            f"已写入 {written}/{len(use_dates)} 周"
+        )
+    if use_dates and total == 0:
+        raise RuntimeError(f"[申万周度] {len(use_dates)} 个待补周均未返回可用数据")
+    if total:
         log(f"[申万周度] 新增 {total} 行，{written} 个周报，最新 {all_dates.max().date()}")
     return total
 
