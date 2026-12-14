@@ -151,6 +151,41 @@ def test_flows_task_isolates_margin_failure(client, monkeypatch) -> None:
     assert "margin" in current["result"]["failed"]
 
 
+def test_flows_task_writes_fetch_log(client, monkeypatch) -> None:
+    """Web 刷新与 CLI 一样逐源写 fetch_log，否则 source_health 看不到真实状态。"""
+    from compass.sources import etf_universe, fund_industry, fund_position, margin, national_team, sw_benchmark
+
+    def broken_margin(*args, **kwargs):
+        raise RuntimeError("network down")
+
+    monkeypatch.setattr(margin, "fetch_margin", broken_margin)
+    monkeypatch.setattr(national_team, "refresh", lambda *a, **k: {"counts": {}, "failed": {}})
+    monkeypatch.setattr(etf_universe, "refresh", lambda *a, **k: {"counts": {}, "failed": {"prices": "empty"}})
+    monkeypatch.setattr(fund_position, "refresh", lambda *a, **k: {"counts": {}, "failed": {}})
+    monkeypatch.setattr(fund_industry, "refresh", lambda *a, **k: {"counts": {}, "failed": {}})
+    monkeypatch.setattr(sw_benchmark, "refresh", lambda *a, **k: {"counts": {}, "failed": {}})
+
+    response = client.post("/api/tasks/flows", headers={"X-Compass-Request": "1"})
+    task_id = response.json()["id"]
+    current = response.json()
+    for _ in range(100):
+        current = client.get(f"/api/tasks/{task_id}").json()
+        if current["status"] in {"completed", "partial", "failed"}:
+            break
+        time.sleep(0.02)
+    assert current["status"] == "partial", current
+
+    status = client.app.state.context.store.market.latest_fetch_status()
+    assert status["margin"]["status"] == "failed"
+    assert "network down" in status["margin"]["message"]
+    assert status["national_team"]["status"] == "ok"
+    assert status["etf_universe"]["status"] == "failed"
+    assert "prices" in status["etf_universe"]["message"]
+    assert status["fund_position"]["status"] == "ok"
+    assert status["fund_industry"]["status"] == "ok"
+    assert status["sw_benchmark"]["status"] == "ok"
+
+
 def test_background_task_serialization(client, monkeypatch) -> None:
     headers = {"X-Compass-Request": "1"}
 

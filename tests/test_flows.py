@@ -558,6 +558,42 @@ def test_universe_aggregate_keeps_stale_out_of_today_amount(store) -> None:
     assert row["priced_count"] == 1
 
 
+def test_universe_today_amount_ignores_stale_prices(store) -> None:
+    """当日净申购与市值用同一新鲜度窗口：几十天前的价格不能给当日份额变化计价。"""
+    config = load_config()
+    store.market.upsert_etf_catalog(
+        [
+            {"code": "510300", "name": "300ETF", "market": "sh", "tracking": "沪深300指数"},
+            {"code": "510310", "name": "HS300ETF", "market": "sh", "tracking": "沪深300指数"},
+        ]
+    )
+    for code, values in (("510300", [100e8, 110e8]), ("510310", [50e8, 55e8])):
+        store.market.upsert_series(
+            "etf_universe_shares",
+            code,
+            pd.DataFrame({"date": ["2026-12-10", "2026-12-11"], "shares": values}),
+            ["shares"],
+        )
+    # 510300 的价格停在 40 天前，510310 的价格仍在 7 天窗口内。
+    store.market.upsert_series(
+        "etf_universe_prices", "510300", pd.DataFrame({"date": ["2026-11-01"], "close": [4.0]}), ["close"]
+    )
+    store.market.upsert_series(
+        "etf_universe_prices", "510310", pd.DataFrame({"date": ["2026-12-05"], "close": [2.0]}), ["close"]
+    )
+    config.flows["national_team"]["etfs"] = [
+        {"code": "510300", "market": "sh", "name": "300ETF", "group": "沪深300", "kind": "broad"}
+    ]
+
+    row = national_team_view(store, config)["index_aggregates"][0]
+
+    # 只有窗口内的 510310 参与当日净申购：5 亿份 × 2.0 元 = 10 亿元。
+    assert row["priced_count"] == 1
+    assert row["net_today_yi"] == pytest.approx(10.0)
+    # 市值口径同样因为 510300 价格陈旧而整体置空。
+    assert row["value_yi"] is None
+
+
 def test_national_team_day_granularity_keeps_only_trading_days(store) -> None:
     config = load_config()
     code = str(config.flows["national_team"]["etfs"][0]["code"])

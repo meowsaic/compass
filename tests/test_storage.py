@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sqlite3
+
 import pandas as pd
 import pytest
 
@@ -22,6 +24,46 @@ def test_series_roundtrip(store: Store) -> None:
     assert list(frame.columns) == ["close", "pe"]
     assert frame.loc[pd.Timestamp("2024-02-29"), "close"] == pytest.approx(2.0)
     assert store.market.latest_date("demo", "X") == "2024-03-31"
+
+
+def test_replace_series_drops_old_rows_on_success(store: Store) -> None:
+    store.market.upsert_series(
+        "erp_history", "", pd.DataFrame({"date": ["2026-11-01", "2026-12-01"], "erp": [4.0, 5.0]}), ["erp"]
+    )
+
+    written = store.market.replace_series(
+        "erp_history", "", pd.DataFrame({"date": ["2026-12-02"], "erp": [5.5]}), ["erp"], name="ERP"
+    )
+
+    assert written == 1
+    frame = store.market.load_frame("erp_history")
+    assert frame["erp"].tolist() == [5.5]
+    assert store.market.latest_date("erp_history") == "2026-12-02"
+
+
+def test_replace_series_keeps_old_data_when_write_fails(store: Store) -> None:
+    """删除与写入必须原子：写入失败不能留下空表，旧口径要原样保留。"""
+    old = pd.DataFrame({"date": ["2026-12-01", "2026-12-02"], "erp": [5.0, 5.2]})
+    store.market.replace_series("erp_history", "", old, ["erp"], name="ERP")
+    # 用触发器模拟写入阶段失败：此时 DELETE 已执行，但整个事务必须回滚。
+    with db.connect(store.path) as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_negative BEFORE INSERT ON observations "
+            "WHEN NEW.value < 0 BEGIN SELECT RAISE(ABORT, 'negative'); END"
+        )
+        conn.commit()
+
+    broken = pd.DataFrame({"date": ["2026-12-03"], "erp": [-1.0]})
+    with pytest.raises(sqlite3.IntegrityError):
+        store.market.replace_series("erp_history", "", broken, ["erp"], name="ERP")
+
+    frame = store.market.load_frame("erp_history")
+    assert frame["erp"].tolist() == [5.0, 5.2]
+    assert store.market.latest_date("erp_history") == "2026-12-02"
+    # 派生统计同样随事务回滚，不能留下指向空观测的元数据。
+    coverage = store.market.coverage_map()["erp_history"][""]
+    assert coverage["rows"] == 2
+    assert coverage["last_date"] == "2026-12-02"
 
 
 def test_readonly_store_never_modifies_database(tmp_path) -> None:
