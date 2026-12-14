@@ -26,6 +26,20 @@ _RULE_KEYS = {
     "bucket_valuation_control",
 }
 
+# 分析流水线认识的桶 id；其余 id 必须显式声明为自定义桶，避免拼错后静默失效。
+EXPECTED_BUCKET_IDS = (
+    "broad",
+    "resources",
+    "dividend",
+    "value",
+    "overseas",
+    "gold",
+    "commodity",
+    "defensive",
+    "ai_watch",
+)
+KNOWN_BUCKET_IDS = frozenset(EXPECTED_BUCKET_IDS)
+
 
 class ConfigError(ValueError):
     """配置结构或取值不合法。"""
@@ -128,6 +142,14 @@ def policy_fingerprint(raw: dict[str, Any]) -> str:
     policy = {key: raw.get(key) for key in POLICY_KEYS}
     canonical = json.dumps(policy, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _declared_custom_bucket(bucket: dict[str, Any]) -> bool:
+    """自定义桶必须显式声明 role 或 custom: true，否则视为拼写错误。"""
+    if bucket.get("custom") is True:
+        return True
+    role = bucket.get("role")
+    return isinstance(role, str) and bool(role.strip())
 
 
 def validate_config(config: dict[str, Any]) -> None:
@@ -239,6 +261,13 @@ def validate_config(config: dict[str, Any]) -> None:
         if not bid or bid in ids:
             _fail("config", f"bucket id 为空或重复：{bid!r}")
         ids.add(bid)
+        if bid not in KNOWN_BUCKET_IDS and not _declared_custom_bucket(b):
+            _fail(
+                "config",
+                f"bucket {bid!r} 不在已知桶 {sorted(KNOWN_BUCKET_IDS)} 中；"
+                '自定义桶需在桶定义中显式声明 role（如 "role": "行业轮动"）或 "custom": true '
+                "（若为拼写错误，请改成已知桶 id）",
+            )
         lo, hi = float(b.get("min", 0.0)), float(b.get("max", 1.0))
         if not 0.0 <= lo <= hi <= 1.0:
             _fail("config", f"bucket {bid} 的 min/max 非法：{lo}/{hi}")

@@ -4,12 +4,15 @@ from __future__ import annotations
 import pandas as pd
 
 from compass import SCHEMA_VERSION, __version__
-from compass.config import policy_fingerprint
+from compass.config import EXPECTED_BUCKET_IDS, policy_fingerprint
 from compass.domain.allocation import _erp_from_raw, allocate_with_caps, instrument_amounts
 from compass.domain.format import band_lookup, clamp
 from compass.domain.industries import cyclical_codes
 from compass.domain.valuation import attach_certainty, build_index_metrics, build_industry_metrics, score_asset
 from compass.storage.repositories import clean_json, now_str
+
+# 参与权益预算分配的战术桶；配置可删减，分析按实际存在的桶降级。
+TACTICAL_BUCKET_IDS = ("broad", "resources", "dividend", "value")
 
 
 def build_analysis(
@@ -19,6 +22,13 @@ def build_analysis(
     cache: dict | None = None,
     as_of: str | None = None,
 ) -> dict:
+    configured_ids = {str(b.get("id")) for b in config["buckets"]}
+    tactical_ids = [bid for bid in TACTICAL_BUCKET_IDS if bid in configured_ids]
+    if not tactical_ids:
+        raise ValueError(
+            "配置缺少全部战术桶（broad/resources/dividend/value）："
+            "请在 config.json 的 buckets 中至少保留一个战术桶后再重算"
+        )
     treasury = float(raw["treasury"]["value"])
     # 回测会反复调用本函数；估值/确定性原始指标只与"数据截止日"有关，与配置无关，可按日期缓存
     cache_key = None
@@ -184,6 +194,7 @@ def build_analysis(
             }
         )
     bucket_map = {b["id"]: b for b in buckets}
+    missing_buckets = [bid for bid in EXPECTED_BUCKET_IDS if bid not in bucket_map]
 
     # 整体温度仅用于展示，不参与权益总仓位决策。
     scored_ids = ["broad", "resources", "dividend", "value"]
@@ -220,15 +231,14 @@ def build_analysis(
     defensive_target = max(0.0, 1 - equity_target - gold - commodity_target)
 
     overseas_b = bucket_map.get("overseas")
-    overseas_target = clamp(overseas_b["base"], overseas_b["min"], overseas_b["max"]) if overseas_b else 0.05
+    overseas_target = clamp(overseas_b["base"], overseas_b["min"], overseas_b["max"]) if overseas_b else 0.0
     # 海外也属于权益预算，不能超过当前权益总仓位；权益降到 0 时海外同步降到 0
     overseas_target = min(overseas_target, max(0.0, equity_target))
     # AI 只提供观察清单；实际启用前需要另行实现并验证触发规则，不保留隐含自动仓位。
     ai_target = 0.0
     tactical_total = max(0.0, equity_target - overseas_target)
-    tactical_ids = ["broad", "resources", "dividend", "value"]
-    mins_sum = sum(float(bucket_map[bid]["min"]) for bid in tactical_ids if bid in bucket_map)
-    maxs_sum = sum(float(bucket_map[bid]["max"]) for bid in tactical_ids if bid in bucket_map)
+    mins_sum = sum(float(bucket_map[bid]["min"]) for bid in tactical_ids)
+    maxs_sum = sum(float(bucket_map[bid]["max"]) for bid in tactical_ids)
     if tactical_total > 0 and mins_sum > tactical_total + 1e-9:
         raise ValueError(
             f"战术桶 min 合计 {mins_sum:.2%} 超过可用权益预算 {tactical_total:.2%}；"
@@ -243,27 +253,35 @@ def build_analysis(
     mins: dict[str, float] = {}
     maxs: dict[str, float] = {}
     for bid in tactical_ids:
-        b = bucket_map[bid]
+        b = bucket_map.get(bid)
+        if not b:
+            continue
         raw_w[bid] = base_adj.get(bid, b["base"])
         mins[bid] = b["min"]
         maxs[bid] = b["max"]
     tactical = allocate_with_caps(raw_w, tactical_total, mins, maxs)
 
     bucket_targets: dict[str, float] = dict(tactical)
-    bucket_targets["overseas"] = overseas_target
-    bucket_targets["gold"] = gold
-    bucket_targets["commodity"] = commodity_target
-    bucket_targets["defensive"] = defensive_target
-    bucket_targets["ai_watch"] = ai_target
-    # 归一化，处理舍入
+    for bid, target in (
+        ("overseas", overseas_target),
+        ("gold", gold),
+        ("commodity", commodity_target),
+        ("defensive", defensive_target),
+        ("ai_watch", ai_target),
+    ):
+        if bid in bucket_map:
+            bucket_targets[bid] = target
+    # 归一化，处理舍入；防御桶也被删除时不能除零
     total_check = sum(bucket_targets.values())
-    if abs(total_check - 1.0) > 1e-6:
+    if total_check > 1e-9 and abs(total_check - 1.0) > 1e-6:
         bucket_targets = {k: v / total_check for k, v in bucket_targets.items()}
 
     # 桶内成员按配置权重固定分配；确定性只通过下面的单行业上限约束风险。
     member_targets: dict[str, dict[str, float]] = {}
     for bid in tactical_ids:
-        b = bucket_map[bid]
+        b = bucket_map.get(bid)
+        if not b:
+            continue
         members = b.get("members", [])
         raw_member = {m["ref"]: float(m["weight"]) for m in members}
         s = sum(raw_member.values())
@@ -377,11 +395,23 @@ def build_analysis(
         )
 
     # 结论摘要
-    resource_assets = [assets[m["ref"]] for m in bucket_map["resources"]["members"] if m["ref"] in assets]
+    resource_assets = [
+        assets[m["ref"]]
+        for m in (bucket_map.get("resources") or {}).get("members", [])
+        if m["ref"] in assets
+    ]
     resource_sorted = sorted(resource_assets, key=lambda x: x["score"], reverse=True)
-    value_assets = [assets[m["ref"]] for m in bucket_map["value"]["members"] if m["ref"] in assets]
+    value_assets = [
+        assets[m["ref"]]
+        for m in (bucket_map.get("value") or {}).get("members", [])
+        if m["ref"] in assets
+    ]
     value_sorted = sorted(value_assets, key=lambda x: x["score"], reverse=True)
-    ai_assets = [assets[m["ref"]] for m in bucket_map["ai_watch"]["members"] if m["ref"] in assets]
+    ai_assets = [
+        assets[m["ref"]]
+        for m in (bucket_map.get("ai_watch") or {}).get("members", [])
+        if m["ref"] in assets
+    ]
     ai_avg = round(sum(a["score"] for a in ai_assets) / len(ai_assets), 1) if ai_assets else None
 
     summary = []
@@ -389,6 +419,11 @@ def build_analysis(
     summary.append(
         f"整体机会温度 {overall:.0f}（估值 {overall_v:.0f} · 确定性 {overall_c:.0f}，{overall_temp}），权益总仓位目标 {equity_target*100:.0f}%，防御 {defensive_target*100:.0f}%{gold_txt}。"
     )
+    if missing_buckets:
+        summary.append(
+            f"配置缺少桶：{'、'.join(missing_buckets)}；相关段落已跳过，仓位按剩余桶与防御仓归一化。"
+            "如需恢复，请在 config.json 的 buckets 中补回对应桶定义。"
+        )
     if erp_value is not None:
         if commodity_target > 0 or gold > 0:
             summary.append(
@@ -400,9 +435,9 @@ def build_analysis(
                 f"ERP {erp_value:.2f}%（沪深300盈利收益率 − 10Y 国债），对应权益总仓位 {equity_target*100:.0f}%；不配置黄金/豆粕，非固收合计 {equity_target*100:.0f}%。"
             )
     cap_txt = "、".join(
-        f"{bucket_map[bid]['name']} {bucket_map[bid]['max']*100:.0f}%"
-        for bid in tactical_ids
-        if bid in bucket_map
+        f"{b['name']} {b['max']*100:.0f}%"
+        for b in (bucket_map.get(bid) for bid in tactical_ids)
+        if b
     )
     summary.append(
         f"仓位红线：总权益 {min_equity*100:.0f}%–{max_equity*100:.0f}%；"
@@ -468,6 +503,7 @@ def build_analysis(
         "gold_target": round(gold, 6),
         "overseas_target": round(overseas_target, 6),
         "ai_target": round(ai_target, 6),
+        "missing_buckets": missing_buckets,
         "buckets": buckets,
         "instruments": instruments,
         "industries": sorted([assets[f"sw:{x['code']}"] for x in industries], key=lambda x: x["score"], reverse=True),

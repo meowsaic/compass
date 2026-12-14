@@ -58,3 +58,34 @@ def test_bucket_valuation_control_metric_must_be_known() -> None:
     raw["rules"]["bucket_valuation_control"]["buckets"] = {"dividend": {"metric": "unknown"}}
     with pytest.raises(ConfigError, match="metric"):
         validate_config(raw)
+
+
+def _custom_bucket(bucket_id: str, **extra) -> dict:
+    return {
+        "id": bucket_id,
+        "name": "自定义桶",
+        "base": 0.0,
+        "min": 0.0,
+        "max": 0.1,
+        "score_type": "watch",
+        "members": [],
+        **extra,
+    }
+
+
+def test_unknown_bucket_id_requires_explicit_declaration() -> None:
+    raw = _raw()
+    raw["buckets"].append(_custom_bucket("resource"))
+    with pytest.raises(ConfigError, match="自定义桶"):
+        validate_config(raw)
+
+
+def test_unknown_bucket_accepts_role_or_custom_flag() -> None:
+    raw = _raw()
+    raw["buckets"].append(_custom_bucket("resource", role="资源行业轮动"))
+    validate_config(raw)
+
+    raw = _raw()
+    raw["buckets"].append(_custom_bucket("resource", custom=True))
+    validate_config(raw)
+
