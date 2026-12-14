@@ -7,7 +7,13 @@ import pandas as pd
 
 from compass import __version__
 from compass.config import Config, policy_fingerprint
-from compass.engine.panels import blend_pe_erp, sw_frame
+from compass.engine.panels import (
+    MAX_PE_INPUT_STALE_DAYS,
+    MAX_RATE_INPUT_STALE_DAYS,
+    assert_input_fresh,
+    blend_pe_erp,
+    sw_frame,
+)
 from compass.services.analysis import build_analysis
 from compass.services.data_quality import assess_data_quality, data_snapshot
 from compass.services.erp_diag import erp_diagnostics
@@ -48,8 +54,22 @@ def build_raw(store: Store, config: Config) -> dict[str, Any]:
     tr = store.market.load_frame("treasury", ref="")
     if tr.empty:
         raise RuntimeError("数据库缺少 treasury，无法计算 ERP")
-    tr = tr.reset_index().sort_values("date")
-    treasury = {"value": float(tr.iloc[-1]["cn10y"]), "date": str(pd.Timestamp(tr.iloc[-1]["date"]).date())}
+    tr = tr.reset_index().sort_values("date").dropna(subset=["cn10y"])
+    if tr.empty:
+        raise RuntimeError("数据库 treasury 没有有效的 10Y 国债收益率")
+    tr_date = str(pd.Timestamp(tr.iloc[-1]["date"]).date())
+    # 实时决策日按今天算，与回测共用同一套输入时效校验：宁可不产出结论，
+    # 也不能用停滞的利率/PE 静默算出一个看似正常的 ERP。
+    decision_day = pd.Timestamp.now().normalize()
+    assert_input_fresh("10Y 国债收益率", tr_date, decision_day, MAX_RATE_INPUT_STALE_DAYS)
+    cs300 = cs_hist.get("000300")
+    if cs300 is not None and not cs300.empty:
+        pe_col = "pe_erp" if "pe_erp" in cs300.columns else "pe"
+        valid_pe = cs300.dropna(subset=[pe_col])
+        if not valid_pe.empty:
+            pe_date = str(pd.Timestamp(valid_pe["date"].max()).date())
+            assert_input_fresh("沪深300 PE", pe_date, decision_day, MAX_PE_INPUT_STALE_DAYS)
+    treasury = {"value": float(tr.iloc[-1]["cn10y"]), "date": tr_date}
 
     quotes = {k: q.to_dict() for k, q in store.portfolio.quotes().items()}
     return {
@@ -149,8 +169,18 @@ def run_update(
 
         refresh_report = refresh_core(store, config, force=force)
     raw = build_raw(store, config)
-    analysis = build_analysis(raw, config.raw)
     quality = assess_data_quality(store, config)
+    blocking = [issue for issue in quality["issues"] if issue["severity"] == "error"]
+    if blocking:
+        # 数据被阻断时不写分析产物：否则前端会继续展示上一轮“看起来正常”的结论，
+        # 而数据链路的失败只留在日志里。
+        detail = "；".join(
+            f"{issue['dataset']}/{issue.get('ref') or '-'} {issue['code']}: {issue['message']}"
+            for issue in blocking[:6]
+        )
+        log(f"[分析] 数据质量阻断，未写入分析产物：{detail}")
+        raise RuntimeError(f"数据质量阻断，分析未更新：{detail}")
+    analysis = build_analysis(raw, config.raw)
     analysis["data_fingerprint"] = store.data_fingerprint(ANALYSIS_INPUTS)
     analysis["data_as_of"] = str((analysis.get("as_of") or {}).get("sw") or "")
     analysis["data_quality"] = {

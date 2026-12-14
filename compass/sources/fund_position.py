@@ -33,6 +33,8 @@ FIELDS = ["stock_pct", "bond_pct", "cash_pct", "nav_yi"]
 CHUNK = 200
 FAIL_RATIO_LIMIT = 0.2
 DEFAULT_RATE = 5.0
+# 只回补最近若干季末的“中间期缺失”，避免把十几年历史里的正常空档全部重抓。
+GAP_CHECK_PERIODS = 4
 
 _TR_ROW = re.compile(r"<tr[^>]*>(.*?)</tr>", re.S)
 _TD = re.compile(r"<td[^>]*>(.*?)</td>", re.S)
@@ -158,6 +160,22 @@ def _probe_latest(codes: list[str], *, rate: float = DEFAULT_RATE) -> str | None
     return latest
 
 
+def _gap_codes(store: Store) -> set[str]:
+    """最近若干季末中，有前后期数据但缺该期的基金代码。
+
+    这类缺口不会被“基金最新日期”发现：例如某基金 06-30、12-31 都有数据，
+    只有 09-30 缺失，它的最后日期仍是最新的。
+    """
+    periods = [
+        str(d) for d in store.market.available_dates(DATASET)
+        if str(d)[5:] in ("03-31", "06-30", "09-30", "12-31")
+    ][-GAP_CHECK_PERIODS:]
+    codes: set[str] = set()
+    for period in periods:
+        codes.update(store.market.refs_missing_period(DATASET, period))
+    return codes
+
+
 def refresh(store: Store, config: Config, *, force: bool = False, full: bool = False) -> dict[str, Any]:
     """目录 -> 待抓清单 -> 限速并发抓取 -> 分块落库；进度可中断恢复。
 
@@ -178,26 +196,26 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
     stored_latest = store.market.latest_date(DATASET)
     probe_codes = [str(c) for c in (_cfg(config).get("probe_codes") or [])]
     probed = _probe_latest(probe_codes, rate=rate) if probe_codes else None
-    # 探测到比库内更新的报告期，才需要把“库内最新期仍早于新期”的基金重抓一遍；
-    # 否则只补目录里完全没有记录的新基金，日常刷新成本接近探测本身的耗时。
-    target = None
-    if probed and (stored_latest is None or probed > stored_latest):
-        target = probed
+    # 出现新报告期时全量重抓；否则也以库内最新期为基准，把“最新期仍落后”的基金
+    # 重新纳入待抓——不能只看数据集水位，否则单只基金掉队后永远补不上。
+    new_period = bool(probed and (stored_latest is None or probed > stored_latest))
+    target = probed if new_period else stored_latest
     todo = [str(c) for c in pool["code"]] if force else store.market.pending_codes(DATASET, target)
-    # 已确认没有仓位页的基金（后端份额、B 类份额、新发未建仓）永久移出待抓，
-    # 否则每轮刷新都会重复请求这 239 只，并把“聚合不完整”一直挂在健康度上。
-    no_data = store.market.confirmed_skipped_refs(DATASET, "no-data", 2)
-    if no_data:
-        todo = [c for c in todo if c not in no_data]
+    # 单个报告期缺口：某只基金前后期都有数据但缺中间一期时，它的“最新日期”仍是新的，
+    # 只比较最新期会一直掩盖这个洞；按报告期找出缺口并把对应基金重新入队。
+    gap_codes = _gap_codes(store)
+    if gap_codes:
+        todo = sorted(gap_codes - set(todo)) + todo
     cap = None if full else max(1, int(_cfg(config).get("max_fetch", 600)))
     batch = todo if cap is None else todo[:cap]
     out["counts"].update(
         {
-            "mode": "full" if target or force else "new",
+            "mode": "full" if new_period or force else "new",
             "stored_latest": stored_latest,
             "probed_latest": probed,
             "target_period": target,
             "pending": len(todo),
+            "gap_codes": len(gap_codes),
             "target": len(batch),
             "remaining": len(todo) - len(batch),
         }
@@ -217,8 +235,10 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
 
     pending: dict[str, pd.DataFrame] = {}
     failed: list[str] = []
-    skipped: list[str] = []
     written = 0
+    # 成功抓取本身不写日志（一次刷新数百只，会把 fetch_log 挤爆）；
+    # 但曾经失败过的标的恢复后必须补一条 ok，否则健康度会永久停在失败。
+    failed_before = store.market.latest_failed_refs(DATASET)
 
     def flush() -> None:
         nonlocal written
@@ -241,10 +261,10 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
                 failed.append(code)
             else:
                 if frame.empty:
-                    # 仓位页结构正常但没有表格：后端/B 类份额与新发基金本来就不披露，
-                    # 与限流导致的空页不同（后者已在 _fetch_one 内重试两轮）。
-                    store.market.log_fetch(DATASET, code, "skipped", "no-data")
-                    skipped.append(code)
+                    # 空页可能是限流或解析回归，也可能是确实没有仓位页；统一记为失败，
+                    # 下一轮按“最久未尝试”重新排队，绝不永久移出待抓。
+                    store.market.log_fetch(DATASET, code, "failed", "empty-page")
+                    failed.append(code)
                 else:
                     pending[code] = frame
             if len(pending) >= CHUNK:
@@ -253,20 +273,24 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
                 log(f"[主动权益] 进度 {done}/{len(batch)}，失败 {len(failed)}")
     flush()
 
+    failed_set = set(failed)
+    for code in batch:
+        if code not in failed_set and code in failed_before:
+            store.market.log_fetch(DATASET, code, "ok", "recovered")
+
     latest = store.market.latest_date(DATASET)
     out["counts"].update(
         {
-            "fetched": len(batch) - len(failed) - len(skipped),
+            "fetched": len(batch) - len(failed),
             "rows": written,
             "failed_count": len(failed),
             "failed_sample": failed[:10],
-            "skipped_count": len(skipped),
             "latest_period": latest,
         }
     )
     if batch and len(failed) / len(batch) > FAIL_RATIO_LIMIT:
-        # 大面积失败意味着数字不再是全量口径，必须让上层标记为不完整。
-        out["failed"]["fetch"] = f"{len(failed)}/{len(batch)} 只抓取失败，当前聚合不完整"
+        # 大面积失败（含空页）意味着数字不再是全量口径，必须让上层标记为不完整。
+        out["failed"]["fetch"] = f"{len(failed)}/{len(batch)} 只抓取失败或空页，当前聚合不完整"
     # 仓位历史是判断“周期位置”的唯一依据（现在库内有 59 期、覆盖 2015 以来的完整周期），
     # 体积又很小，默认不清理；retain_periods>0 时才按最近若干期裁剪。
     removed = store.market.prune_series(DATASET, int(_cfg(config).get("retain_periods", 0)))

@@ -4,11 +4,13 @@ from __future__ import annotations
 import pandas as pd
 
 from compass.config import Config
-from compass.engine.panels import CS_CODES
+from compass.engine.panels import cs_codes_from_config
 from compass.logging import log
 from compass.sources.http import http_get
 from compass.sources.legulegu import load_lg_pe
 from compass.storage.repositories import Store
+
+CS_LONG_DATASET = "cs_index_long"
 
 
 def _cs_long(code: str) -> pd.DataFrame:
@@ -64,32 +66,79 @@ def _soybean() -> pd.DataFrame:
     return df[["date", "close"]].dropna().sort_values("date")
 
 
+LONG_ASSETS: dict[str, dict] = {
+    "gold": {"title": "黄金", "provider": "上海黄金交易所", "ref": "", "fields": ["close"], "name": "黄金", "fn": _gold},
+    "spx": {
+        "title": "标普500",
+        "provider": "新浪财经",
+        "ref": "",
+        "fields": ["close"],
+        "name": "标普500",
+        "fn": lambda: _us_index(".INX"),
+    },
+    "ndx": {
+        "title": "纳斯达克100",
+        "provider": "新浪财经",
+        "ref": "",
+        "fields": ["close"],
+        "name": "纳斯达克100",
+        "fn": lambda: _us_index(".NDX"),
+    },
+    "soybean": {
+        "title": "豆粕主力连续",
+        "provider": "新浪财经",
+        "ref": "",
+        "fields": ["close"],
+        "name": "豆粕主力连续",
+        "fn": _soybean,
+    },
+    "treasury_long": {
+        "title": "国债长历史",
+        "provider": "东方财富",
+        "ref": "",
+        "fields": ["cn2y", "cn10y"],
+        "name": "国债长历史",
+        "fn": _treasury_long,
+    },
+}
+
+
 def refresh_long(store: Store, config: Config | None = None) -> dict[str, int]:
     """强制刷新长历史；单源失败不影响其他源。"""
     out: dict[str, int] = {}
-    for code in CS_CODES:
+    for code in configured_cs_codes(config):
         try:
-            df = _cs_long(code)
-            store.market.register_dataset("cs_index_long", "中证指数长历史", "input", provider="中证指数")
-            out[f"cs_index_long/{code}"] = store.market.upsert_series("cs_index_long", code, df, ["close", "pe"], name=code)
+            out[f"cs_index_long/{code}"] = refresh_cs_long(store, code)
         except Exception as exc:  # noqa: BLE001
             log(f"[中证长史] {code} 失败：{exc}")
-    tasks = [
-        ("treasury_long", "", _treasury_long, ["cn2y", "cn10y"], "国债长历史", "东方财富"),
-        ("gold", "", _gold, ["close"], "黄金", "上海黄金交易所"),
-        ("spx", "", lambda: _us_index(".INX"), ["close"], "标普500", "新浪财经"),
-        ("ndx", "", lambda: _us_index(".NDX"), ["close"], "纳斯达克100", "新浪财经"),
-        ("soybean", "", _soybean, ["close"], "豆粕主力连续", "新浪财经"),
-    ]
-    for dataset, ref, fn, fields, title, provider in tasks:
+    for dataset, spec in LONG_ASSETS.items():
         try:
-            df = fn()
-            store.market.register_dataset(dataset, title, "input", provider=provider)
-            out[dataset] = store.market.upsert_series(dataset, ref, df, fields)
+            out[dataset] = refresh_asset(store, dataset)
         except Exception as exc:  # noqa: BLE001
-            log(f"[{title}] 刷新失败：{exc}")
+            log(f"[{spec['title']}] 刷新失败：{exc}")
     try:
-        out["legulegu_pe"] = len(load_lg_pe(refresh=True, store=store))
+        out["legulegu_pe"] = len(load_lg_pe(refresh=True, store=store, raise_on_failure=True))
     except Exception as exc:  # noqa: BLE001
         log(f"[乐咕] 刷新失败：{exc}")
     return out
+
+
+def configured_cs_codes(config: Config | dict | None = None) -> list[str]:
+    """长历史中证代码：配置里的 cs 成员与默认长历史代码的并集。"""
+    raw = config.raw if isinstance(config, Config) else config
+    return cs_codes_from_config(raw)
+
+
+def refresh_cs_long(store: Store, code: str) -> int:
+    """刷新单个中证指数长历史；失败直接抛出，由调用方记失败状态。"""
+    df = _cs_long(code)
+    store.market.register_dataset(CS_LONG_DATASET, "中证指数长历史", "input", provider="中证指数")
+    return store.market.upsert_series(CS_LONG_DATASET, code, df, ["close", "pe"], name=code)
+
+
+def refresh_asset(store: Store, dataset: str) -> int:
+    """刷新单条非中证长历史（黄金/标普/纳指/豆粕/国债）。"""
+    spec = LONG_ASSETS[dataset]
+    df = spec["fn"]()
+    store.market.register_dataset(dataset, spec["title"], "input", provider=spec["provider"])
+    return store.market.upsert_series(dataset, spec["ref"], df, spec["fields"], name=spec["name"])

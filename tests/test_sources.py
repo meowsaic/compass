@@ -93,8 +93,9 @@ def test_share_history_backfill_requires_explicit_force(store, monkeypatch) -> N
     store.market.upsert_series(
         "nt_prices", "510300", pd.DataFrame({"date": dates, "close": [4.0] * 3}), ["close"]
     )
+    # 老代码自身无缺口：日常增量不重放历史；单只标的缺口由独立用例覆盖。
     store.market.upsert_series(
-        "nt_shares", "510300", pd.DataFrame({"date": [dates[-1]], "shares": [1e8]}), ["shares"]
+        "nt_shares", "510300", pd.DataFrame({"date": dates, "shares": [1e8] * 3}), ["shares"]
     )
     seen: list[pd.Timestamp] = []
 

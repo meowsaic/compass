@@ -24,7 +24,7 @@ def refresh(store: Store) -> int:
         for col in ("cn2y", "cn10y"):
             df[col] = pd.to_numeric(df[col], errors="coerce")
         out = df[["date", "cn2y", "cn10y"]].dropna(subset=["date"]).sort_values("date")
-        if out.empty:
+        if out.empty or out["cn10y"].notna().sum() == 0:
             raise RuntimeError("接口返回空")
         store.market.register_dataset("treasury", "10Y 国债收益率", "input", provider="东方财富", frequency="daily")
         count = store.market.upsert_series("treasury", "", out, ["cn2y", "cn10y"], name="国债收益率")
@@ -35,5 +35,6 @@ def refresh(store: Store) -> int:
         count += store.market.upsert_series("treasury_long", "", out, ["cn2y", "cn10y"], name="国债长历史")
         return count
     except Exception as exc:  # noqa: BLE001
+        # 绝不能吞掉异常返回 0：编排层会把“没抛异常”记成成功，陈旧利率就无从报警。
         log(f"[国债] 更新失败：{type(exc).__name__} {str(exc)[:80]}")
-        return 0
+        raise RuntimeError(f"[国债] 更新失败：{type(exc).__name__} {str(exc)[:120]}") from exc

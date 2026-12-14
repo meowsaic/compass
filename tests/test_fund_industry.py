@@ -422,6 +422,26 @@ def test_refresh_uses_catalog_and_skips_existing(store, monkeypatch) -> None:
     assert calls == []
 
 
+def test_refresh_all_empty_pages_is_failure(store, monkeypatch) -> None:
+    """整批空页必须置失败，且下一轮仍可重试，不能永久 no-data。"""
+    config = load_config()
+    store.market.upsert_fund_catalog(
+        [{"code": "000001", "name": "甲基金A", "type": "股票型", "base": "甲基金"}]
+    )
+    store.market.upsert_stock_industry(
+        [{"stock": "600519", "name": "茅台", "industry": "801120", "industry_name": "食品饮料"}]
+    )
+    monkeypatch.setattr(fi, "_fetch_sections", lambda code, year, month, rate: [])
+    monkeypatch.setattr(fi, "_probe_param", lambda codes, rate: ((2026, 6), "2026-06-30"))
+
+    out = fi.refresh(store, config)
+    assert out["counts"]["failed_count"] == 1
+    assert "fetch" in out["failed"]
+    assert store.market.latest_fetch_status()["fund_holdings_full"]["status"] == "failed"
+    # 空页不会被永久移出待抓，下一轮仍会重新尝试。
+    assert fi.refresh(store, config)["counts"]["target"] == 1
+
+
 def test_parse_scale_keeps_quarter_ends_only() -> None:
     # 规模变动页第一行可能是成立日（如 2001-12-18），不是报告期，必须剔除。
     html = (

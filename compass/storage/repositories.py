@@ -387,22 +387,62 @@ class MarketStore:
 
         target_period 为 None 时只补完全没有记录的基金；给出目标期时，
         已披露新期但库内仍是旧期的基金会重新进入清单，形成可恢复的抓取进度。
+        排序按“从未尝试 -> 最久未尝试”推进，失败/空页的基金不会被永久跳过，
+        也不会因为 max_fetch 截断而永远占住队首。
         """
         sql = """
         SELECT f.code FROM fund_catalog f
         LEFT JOIN (
           SELECT ref, MAX(date) AS last FROM observations WHERE dataset=? GROUP BY ref
         ) o ON o.ref=f.code
+        LEFT JOIN (
+          SELECT ref, MAX(at) AS last_at FROM fetch_log WHERE dataset=? GROUP BY ref
+        ) l ON l.ref=f.code
         WHERE o.last IS NULL
         """
-        args: list[Any] = [dataset]
+        args: list[Any] = [dataset, dataset]
         if target_period:
             sql += " OR o.last < ?"
             args.append(str(target_period)[:10])
-        sql += " ORDER BY f.code"
+        sql += " ORDER BY CASE WHEN l.last_at IS NULL THEN 0 ELSE 1 END, l.last_at, f.code"
         with db.connect(self.path, readonly=self.readonly) as conn:
             rows = conn.execute(sql, args).fetchall()
         return [str(r["code"]) for r in rows]
+
+    def latest_dates(self, dataset: str) -> dict[str, str]:
+        """每个标的的最后观测日期；用于按标的检查缺口而不是只看数据集水位。"""
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                "SELECT ref, MAX(date) AS last FROM observations WHERE dataset=? GROUP BY ref",
+                (dataset,),
+            ).fetchall()
+        return {str(r["ref"]): str(r["last"]) for r in rows if r["last"]}
+
+    def refs_missing_period(self, dataset: str, period: str) -> list[str]:
+        """有前后期数据但缺指定报告期的标的，用于回补单个报告期缺口。
+
+        只考虑在该期之前和之后都已有观测的标的：新成立/已清盘的基金本来
+        就没有这一期，不属于可回补的缺口。
+        """
+        p = str(period)[:10]
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT a.ref FROM observations a
+                WHERE a.dataset=? AND a.date < ?
+                  AND EXISTS (
+                    SELECT 1 FROM observations b
+                    WHERE b.dataset=a.dataset AND b.ref=a.ref AND b.date > ?
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM observations c
+                    WHERE c.dataset=a.dataset AND c.ref=a.ref AND c.date=?
+                  )
+                ORDER BY a.ref
+                """,
+                (dataset, p, p, p),
+            ).fetchall()
+        return [str(r["ref"]) for r in rows]
 
     def upsert_stock_industry(self, rows: list[dict[str, Any]]) -> int:
         """写入股票到申万一级行业的映射；名称随行业成分同步更新。"""
@@ -597,6 +637,20 @@ class MarketStore:
                 "fields": int(row["fields"] or 0),
             }
         return out
+
+    def latest_failed_refs(self, dataset: str) -> set[str]:
+        """最近一次抓取仍为失败的标的；用于成功抓取后清除历史失败状态。"""
+        with db.connect(self.path, readonly=self.readonly) as conn:
+            rows = conn.execute(
+                """
+                SELECT f.ref FROM fetch_log f JOIN (
+                  SELECT ref, MAX(id) AS id FROM fetch_log WHERE dataset=? GROUP BY ref
+                ) latest ON latest.id=f.id
+                WHERE f.status='failed' AND f.ref<>''
+                """,
+                (dataset,),
+            ).fetchall()
+        return {str(r["ref"]) for r in rows}
 
     def latest_fetch_status(self) -> dict[str, dict[str, Any]]:
         with db.connect(self.path, readonly=self.readonly) as conn:

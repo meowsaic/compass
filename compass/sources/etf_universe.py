@@ -21,6 +21,8 @@ from compass.storage.repositories import Store
 SHARE_COLUMNS = ["date", "code", "market", "name", "shares"]
 TRACKING_URL = "https://fundf10.eastmoney.com/jbgk_{code}.html"
 CHECKPOINT = "etf_universe_checkpoint"
+# 单只标的掉队时最多自动回补的日历天数；更长的历史空档需要显式全量刷新。
+MAX_GAP_DAYS = 20
 
 
 def _cfg(config: Config) -> dict[str, Any]:
@@ -202,6 +204,40 @@ def _save_checkpoint(store: Store, market: str, date: pd.Timestamp) -> None:
     store.market.upsert_series(CHECKPOINT, market, frame, ["done"], name="抓取进度")
 
 
+def _have_dates(cached: pd.DataFrame, codes: set[str]) -> dict[str, set[pd.Timestamp]]:
+    """从份额长表提取每个标的已有日期集合，用于按标的查缺口。"""
+    if cached.empty:
+        return {}
+    out: dict[str, set[pd.Timestamp]] = {}
+    for ref, sub in cached.groupby("ref"):
+        code = str(ref)
+        if code in codes:
+            out[code] = set(pd.to_datetime(sub["date"]))
+    return out
+
+
+def _gap_days(
+    calendar: pd.DatetimeIndex,
+    have_by_code: dict[str, set[pd.Timestamp]],
+    watermark: pd.Timestamp,
+    start: pd.Timestamp,
+    today: pd.Timestamp,
+) -> set[pd.Timestamp]:
+    """最近窗口内单只标的缺失的交易日；长期停更的标的不参与自动回补。"""
+    window_start = max(start, watermark - pd.Timedelta(days=MAX_GAP_DAYS))
+    expected = [d for d in calendar if window_start <= d <= min(today, watermark)]
+    active = {
+        code: dates for code, dates in have_by_code.items()
+        if dates and max(dates) >= window_start
+    }
+    gaps: set[pd.Timestamp] = set()
+    for dates in active.values():
+        # 标的首次出现之前的日期不是缺口（新上市 ETF 不该被当成缺数据）。
+        first = min(dates)
+        gaps.update(d for d in expected if d >= first and d not in dates)
+    return gaps
+
+
 def fetch_shares(store: Store, config: Config, *, force: bool = False) -> dict[str, Any]:
     """增量抓取全市场 ETF 份额，只落地配置指数命中的代码。"""
     cfg = _cfg(config)
@@ -212,12 +248,30 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> dict[s
         raise RuntimeError("[全市场ETF] 缺少交易日历，请先刷新国家队价格")
     calendar = pd.DatetimeIndex(prices.index)
 
+    catalog = match_indexes(store.market.load_etf_catalog(), config)
+    mapped = catalog[catalog["index"] != ""]
+    codes = set(mapped["code"])
+    if not codes:
+        log("[全市场ETF] 尚无指数映射，跳过份额抓取；请先补跟踪标的")
+        return {"rows": 0, "codes": 0, "failed": []}
+    index_of = dict(zip(mapped["code"], mapped["index"], strict=False))
+    name_of = dict(zip(mapped["code"], mapped["name"], strict=False))
+    market_of = dict(zip(mapped["code"], mapped["market"], strict=False))
+    # 按标的检查缺口：市场级 checkpoint 已经推进时，单只 ETF 掉队的那几天
+    # 仍然要重新抓，否则它的份额会永久停在旧日期。
+    cached = pd.DataFrame() if force else store.market.load_series("etf_universe_shares")
+
     frames: list[pd.DataFrame] = []
     failed: list[str] = []
 
     sh_done = None if force else _checkpoint(store, "sh")
     sh_last = sh_done or (start - pd.Timedelta(days=1))
     todo = [d for d in calendar if start <= d <= today and d > sh_last]
+    sh_have = _have_dates(cached, {c for c in codes if market_of.get(c) == "sh"})
+    gap_days = _gap_days(calendar, sh_have, sh_last, start, today)
+    if gap_days:
+        log(f"[全市场ETF] 沪市 {len(gap_days)} 个交易日存在单只 ETF 缺口，重新回补")
+        todo = sorted(set(todo) | gap_days)
     log(f"[全市场ETF] 沪市待补 {len(todo)} 个交易日")
     sh_progress = sh_last
     for i, day in enumerate(todo, 1):
@@ -230,7 +284,7 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> dict[s
             # 只有拿到真实披露才推进进度：盘前/非交易日返回空表必须留待下次重试。
             if not frame.empty:
                 frames.append(frame)
-                sh_progress = day
+                sh_progress = max(sh_progress, day)
         if i % 50 == 0:
             log(f"[全市场ETF] 沪市份额进度 {i}/{len(todo)}")
         time.sleep(0.03)
@@ -238,8 +292,13 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> dict[s
         _save_checkpoint(store, "sh", sh_progress)
 
     sz_done = None if force else _checkpoint(store, "sz")
-    sz_first = max(start, (sz_done or (start - pd.Timedelta(days=1))) + pd.Timedelta(days=1))
+    sz_last = sz_done or (start - pd.Timedelta(days=1))
+    sz_have = _have_dates(cached, {c for c in codes if market_of.get(c) == "sz"})
+    sz_gaps = _gap_days(calendar, sz_have, sz_last, start, today)
+    sz_first = max(start, (min(sz_gaps) if sz_gaps else sz_last) + pd.Timedelta(days=1))
     if sz_first <= today:
+        if sz_gaps:
+            log(f"[全市场ETF] 深市 {len(sz_gaps)} 个交易日存在单只 ETF 缺口，从 {sz_first.date()} 重新回补")
         for period in pd.period_range(sz_first.to_period("M"), today.to_period("M"), freq="M"):
             seg_start = max(sz_first, period.start_time)
             seg_end = min(today, period.end_time)
@@ -263,20 +322,11 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> dict[s
     all_shares["shares"] = pd.to_numeric(all_shares["shares"], errors="coerce")
     all_shares = all_shares.dropna(subset=["date", "shares"])
 
-    catalog = match_indexes(store.market.load_etf_catalog(), config)
-    mapped = catalog[catalog["index"] != ""]
-    codes = set(mapped["code"])
-    if not codes:
-        log("[全市场ETF] 尚无指数映射，跳过份额落地；请先补跟踪标的")
-        return {"rows": 0, "codes": 0, "failed": failed}
     hit = all_shares[all_shares["code"].isin(codes)].drop_duplicates(["code", "date"], keep="last")
     store.market.register_dataset(
         "etf_universe_shares", "全市场同指数ETF份额", "input", provider="沪深交易所", frequency="daily"
     )
     total = 0
-    index_of = dict(zip(mapped["code"], mapped["index"], strict=False))
-    name_of = dict(zip(mapped["code"], mapped["name"], strict=False))
-    market_of = dict(zip(mapped["code"], mapped["market"], strict=False))
     for code, sub in hit.groupby("code"):
         total += store.market.upsert_series(
             "etf_universe_shares",
@@ -298,10 +348,18 @@ def fetch_latest_prices(store: Store, config: Config) -> dict[str, Any]:
     mapped = catalog[catalog["index"] != ""]
     if mapped.empty:
         return {"rows": 0, "failed": []}
-    shares_latest = store.market.latest_date("etf_universe_shares")
-    prices_latest = store.market.latest_date("etf_universe_prices")
-    if shares_latest and prices_latest and prices_latest >= shares_latest:
-        log("[全市场ETF] 最新价已覆盖最新份额日，跳过")
+    # 按标的比较价格与份额日期：数据集级“最新价 >= 最新份额日”会掩盖单只 ETF 缺价。
+    shares_last = store.market.latest_dates("etf_universe_shares")
+    prices_last = store.market.latest_dates("etf_universe_prices")
+    pending = []
+    for _, item in mapped.iterrows():
+        code = str(item["code"])
+        share_date = shares_last.get(code)
+        price_date = prices_last.get(code)
+        if price_date is None or (share_date is not None and price_date < share_date):
+            pending.append(item)
+    if not pending:
+        log("[全市场ETF] 最新价已覆盖各自份额日，跳过")
         return {"rows": 0, "failed": []}
 
     store.market.register_dataset(
@@ -309,11 +367,12 @@ def fetch_latest_prices(store: Store, config: Config) -> dict[str, Any]:
     )
     rows = 0
     failed: list[str] = []
-    for _, item in mapped.iterrows():
+    for item in pending:
         code, market = str(item["code"]), str(item["market"])
         try:
             raw = ak.fund_etf_hist_sina(symbol=f"{market}{code}")
             if raw is None or raw.empty:
+                failed.append(f"{code}(空结果)")
                 continue
             raw = raw.copy()
             raw["date"] = pd.to_datetime(raw["date"], errors="coerce")

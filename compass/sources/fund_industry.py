@@ -289,11 +289,6 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
     stored_latest = store.market.latest_date(FULL_DATASET)
     target = probed if probed and (stored_latest is None or probed > stored_latest) else None
     todo = [str(c) for c in pool["code"]] if force else store.market.pending_codes(FULL_DATASET, target)
-    # 已确认没有任何报告期数据的基金（新基金未建仓、已清盘）永久移出待抓，
-    # 否则它们每轮都会进入清单、被当成抓取失败，把健康度长期标成“不完整”。
-    no_data = store.market.confirmed_skipped_refs(FULL_DATASET, "no-data", 2)
-    if no_data:
-        todo = [c for c in todo if c not in no_data]
     cap = None if full else max(1, int(cfg.get("max_fetch", 600)))
     batch = todo if cap is None else todo[:cap]
     out["counts"].update(
@@ -324,8 +319,8 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
 
     pending: dict[str, dict[str, pd.DataFrame]] = {}
     failed: list[str] = []
-    skipped: list[str] = []
     written = 0
+    failed_before = store.market.latest_failed_refs(FULL_DATASET)
 
     def flush() -> None:
         nonlocal written
@@ -350,10 +345,10 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
                 failed.append(code)
             else:
                 if not sections:
-                    # 页面没有任何报告期：新基金尚未建仓或已清盘，抓多少次都是空，
-                    # 与限流导致的空页不同（后者会在 _fetch_sections 抛异常）。
-                    store.market.log_fetch(FULL_DATASET, code, "skipped", "no-data")
-                    skipped.append(code)
+                    # 空页/空解析可能是限流或页面结构回归，也可能是新基金尚未建仓；
+                    # 统一记为失败并按“最久未尝试”重新排队，不再永久跳过。
+                    store.market.log_fetch(FULL_DATASET, code, "failed", "empty-page")
+                    failed.append(code)
                 else:
                     frames = _series(sections, mapping, top_periods)
                     if not frames:
@@ -363,22 +358,26 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
             if len(pending) >= CHUNK:
                 flush()
             if done % 300 == 0:
-                log(f"[行业配置] 进度 {done}/{len(batch)}，失败 {len(failed)}，无数据 {len(skipped)}")
+                log(f"[行业配置] 进度 {done}/{len(batch)}，失败 {len(failed)}")
     flush()
+
+    failed_set = set(failed)
+    for code in batch:
+        if code not in failed_set and code in failed_before:
+            store.market.log_fetch(FULL_DATASET, code, "ok", "recovered")
 
     out["counts"].update(
         {
-            "fetched": len(batch) - len(failed) - len(skipped),
+            "fetched": len(batch) - len(failed),
             "rows": written,
             "failed_count": len(failed),
             "failed_sample": failed[:10],
-            "skipped_count": len(skipped),
             "latest_period": store.market.latest_date(FULL_DATASET),
         }
     )
-    effective = len(batch) - len(skipped)
-    if effective and len(failed) / effective > FAIL_RATIO_LIMIT:
-        out["failed"]["fetch"] = f"{len(failed)}/{len(batch)} 只抓取失败，行业聚合不完整"
+    if batch and len(failed) / len(batch) > FAIL_RATIO_LIMIT:
+        # 空页也算失败：整批空页时不能再以“都跳过了”为由报成功。
+        out["failed"]["fetch"] = f"{len(failed)}/{len(batch)} 只抓取失败或空页，行业聚合不完整"
     # 聚合层永久保留，历史分位不随明细裁剪而漂移。
     aggregated = _write_aggregates(store, config)
     if aggregated:
