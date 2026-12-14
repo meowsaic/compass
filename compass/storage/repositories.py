@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
@@ -71,6 +72,88 @@ class MarketStore:
                 (key, title, kind, provider, source, endpoint, frequency, notes, now_str()),
             )
 
+    def _series_rows(
+        self,
+        dataset: str,
+        ref: str,
+        df: pd.DataFrame,
+        fields: list[str],
+    ) -> list[tuple[str, str, str, str, float]]:
+        """把 DataFrame 展开为观测行；无有效日期或数值时返回空列表。"""
+        if df is None or df.empty:
+            return []
+        frame = df.copy()
+        if "date" in frame.columns:
+            dates = pd.to_datetime(frame["date"], errors="coerce")
+        else:
+            dates = pd.to_datetime(frame.index, errors="coerce")
+            frame = frame.reset_index(drop=True)
+        frame = frame.assign(_date=dates)
+        frame = frame.dropna(subset=["_date"])
+        if frame.empty:
+            return []
+
+        rows: list[tuple[str, str, str, str, float]] = []
+        for field in fields:
+            if field not in frame.columns:
+                continue
+            values = pd.to_numeric(frame[field], errors="coerce")
+            for date, value in zip(frame["_date"], values, strict=False):
+                if pd.isna(value):
+                    continue
+                rows.append((dataset, ref, date.strftime("%Y-%m-%d"), field, float(value)))
+        return rows
+
+    def _write_series(
+        self,
+        conn: sqlite3.Connection,
+        dataset: str,
+        ref: str,
+        rows: list[tuple[str, str, str, str, float]],
+        fields: list[str],
+        *,
+        name: str,
+        unit: str,
+        meta: dict[str, Any] | None,
+    ) -> int:
+        """在调用方开启的事务内写观测与派生统计；不自行提交。"""
+        conn.execute(
+            "INSERT OR IGNORE INTO datasets(key,title,kind,updated_at) VALUES(?,?,?,?)",
+            (dataset, dataset, "input", now_str()),
+        )
+        conn.executemany(
+            """
+            INSERT INTO observations(dataset,ref,date,field,value) VALUES(?,?,?,?,?)
+            ON CONFLICT(dataset,ref,date,field) DO UPDATE SET value=excluded.value
+            """,
+            rows,
+        )
+        attrs = json.dumps(clean_json(meta or {}), ensure_ascii=False)
+        for field in fields:
+            stat = conn.execute(
+                """
+                SELECT MIN(date), MAX(date), COUNT(*)
+                FROM observations WHERE dataset=? AND ref=? AND field=?
+                """,
+                (dataset, ref, field),
+            ).fetchone()
+            conn.execute(
+                """
+                INSERT INTO series_meta(dataset,ref,field,name,unit,attrs,first_date,last_date,row_count,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(dataset,ref,field) DO UPDATE SET
+                  name=excluded.name, unit=excluded.unit, attrs=excluded.attrs,
+                  first_date=excluded.first_date, last_date=excluded.last_date,
+                  row_count=excluded.row_count, updated_at=excluded.updated_at
+                """,
+                (dataset, ref, field, name, unit, attrs, stat[0], stat[1], stat[2], now_str()),
+            )
+        conn.execute(
+            "UPDATE datasets SET updated_at=? WHERE key=?",
+            (now_str(), dataset),
+        )
+        return len(rows)
+
     def upsert_series(
         self,
         dataset: str,
@@ -82,68 +165,13 @@ class MarketStore:
         unit: str = "",
         meta: dict[str, Any] | None = None,
     ) -> int:
-        if df is None or df.empty:
-            return 0
-        frame = df.copy()
-        if "date" in frame.columns:
-            dates = pd.to_datetime(frame["date"], errors="coerce")
-        else:
-            dates = pd.to_datetime(frame.index, errors="coerce")
-            frame = frame.reset_index(drop=True)
-        frame = frame.assign(_date=dates)
-        frame = frame.dropna(subset=["_date"])
-        if frame.empty:
-            return 0
-
-        rows: list[tuple[str, str, str, str, float]] = []
-        for field in fields:
-            if field not in frame.columns:
-                continue
-            values = pd.to_numeric(frame[field], errors="coerce")
-            for date, value in zip(frame["_date"], values, strict=False):
-                if pd.isna(value):
-                    continue
-                rows.append((dataset, ref, date.strftime("%Y-%m-%d"), field, float(value)))
+        rows = self._series_rows(dataset, ref, df, fields)
         if not rows:
             return 0
-
         with db.transaction(self.path) as conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO datasets(key,title,kind,updated_at) VALUES(?,?,?,?)",
-                (dataset, dataset, "input", now_str()),
+            return self._write_series(
+                conn, dataset, ref, rows, fields, name=name, unit=unit, meta=meta
             )
-            conn.executemany(
-                """
-                INSERT INTO observations(dataset,ref,date,field,value) VALUES(?,?,?,?,?)
-                ON CONFLICT(dataset,ref,date,field) DO UPDATE SET value=excluded.value
-                """,
-                rows,
-            )
-            attrs = json.dumps(clean_json(meta or {}), ensure_ascii=False)
-            for field in fields:
-                stat = conn.execute(
-                    """
-                    SELECT MIN(date), MAX(date), COUNT(*)
-                    FROM observations WHERE dataset=? AND ref=? AND field=?
-                    """,
-                    (dataset, ref, field),
-                ).fetchone()
-                conn.execute(
-                    """
-                    INSERT INTO series_meta(dataset,ref,field,name,unit,attrs,first_date,last_date,row_count,updated_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(dataset,ref,field) DO UPDATE SET
-                      name=excluded.name, unit=excluded.unit, attrs=excluded.attrs,
-                      first_date=excluded.first_date, last_date=excluded.last_date,
-                      row_count=excluded.row_count, updated_at=excluded.updated_at
-                    """,
-                    (dataset, ref, field, name, unit, attrs, stat[0], stat[1], stat[2], now_str()),
-                )
-            conn.execute(
-                "UPDATE datasets SET updated_at=? WHERE key=?",
-                (now_str(), dataset),
-            )
-        return len(rows)
 
     def replace_series(
         self,
@@ -156,16 +184,20 @@ class MarketStore:
         unit: str = "",
         meta: dict[str, Any] | None = None,
     ) -> int:
-        """重算派生序列：先清空同一 dataset/ref 的旧观测，再写入新口径。
+        """重算派生序列：清空旧观测与写入新口径在同一事务内完成。
 
         仅用于可再生的派生数据（如 ERP 历史）。原始观测不得调用本方法。
+        删除与写入必须原子：否则中途失败会留下空表，把旧口径也一起丢掉。
         """
-        if df is None or df.empty:
+        rows = self._series_rows(dataset, ref, df, fields)
+        if not rows:
             return 0
         with db.transaction(self.path) as conn:
             conn.execute("DELETE FROM observations WHERE dataset=? AND ref=?", (dataset, ref))
             conn.execute("DELETE FROM series_meta WHERE dataset=? AND ref=?", (dataset, ref))
-        return self.upsert_series(dataset, ref, df, fields, name=name, unit=unit, meta=meta)
+            return self._write_series(
+                conn, dataset, ref, rows, fields, name=name, unit=unit, meta=meta
+            )
 
     def load_series(
         self,

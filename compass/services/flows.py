@@ -366,15 +366,30 @@ def _universe_view(store: Store, config: Config) -> dict[str, Any]:
     if active.empty or shares.empty:
         return base
     prices = store.market.load_wide("etf_universe_prices", "close")
+    latest_date = shares.index.max()
+    base["as_of"] = str(latest_date.date())
+    # 市值与当日净申购共用同一个新鲜度窗口：停在旧日期的价格既不能乘最新份额算市值，
+    # 也不能用来给当日份额变化计价。
+    fresh_before = latest_date - pd.Timedelta(days=7)
     latest_prices = prices.ffill().iloc[-1] if not prices.empty else pd.Series(dtype=float)
     # 市值必须用当期价格：停在旧日期的价格乘最新份额是伪造当前规模，不能计入。
     price_last = (
-        {str(c): prices[c].dropna().index.max() for c in prices.columns if prices[c].notna().any()}
+        {
+            str(c): pd.Timestamp(prices[c].dropna().index.max())
+            for c in prices.columns
+            if prices[c].notna().any()
+        }
         if not prices.empty
         else {}
     )
-    latest_date = shares.index.max()
-    base["as_of"] = str(latest_date.date())
+    # 当日净申购只接受窗口内的价格；无界 ffill 会把几十天前的价格当成今日价格。
+    today_prices = latest_prices.loc[
+        [
+            c
+            for c in latest_prices.index
+            if str(c) in price_last and price_last[str(c)] >= fresh_before
+        ]
+    ]
 
     cfg = (config.flows.get("national_team") or {})
     pool = {str(e["code"]): str(e.get("group") or "") for e in (cfg.get("etfs") or [])}
@@ -409,7 +424,7 @@ def _universe_view(store: Store, config: Config) -> dict[str, Any]:
             s = sub[code].dropna()
             if len(s) < 2 or pd.Timestamp(s.index[-1]) != latest_date:
                 continue
-            price = latest_prices.get(code)
+            price = today_prices.get(code)
             if price is None or pd.isna(price):
                 continue
             amount += float(s.iloc[-1] - s.iloc[-2]) * float(price)
@@ -418,7 +433,6 @@ def _universe_view(store: Store, config: Config) -> dict[str, Any]:
         row["priced_count"] = priced
         row["missing_price_count"] = len([c for c in codes if c not in latest_prices.index or pd.isna(latest_prices.get(c))])
         # 全市场口径市值同样不能拿“已计价部分”冒充总量：缺价、价格陈旧或成员无份额时置空。
-        fresh_before = latest_date - pd.Timedelta(days=7)
         value_codes = [
             c for c in codes
             if c in known.index and c in price_last and pd.Timestamp(price_last[c]) >= fresh_before
