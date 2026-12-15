@@ -622,8 +622,13 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--json", action="store_true")
     q.set_defaults(func=cmd_data)
     q = dsub.add_parser("prune-runs", help="清理 artifact_runs 历史，每个产物名保留最近 N 条")
-    q.add_argument("--keep", type=int, default=None, help="保留条数（默认取 config.retention）")
-    q.add_argument("--dry-run", action="store_true")
+    q.add_argument(
+        "--keep",
+        type=int,
+        default=None,
+        help="保留条数；未传且配置未设置 retention.artifact_runs_per_name 时必填",
+    )
+    q.add_argument("--dry-run", action="store_true", help="只统计将删除的条数，不删除历史行")
     q.add_argument("--json", action="store_true")
     q.set_defaults(func=cmd_data)
     q = dsub.add_parser("backup")
