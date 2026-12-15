@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 from compass.config import load_config, policy_fingerprint
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,9 +115,13 @@ def test_policy_fingerprint_is_stable_and_sensitive() -> None:
 
 
 def test_frozen_policy_evidence_matches_current_config() -> None:
-    evidence = ROOT / ".trae" / "specs" / "v6-web-architecture" / "evidence" / "baseline" / "policy-config.json"
+    evidence = ROOT / "归档" / "基线证据" / "policy-config.json"
     if not evidence.exists():
-        return
+        pytest.skip(
+            f"缺少冻结基线证据：{evidence}；请把 v5 基线的 backtest.json 与 "
+            "policy-config.json 放入 归档/基线证据/（该目录可提交），"
+            "没有它无法核对冻结策略指纹"
+        )
     frozen = json.loads(evidence.read_text(encoding="utf-8"))
     keys = ("rules", "buckets", "instruments", "engine", "industry_meta")
     canonical = json.dumps({k: frozen.get(k) for k in keys}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()

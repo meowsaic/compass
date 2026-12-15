@@ -106,6 +106,11 @@ def write_comparison(result: dict[str, Any], out_dir: Path) -> list[Path]:
 
 
 def main(store: Store, config, old_path: Path, out_dir: Path) -> dict[str, Any]:
+    if not old_path.is_file():
+        raise ValueError(
+            f"找不到冻结基线文件：{old_path}；请用 --old 指定 v5 的 backtest.json"
+            "（同目录的 policy-config.json 可选，用于间接校验策略指纹）"
+        )
     old = json.loads(old_path.read_text(encoding="utf-8"))
     new = store.artifacts.get("backtest")
     if not new:

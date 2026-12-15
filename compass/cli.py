@@ -533,7 +533,13 @@ def cmd_validation(args: argparse.Namespace) -> None:
 def cmd_baseline_compare(args: argparse.Namespace) -> None:
     from compass.services.baseline_compare import main as compare
 
-    result = compare(_store(args), _config(args), Path(args.old), Path(args.out))
+    old = Path(args.old)
+    if not old.is_file():
+        raise ValueError(
+            f"找不到冻结基线文件：{old}；请用 --old 指定 v5 的 backtest.json"
+            "（同目录的 policy-config.json 可选，用于间接校验策略指纹）"
+        )
+    result = compare(_store(args), _config(args), old, Path(args.out))
     print(json.dumps({k: v for k, v in result.items() if k != "changed_months"}, ensure_ascii=False, indent=2, default=str))
 
 
@@ -671,8 +677,12 @@ def build_parser() -> argparse.ArgumentParser:
     q.set_defaults(func=cmd_data)
 
     p = sub.add_parser("baseline-compare", help="逐期比较冻结 v5 与当前回测")
-    p.add_argument("--old", default=".trae/specs/v6-web-architecture/evidence/baseline/backtest.json")
-    p.add_argument("--out", default=".trae/specs/v6-web-architecture/evidence")
+    p.add_argument(
+        "--old",
+        required=True,
+        help="冻结基线 backtest.json 路径（同目录可放 policy-config.json 作为指纹基准）",
+    )
+    p.add_argument("--out", default="报告/基线对照", help="对照输出目录（默认 报告/基线对照）")
     p.set_defaults(func=cmd_baseline_compare)
 
     p = sub.add_parser("research", help="受控研究实验（不修改正式配置）")

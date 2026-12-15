@@ -24,6 +24,26 @@ def test_parser_has_core_commands() -> None:
     assert {"web", "update", "all", "check", "backtest", "portfolio", "data", "validation", "docs"} <= commands
 
 
+def test_baseline_compare_requires_explicit_existing_baseline(tmp_path, capsys) -> None:
+    """不再默认读取 gitignored 的 .trae/；缺参数或缺文件都要给出可读错误。"""
+    from compass.cli import build_parser, main
+
+    args = build_parser().parse_args(["baseline-compare", "--old", "baseline.json"])
+    assert args.out == "报告/基线对照"
+
+    with pytest.raises(SystemExit) as required:
+        main(["baseline-compare"])
+    assert required.value.code == 2
+
+    db = tmp_path / "baseline-compare.db"
+    with pytest.raises(SystemExit) as missing:
+        main(["--db", str(db), "baseline-compare", "--old", str(tmp_path / "absent.json")])
+    assert missing.value.code == 1
+    assert "找不到冻结基线文件" in capsys.readouterr().err
+    # 校验发生在建库之前，不能因为参数错误顺手创建空库。
+    assert not db.exists()
+
+
 def test_backtest_command_calls_publish_backtest_once(monkeypatch, tmp_path) -> None:
     """CLI 只做接线：调用 services 一次，并把 payload 的 end/choice 原样透传。"""
     import compass.services.backtest as backtest_service
