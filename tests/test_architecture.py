@@ -75,6 +75,23 @@ def test_engine_does_not_depend_on_services() -> None:
     assert violations == []
 
 
+def test_engine_does_not_depend_on_render() -> None:
+    # 计算层不生成 HTML/产物；渲染与落盘由 services 编排，保证 engine 可纯测试。
+    violations = []
+    for path in (ROOT / "compass" / "engine").glob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module]
+            for name in names:
+                if name == "compass.render" or name.startswith("compass.render."):
+                    violations.append(f"{path.name}:{node.lineno}: {name}")
+    assert violations == []
+
+
 def test_policy_fingerprint_is_stable_and_sensitive() -> None:
     config = load_config()
     assert policy_fingerprint(config.raw) == "bb52e983f96639b7dc650aaf0dcc7c1cde66650b8344173896ea74536fc477d3"

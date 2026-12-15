@@ -1,8 +1,7 @@
 """回测引擎：权重序列、调仓频率、费用与组合运行。"""
 from __future__ import annotations
 
-import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -33,6 +32,15 @@ START = "2011-03-31"
 DESIGN_END = pd.Timestamp("2018-12-31")
 VALID_START = pd.Timestamp("2019-01-01")
 FEE_RATES = {"overseas": 0.008, "spx": 0.008, "gold": 0.005, "defensive": 0.002}
+
+
+@dataclass(frozen=True)
+class BacktestRun:
+    """一次回测的纯计算结果：payload 可直接落盘，result/stats 供渲染报告。"""
+
+    payload: dict[str, Any]
+    result: dict[str, Any]
+    stats: dict[str, Any]
 
 
 def drift_weights(current: dict[str, float], asset_returns: dict[str, float]) -> dict[str, float]:
@@ -395,11 +403,8 @@ def run_backtest(config: dict, panels: Panels) -> dict[str, Any]:
         "years": years,
     }
 
-def main(store=None, config_obj=None) -> dict[str, Any]:
-    from compass.render.backtest_report import generate_report
-    from compass.storage.repositories import Store
-
-    store = store or Store()
+def build_backtest_payload(store, config_obj) -> BacktestRun:
+    """只计算回测 payload 与报告数据；落盘与 HTML 渲染由 services 负责。"""
     cfg = config_obj or load_config()
     config = cfg.raw
     eng = config.get("engine") or {}
@@ -568,32 +573,4 @@ def main(store=None, config_obj=None) -> dict[str, Any]:
     )
     if weekly:
         payload["weekly"] = weekly
-    store.artifacts.put(
-        "backtest", payload, config_version=cfg.version, data_as_of=payload["data_as_of"],
-        config_hash=payload["config_hash"], engine_version=payload["engine_version"],
-    )
-
-    path = generate_report(result, stats)
-
-    _log("\n全样本（净费后）：")
-    for name in df.columns:
-        m = full[name]
-        _log(f"  {name}: 年化 {m['cagr']*100:.2f}% | 回撤 {m['max_drawdown']*100:.2f}% | Sharpe {m['sharpe']:.2f} | Calmar {m['calmar']:.2f}")
-    _log("\n验证期（净费后）：")
-    for name in df.columns:
-        m = valid[name]
-        _log(f"  {name}: 年化 {m['cagr']*100:.2f}% | 回撤 {m['max_drawdown']*100:.2f}% | Sharpe {m['sharpe']:.2f} | Calmar {m['calmar']:.2f}")
-    _log(f"\n最终选择：{choice}（ERP 只调总仓位，桶权重和桶内权重固定）")
-    _log("\n调仓频率（2011-07 起）：")
-    for label, m in freq_stats.items():
-        _log(f"  {label}: 年化 {m['cagr']*100:.2f}% | 回撤 {m['max_drawdown']*100:.2f}% | Sharpe {m['sharpe']:.2f} | 年化换手 {m['annual_turnover']*100:.1f}%")
-    _log(f"\n回测报告：{path}")
-    return payload
-
-
-if __name__ == "__main__":
-    try:
-        sys.stdout.reconfigure(encoding="utf-8")
-    except Exception:
-        pass
-    main()
+    return BacktestRun(payload=payload, result=result, stats=stats)

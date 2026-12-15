@@ -149,10 +149,10 @@ def cmd_check(args: argparse.Namespace) -> None:
 
 
 def cmd_backtest(args: argparse.Namespace) -> None:
-    from compass.engine.backtest import main as run_backtest
+    from compass.services.backtest import publish_backtest
 
     config = _config(args)
-    run_backtest(_store(args, keep_runs=config.artifact_runs_keep), config)
+    publish_backtest(_store(args, keep_runs=config.artifact_runs_keep), config)
 
 
 def cmd_research(args: argparse.Namespace) -> None:

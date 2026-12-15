@@ -270,8 +270,9 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
     @app.post("/api/tasks/backtest")
     def run_backtest():
         def job(log):
-            from compass.engine.backtest import main
-            payload = main(context.store, context.config)
+            from compass.services.backtest import publish_backtest
+
+            payload = publish_backtest(context.store, context.config)
             return {"end": payload.get("end"), "choice": payload.get("choice")}
         return submit("backtest", job)
 
