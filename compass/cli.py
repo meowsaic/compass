@@ -83,7 +83,7 @@ def cmd_update(args: argparse.Namespace) -> None:
     if getattr(args, "refresh_quotes", False):
         from compass.sources.quotes import refresh_portfolio_quotes
 
-        n = refresh_portfolio_quotes(store, config)
+        n = refresh_portfolio_quotes(store)
         log(f"[行情] 刷新 {n} 只")
     run_update(store, config, fetch=not getattr(args, "no_fetch", False), log=log)
 
@@ -175,7 +175,7 @@ def cmd_research(args: argparse.Namespace) -> None:
     else:
         from compass.research.bvc import run_bvc_research
 
-        payload = run_bvc_research(config, panels, store)
+        payload = run_bvc_research(config, panels)
         log(f"[研究] 已写入 文档/研究/bvc_research.md（{len(payload['variants'])} 个变体）")
 
 
@@ -423,6 +423,24 @@ def cmd_data(args: argparse.Namespace) -> None:
             for name, item in result["names"].items():
                 print(f"- {name}: {item['before']} → {item['after']}")
         return
+    if action == "prune-fetch-log":
+        result = store.market.prune_fetch_log(
+            args.keep,
+            dataset=getattr(args, "dataset", None),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+        if _json_output(args):
+            _print_json(result)
+        else:
+            verb = "将删除" if result["dry_run"] else "已删除"
+            scope = f"数据集 {result['dataset']}" if result["dataset"] else "全部数据集"
+            print(
+                f"{verb} {result['deleted']} 条 fetch_log 历史"
+                f"（{scope}，每个 dataset+ref 保留最近 {result['keep']} 条）"
+            )
+            for name, item in result["datasets"].items():
+                print(f"- {name}: {item['before']} → {item['after']}")
+        return
     if action == "status":
         if _json_output(args):
             _print_json({"datasets": [d.__dict__ for d in store.market.list_datasets()]})
@@ -628,6 +646,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="保留条数；未传且配置未设置 retention.artifact_runs_per_name 时必填",
     )
+    q.add_argument("--dry-run", action="store_true", help="只统计将删除的条数，不删除历史行")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_data)
+    q = dsub.add_parser(
+        "prune-fetch-log",
+        help="清理 fetch_log 历史，每个 dataset+ref 保留最近 N 条",
+    )
+    q.add_argument("--keep", type=int, required=True, help="每个 dataset+ref 保留的条数（≥1）")
+    q.add_argument("--dataset", help="只清理指定数据集")
     q.add_argument("--dry-run", action="store_true", help="只统计将删除的条数，不删除历史行")
     q.add_argument("--json", action="store_true")
     q.set_defaults(func=cmd_data)

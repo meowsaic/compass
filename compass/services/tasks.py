@@ -19,7 +19,6 @@ class TaskManager:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._tasks: dict[str, dict[str, Any]] = {}
-        self._thread: threading.Thread | None = None
 
     def list(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -65,7 +64,6 @@ class TaskManager:
                     self._tasks.pop(old["id"], None)
             thread = threading.Thread(target=self._run, args=(task, fn), name=f"compass-{kind}", daemon=True)
             task["_worker"] = thread
-            self._thread = thread
             thread.start()
             return self._public(task)
 

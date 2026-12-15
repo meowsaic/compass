@@ -41,6 +41,55 @@ def test_zero_row_field_does_not_create_series_meta(store: Store) -> None:
     assert db.verify_database(store.path)["ok"] is True
 
 
+def test_prune_fetch_log_keeps_latest_per_dataset_ref(store: Store) -> None:
+    """按 dataset+ref 保留最新 N 条；只删 fetch_log，不动其他表。"""
+    for i in range(5):
+        store.market.log_fetch("fund_positions", "000001", "ok", f"row-{i}")
+    for i in range(3):
+        store.market.log_fetch("fund_positions", "000002", "ok", f"row-{i}")
+    for i in range(2):
+        store.market.log_fetch("cs_index", "", "ok", f"row-{i}")
+    store.market.upsert_series(
+        "demo", "X", pd.DataFrame({"date": ["2026-01-01"], "close": [1.0]}), ["close"]
+    )
+    store.artifacts.put("analysis", {"n": 1}, config_version="1", data_as_of=None)
+
+    dry = store.market.prune_fetch_log(2, dry_run=True)
+    assert dry["deleted"] == 4
+    assert dry["datasets"]["fund_positions"] == {"before": 8, "after": 4, "deleted": 4}
+    assert dry["datasets"]["cs_index"] == {"before": 2, "after": 2, "deleted": 0}
+    assert len(store.market.fetch_log(100)) == 10
+
+    result = store.market.prune_fetch_log(2)
+    assert result["deleted"] == 4
+    assert result["datasets"]["fund_positions"] == {"before": 8, "after": 4, "deleted": 4}
+    remaining = store.market.fetch_log(100)
+    assert len(remaining) == 6
+    assert [
+        row["message"]
+        for row in remaining
+        if row["dataset"] == "fund_positions" and row["ref"] == "000001"
+    ] == ["row-4", "row-3"]
+    # 其他表不受影响。
+    assert store.market.latest_date("demo", "X") == "2026-01-01"
+    assert store.artifacts.get("analysis") == {"n": 1}
+
+
+def test_prune_fetch_log_dataset_filter_and_keep_validation(store: Store) -> None:
+    for i in range(3):
+        store.market.log_fetch("fund_positions", "000001", "ok", f"fp-{i}")
+    for i in range(3):
+        store.market.log_fetch("cs_index", "", "ok", f"cs-{i}")
+
+    result = store.market.prune_fetch_log(1, dataset="cs_index")
+    assert result["dataset"] == "cs_index"
+    assert result["datasets"] == {"cs_index": {"before": 3, "after": 1, "deleted": 2}}
+    assert len(store.market.fetch_log(100)) == 4
+
+    with pytest.raises(ValueError, match="≥ 1"):
+        store.market.prune_fetch_log(0)
+
+
 def test_replace_series_drops_old_rows_on_success(store: Store) -> None:
     store.market.upsert_series(
         "erp_history", "", pd.DataFrame({"date": ["2026-11-01", "2026-12-01"], "erp": [4.0, 5.0]}), ["erp"]

@@ -43,6 +43,12 @@ th{color:#6b6357;font-size:11px;background:#f7f2e8}
 @media(max-width:800px){.kpis{grid-template-columns:repeat(2,1fr)}}
 """
 
+# 长周期/压力测试报告共用的补充样式；三份报告不再各写一份。
+REPORT_CSS = CSS + """
+.lead{font-size:14px;color:#4b453d}
+.small{font-size:11px;color:#726c62}
+"""
+
 
 def svg_lines(series: dict[str, pd.Series], height=340, width=960) -> str:
     if not series:

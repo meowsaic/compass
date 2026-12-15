@@ -142,7 +142,7 @@ def core_steps(store: Store, config: Config, *, force: bool = False) -> list[Ref
     for asset in LONG_ASSETS:
         steps.append(RefreshStep(asset, lambda d=asset: long_history.refresh_asset(store, d)))
     steps.append(RefreshStep("etf_quotes", lambda: refresh_etf_quotes(store, config)))
-    steps.append(RefreshStep("portfolio_quotes", lambda: refresh_portfolio_quotes(store, config)))
+    steps.append(RefreshStep("portfolio_quotes", lambda: refresh_portfolio_quotes(store)))
     steps.extend(flows_steps(store, config, force=force, include_sw_benchmark=False))
     return steps
 

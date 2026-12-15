@@ -55,7 +55,7 @@ def _to_quote(key: str, q: dict) -> Quote:
     )
 
 
-def refresh_portfolio_quotes(store: Store, config: Config) -> int:
+def refresh_portfolio_quotes(store: Store) -> int:
     rows = store.portfolio.transactions()
     if not rows:
         return 0
@@ -66,7 +66,7 @@ def refresh_portfolio_quotes(store: Store, config: Config) -> int:
     return len(quotes)
 
 
-def refresh_etf_quotes(store: Store, config: Config, *, force: bool = False) -> int:
+def refresh_etf_quotes(store: Store, config: Config) -> int:
     items = [{"code": i.get("code"), "market": i.get("market", "sh")} for i in config.instruments]
     if not items:
         return 0

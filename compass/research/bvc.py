@@ -16,7 +16,6 @@ from compass.engine.backtest import run_weights
 from compass.engine.panels import Panels
 from compass.paths import ROOT
 from compass.research.common import avg_quarterly_turnover, bucket_weights, latest_weights, metric_row
-from compass.storage.repositories import Store
 
 OUT_DIR = ROOT / "文档" / "研究"
 
@@ -68,7 +67,7 @@ def _variant_configs(config: dict[str, Any]) -> dict[str, tuple[str, dict[str, A
     return variants
 
 
-def run_bvc_research(config: Config, panels: Panels, store: Store) -> dict[str, Any]:
+def run_bvc_research(config: Config, panels: Panels) -> dict[str, Any]:
     """运行 BVC 变体，写入 JSON/Markdown，并返回结果字典。"""
     raw = config.raw
     start = str(raw.get("engine", {}).get("start") or "2011-03-31")

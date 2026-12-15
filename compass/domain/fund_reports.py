@@ -33,8 +33,3 @@ def disclosure_deadline(period: date) -> date:
     if (period.month, period.day) == (9, 30):
         return date(period.year, 10, Q3_DEADLINE_DAY)
     return period + timedelta(days=FALLBACK_LAG_DAYS)
-
-
-def is_disclosed(period: date, as_of: date) -> bool:
-    """period 这一期的数据在 as_of 当日是否已到法定披露截止日。"""
-    return disclosure_deadline(period) <= as_of

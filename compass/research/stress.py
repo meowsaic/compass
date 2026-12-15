@@ -31,7 +31,7 @@ from compass.engine import backtest as bt
 from compass.engine.panels import panels_fingerprint
 from compass.logging import log as _log
 from compass.paths import REPORTS
-from compass.render.backtest_report import CSS, svg_drawdown, svg_lines
+from compass.render.backtest_report import REPORT_CSS, svg_drawdown, svg_lines
 from compass.render.html import table
 from compass.research.common import pct, year_map
 from compass.sources.legulegu import load_lg_pe
@@ -251,17 +251,12 @@ def main(store: Store | None = None, config: dict | None = None) -> dict[str, An
         "static_now_metrics": static_now_m,
         "weights": wlog_ext,
     }
-    css = CSS
+    css = REPORT_CSS
     html = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>长周期压力测试 · 个人投资罗盘 v{version}</title>
-<style>{css}
-.lead{{font-size:14px;color:#4b453d}}
-.small{{font-size:11px;color:#726c62}}
-.two{{display:grid;grid-template-columns:1fr 1fr;gap:14px}}
-@media(max-width:900px){{.two{{grid-template-columns:1fr}}}}
-</style></head><body>
+<style>{css}</style></head><body>
 <div class="hero"><div class="hero-inner">
 <div class="eyebrow">LONG-CYCLE STRESS TEST · 2007-{end.year}</div>
 <h1>长周期压力测试</h1>

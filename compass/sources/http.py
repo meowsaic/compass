@@ -91,6 +91,20 @@ def throttle(rate: float) -> None:
         time.sleep(delay)
 
 
+def with_retry(fn, *, attempts: int = 3, base_delay: float = 1.5):
+    """交易所/网页接口偶发超时；同一请求短退避重试，避免单日抖动让整段数据落空。"""
+    last: Exception | None = None
+    for i in range(attempts):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if i < attempts - 1:
+                time.sleep(base_delay * (i + 1))
+    assert last is not None
+    raise last
+
+
 def page_headers(referer: str = "https://fundf10.eastmoney.com/", *, ajax: bool = False) -> dict[str, str]:
     """浏览器页面请求头。
 

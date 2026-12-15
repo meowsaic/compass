@@ -15,7 +15,8 @@ export function formalFiles(): string[] {
     const file = `${formalDb}${suffix}`
     if (existsSync(file)) files.push(file)
   }
-  return files
+  // 全新克隆可能还没有 data/compass.db；不存在就不参与哈希，出现新文件仍会被发现。
+  return files.filter(existsSync)
 }
 
 export const SNAPSHOT_FILE = join(tmpdir(), 'compass-e2e-formal-before.json')

@@ -226,6 +226,45 @@ def test_data_prune_runs_dry_run_never_writes(tmp_path, capsys) -> None:
     assert store.artifacts.get("analysis")["n"] == 4
 
 
+def test_data_prune_fetch_log_dry_run_and_json(tmp_path, capsys) -> None:
+    import json
+
+    from compass.cli import main
+    from compass.storage.repositories import Store
+
+    path = tmp_path / "prune-fetch-log.db"
+    store = Store(path)
+    store.init()
+    for i in range(4):
+        store.market.log_fetch("fund_positions", "000001", "ok", f"row-{i}")
+
+    main(["--db", str(path), "data", "prune-fetch-log", "--keep", "2", "--dry-run", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["keep"] == 2
+    assert payload["dry_run"] is True
+    assert payload["deleted"] == 2
+    assert payload["datasets"]["fund_positions"] == {"before": 4, "after": 2, "deleted": 2}
+    assert len(store.market.fetch_log(10)) == 4
+
+    main(["--db", str(path), "data", "prune-fetch-log", "--keep", "2", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is False
+    assert payload["deleted"] == 2
+    assert len(store.market.fetch_log(10)) == 2
+
+
+def test_data_prune_fetch_log_rejects_keep_below_one(tmp_path, capsys) -> None:
+    from compass.cli import main
+    from compass.storage.repositories import Store
+
+    path = tmp_path / "prune-fetch-log-invalid.db"
+    Store(path).init()
+    with pytest.raises(SystemExit) as info:
+        main(["--db", str(path), "data", "prune-fetch-log", "--keep", "0"])
+    assert info.value.code == 1
+    assert "≥ 1" in capsys.readouterr().err
+
+
 def test_data_prune_runs_uses_config_retention(tmp_path, capsys) -> None:
     """配置了 retention 时，不传 --keep 也按配置裁剪。"""
     import json

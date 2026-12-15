@@ -1,8 +1,15 @@
 import { test, expect } from '@playwright/test'
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const evidence = path.resolve('../.trae/specs/v6-web-architecture/evidence/browser')
+const here = path.dirname(fileURLToPath(import.meta.url))
+const evidence = path.resolve(here, '../test-results/e2e-evidence')
+const formalDb = process.env.COMPASS_E2E_DB
+  ? path.resolve(process.env.COMPASS_E2E_DB)
+  : path.resolve(here, '../../data/compass.db')
+const hasData = fs.existsSync(formalDb)
+const missingData = `缺少 ${formalDb}：E2E 需要本地正式库的只读副本，请先运行 python -m compass update；本次显式 skip`
 fs.mkdirSync(evidence, { recursive: true })
 const errors: string[] = []
 
@@ -11,6 +18,7 @@ test.beforeEach(async ({ page }) => {
 })
 
 test('键盘导航、焦点与图表文本等价信息', async ({ page }) => {
+  test.skip(!hasData, missingData)
   await page.goto('/')
   await expect(page.locator('.eyebrow').filter({ hasText: 'DECISION DESK' })).toBeVisible()
   await page.keyboard.press('5')
@@ -30,6 +38,7 @@ test('键盘导航、焦点与图表文本等价信息', async ({ page }) => {
 })
 
 test('七页渲染、资金趋势、交易闭环与窄屏', async ({ page }) => {
+  test.skip(!hasData, missingData)
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.goto('/')
   await expect(page.locator('.eyebrow').filter({ hasText: 'DECISION DESK' })).toBeVisible({ timeout: 15000 })
@@ -165,6 +174,7 @@ test('七页渲染、资金趋势、交易闭环与窄屏', async ({ page }) => 
 })
 
 test('行业配置图例筛选不被轮询与重绘重置', async ({ page }) => {
+  test.skip(!hasData, missingData)
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.goto('/')
   await page.getByRole('button', { name: /^资金面/ }).first().click()

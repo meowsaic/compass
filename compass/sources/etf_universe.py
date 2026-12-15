@@ -15,7 +15,7 @@ import pandas as pd
 
 from compass.config import Config
 from compass.logging import log
-from compass.sources.http import http_get
+from compass.sources.http import http_get, with_retry
 from compass.storage.repositories import Store
 
 SHARE_COLUMNS = ["date", "code", "market", "name", "shares"]
@@ -31,19 +31,6 @@ def _cfg(config: Config) -> dict[str, Any]:
 
 def _clean_code(series: pd.Series) -> pd.Series:
     return series.astype(str).str.extract(r"(\d{6})", expand=False).fillna("")
-
-
-def _with_retry(fn, *, attempts: int = 3, base_delay: float = 1.5):
-    last: Exception | None = None
-    for i in range(attempts):
-        try:
-            return fn()
-        except Exception as exc:  # noqa: BLE001
-            last = exc
-            if i < attempts - 1:
-                time.sleep(base_delay * (i + 1))
-    assert last is not None
-    raise last
 
 
 def _tracking(code: str) -> str:
@@ -276,7 +263,7 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> dict[s
     sh_progress = sh_last
     for i, day in enumerate(todo, 1):
         try:
-            frame = _with_retry(lambda d=day: _sse_day(d))
+            frame = with_retry(lambda d=day: _sse_day(d))
         except Exception as exc:  # noqa: BLE001
             failed.append(f"sh@{day.date()}({type(exc).__name__})")
             log(f"[全市场ETF] 沪市 {day.date()} 失败：{type(exc).__name__}")
@@ -303,7 +290,7 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> dict[s
             seg_start = max(sz_first, period.start_time)
             seg_end = min(today, period.end_time)
             try:
-                seg = _with_retry(lambda a=seg_start, b=seg_end: _szse_range(a, b))
+                seg = with_retry(lambda a=seg_start, b=seg_end: _szse_range(a, b))
                 if not seg.empty:
                     frames.append(seg)
                     # 进度必须以实际返回的最大日期为准：盘后最新一天可能尚未披露，

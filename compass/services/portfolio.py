@@ -80,4 +80,4 @@ class PortfolioService:
     def refresh_quotes(self) -> int:
         from compass.sources.quotes import refresh_portfolio_quotes
 
-        return refresh_portfolio_quotes(self.store, self.config)
+        return refresh_portfolio_quotes(self.store)

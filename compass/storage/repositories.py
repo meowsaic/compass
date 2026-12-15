@@ -573,15 +573,6 @@ class MarketStore:
             db.rebuild_series_meta(self.path)
         return removed
 
-    def skipped_refs(self, dataset: str, period: str) -> set[str]:
-        """已确认在某个报告期“没有全量数据”的基金，避免回溯每轮重复抓同一批。"""
-        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
-            rows = conn.execute(
-                "SELECT DISTINCT ref FROM fetch_log WHERE dataset=? AND status='skipped' AND message=?",
-                (dataset, str(period)[:10]),
-            ).fetchall()
-        return {str(r["ref"]) for r in rows}
-
     def confirmed_skipped_refs(self, dataset: str, period: str, min_count: int = 2) -> set[str]:
         """连续至少 min_count 次空页才永久跳过，避免把限流空页误判成“无数据”。
 
@@ -722,6 +713,75 @@ class MarketStore:
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def prune_fetch_log(
+        self,
+        keep: int,
+        *,
+        dataset: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """按 dataset+ref 保留最近 keep 条 fetch_log，只删历史行。
+
+        不按数据集整体裁剪：同一数据集的多个标的各自维护最新状态，
+        整体裁剪会让高频标的把其他标的的最新记录挤掉，source_health 失真。
+        ref 为空的数据集级日志本身就是一个分组，等价于按数据集保留。
+        """
+        limit = int(keep)
+        if limit < 1:
+            raise ValueError("fetch_log 保留条数必须 ≥ 1，否则会删掉最新抓取状态")
+        where = " WHERE dataset=?" if dataset else ""
+        args: tuple[Any, ...] = (dataset,) if dataset else ()
+        with read_scope(self.path, readonly=True) as conn:
+            rows = conn.execute(
+                f"SELECT dataset,ref,COUNT(*) AS n FROM fetch_log{where} GROUP BY dataset,ref",
+                args,
+            ).fetchall()
+        groups = [(str(r["dataset"]), str(r["ref"]), int(r["n"])) for r in rows]
+        before: dict[str, int] = {}
+        for name, _ref, count in groups:
+            before[name] = before.get(name, 0) + count
+        if dry_run:
+            deleted_by_dataset: dict[str, int] = {}
+            for name, _ref, count in groups:
+                removed = max(0, count - limit)
+                if removed:
+                    deleted_by_dataset[name] = deleted_by_dataset.get(name, 0) + removed
+        else:
+            deleted_by_dataset = {}
+            if groups:
+                with db.transaction(self.path) as conn:
+                    for name, ref, count in groups:
+                        if count <= limit:
+                            continue
+                        cursor = conn.execute(
+                            """
+                            DELETE FROM fetch_log
+                            WHERE dataset=? AND ref=? AND id NOT IN (
+                              SELECT id FROM fetch_log
+                              WHERE dataset=? AND ref=? ORDER BY id DESC LIMIT ?
+                            )
+                            """,
+                            (name, ref, name, ref, limit),
+                        )
+                        removed = int(cursor.rowcount or 0)
+                        if removed:
+                            deleted_by_dataset[name] = deleted_by_dataset.get(name, 0) + removed
+        detail = {
+            name: {
+                "before": total,
+                "after": total - deleted_by_dataset.get(name, 0),
+                "deleted": deleted_by_dataset.get(name, 0),
+            }
+            for name, total in before.items()
+        }
+        return {
+            "keep": limit,
+            "dataset": dataset,
+            "dry_run": dry_run,
+            "datasets": detail,
+            "deleted": sum(item["deleted"] for item in detail.values()),
+        }
 
     def backup(self, dest: Path | str) -> Path:
         return db.backup(self.path, dest)

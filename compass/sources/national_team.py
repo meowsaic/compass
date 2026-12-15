@@ -10,7 +10,7 @@ import pandas as pd
 
 from compass.config import Config
 from compass.logging import log
-from compass.sources.http import http_get
+from compass.sources.http import http_get, with_retry
 from compass.storage.repositories import Store
 
 SHARE_COLUMNS = ["date", "code", "market", "name", "shares"]
@@ -111,20 +111,6 @@ def fetch_prices(store: Store, config: Config, *, force: bool = False) -> tuple[
         msg += f"；失败 {len(failed)} 只"
     log(msg)
     return total, failed
-
-
-def _with_retry(fn, *, attempts: int = 3, base_delay: float = 1.5):
-    """交易所份额接口偶发超时；同一请求短退避重试，避免单日抖动让整段份额落空。"""
-    last: Exception | None = None
-    for i in range(attempts):
-        try:
-            return fn()
-        except Exception as exc:  # noqa: BLE001
-            last = exc
-            if i < attempts - 1:
-                time.sleep(base_delay * (i + 1))
-    assert last is not None
-    raise last
 
 
 def _sse_shares(date: pd.Timestamp, codes: set[str]) -> pd.DataFrame:
@@ -235,7 +221,7 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> tuple[
         log(f"[国家队] 沪市份额待补 {len(todo)} 个交易日")
         for i, d in enumerate(todo, 1):
             try:
-                frames.append(_with_retry(lambda d=d: _sse_shares(d, sh_codes)))
+                frames.append(with_retry(lambda d=d: _sse_shares(d, sh_codes)))
             except Exception as exc:  # noqa: BLE001
                 failed.append(f"shares_sh@{d.date()}({type(exc).__name__})")
                 log(f"[国家队] 沪市 {d.date()} 失败：{type(exc).__name__} {str(exc)[:60]}")
@@ -257,7 +243,7 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> tuple[
                 seg_end = min(today, m.end_time)
                 try:
                     frames.append(
-                        _with_retry(lambda a=seg_start, b=seg_end: _szse_shares(a, b, sz_codes))
+                        with_retry(lambda a=seg_start, b=seg_end: _szse_shares(a, b, sz_codes))
                     )
                 except Exception as exc:  # noqa: BLE001
                     failed.append(f"shares_sz@{m}({type(exc).__name__})")

@@ -1,8 +1,16 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from '@playwright/test'
 import { writeFormalSnapshot } from './e2e/formal-guard'
 
 // 配置加载发生在 webServer 启动之前：此处记录正式文件哈希，globalTeardown 再核对。
 writeFormalSnapshot()
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const evidence = path.resolve(here, 'test-results/e2e-evidence')
+fs.mkdirSync(evidence, { recursive: true })
+const python = process.env.COMPASS_E2E_PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3')
 
 export default defineConfig({
   testDir: './e2e',
@@ -12,8 +20,10 @@ export default defineConfig({
   expect: { timeout: 15_000 },
   fullyParallel: false,
   workers: 1,
+  // 证据目录与 Playwright 输出目录分开，避免每次运行被清空。
+  outputDir: './test-results/playwright',
   globalTeardown: './e2e/global-teardown.ts',
-  reporter: [['list'], ['json', { outputFile: '../.trae/specs/v6-web-architecture/evidence/browser/playwright-results.json' }]],
+  reporter: [['list'], ['json', { outputFile: path.join(evidence, 'playwright-results.json') }]],
   use: {
     baseURL: 'http://127.0.0.1:8766',
     headless: true,
@@ -21,7 +31,7 @@ export default defineConfig({
     trace: 'retain-on-failure',
   },
   webServer: {
-    command: 'python ../.trae/specs/v6-web-architecture/evidence/start_e2e_server.py',
+    command: `${python} e2e/start-server.py`,
     url: 'http://127.0.0.1:8766/api/health',
     reuseExistingServer: false,
     timeout: 30_000,
