@@ -32,10 +32,10 @@ from compass.research.odds import (
 
 TEMPLATE_DIR = Path("数据模板") / "综合赔率"
 
-# 每项细分指标依赖的输入序列；用于判断「补齐哪些 CSV 后指标可算」
+# 每项细分指标依赖的输入序列；用于判断「补齐哪些序列后指标可算」
 INDICATOR_INPUTS: dict[str, tuple[str, ...]] = {
     "v1_macro_pe_deviation": ("pe_all_a", "gdp_yoy"),
-    "v2_buffett": ("total_mcap", "gdp_yoy"),
+    "v2_buffett": ("total_mcap", "gdp_ttm"),
     "v3_pb_median": ("pb_median",),
     "v4_broken_net": ("broken_net",),
     "b1_erp_spread": ("pe_all_a", "cn10y"),
@@ -67,6 +67,7 @@ class SeriesSpec:
     feeds: tuple[str, ...]
     agg: str = "last"  # last：取月末最后观测；compound：月度复利（收益类）
     extra_columns: tuple[str, ...] = ()
+    ref: str = ""  # A 类在库内的 ref；同数据集多标的时必须指定，否则覆盖率会混算
     note: str = ""
 
 
@@ -106,149 +107,200 @@ SERIES: tuple[SeriesSpec, ...] = (
     ),
     SeriesSpec(
         key="pe_all_a",
-        title="万得全A P/E-TTM（或中证全指 000985 同口径）",
-        klass="B",
-        dataset="wind",
-        field="pe_ttm",
+        title="全A PE-TTM 中位数",
+        klass="A",
+        dataset="lg_valuation",
+        field="pe_ttm_median",
+        frequency="日/月",
+        unit="倍",
+        feeds=("v1_macro_pe_deviation", "b1_erp_spread"),
+        ref="all_a",
+        note="乐咕全A中位数；非万得全A整体法，属口径近似",
+    ),
+    SeriesSpec(
+        key="pe_all_a_index",
+        title="中证全指 PE-TTM（整体法）",
+        klass="A",
+        dataset="cs_index_long",
+        field="pe",
         frequency="日",
         unit="倍",
         feeds=("v1_macro_pe_deviation", "b1_erp_spread"),
-        note="原文为万得全A；用沪深300 属代理，不能写进本模板",
+        ref="000985",
+        note="000985 整体法；2011-06 起，用于口径对照，不单独进合成",
     ),
     SeriesSpec(
         key="gdp_yoy",
         title="名义 GDP 当季同比",
-        klass="B",
-        dataset="nbs",
-        field="gdp_yoy",
+        klass="A",
+        dataset="macro_cn",
+        field="gdp_yoy_nominal",
         frequency="季",
         unit="%",
-        feeds=("v1_macro_pe_deviation", "v2_buffett"),
+        feeds=("v1_macro_pe_deviation",),
         extra_columns=("release_date",),
-        note="必须带 release_date（初值发布日）；缺失则整项按不可用处理",
+        note="单季现价同比；release_date=季度末+20天（保守规则）",
+    ),
+    SeriesSpec(
+        key="gdp_ttm",
+        title="名义 GDP TTM",
+        klass="A",
+        dataset="macro_cn",
+        field="gdp_ttm",
+        frequency="季",
+        unit="亿元",
+        feeds=("v2_buffett",),
+        note="最近四个单季现价之和；巴菲特指标分母",
     ),
     SeriesSpec(
         key="total_mcap",
-        title="全A 总市值",
-        klass="B",
-        dataset="exchange",
+        title="沪深股市总市值",
+        klass="A",
+        dataset="market_monthly",
         field="total_mcap",
-        frequency="日",
+        frequency="月",
         unit="亿元",
         feeds=("v2_buffett",),
-        note="交易所月报口径含限售市值，需与 GDP 同为现价",
+        note="沪深合计、不含北交所；月报滞后约1个月",
     ),
     SeriesSpec(
         key="pb_median",
         title="全A 个股 PB 中位数",
-        klass="C",
-        dataset="snapshot",
+        klass="A",
+        dataset="lg_valuation",
         field="pb_median",
-        frequency="日",
+        frequency="月",
         unit="倍",
         feeds=("v3_pb_median",),
-        note="需全市场个股 PB 横截面；历史不可回补，只能逐日积累",
+        ref="all_a",
+        note="乐咕全A横截面中位数，2005 起",
     ),
     SeriesSpec(
         key="broken_net",
         title="全A 破净率",
-        klass="C",
-        dataset="snapshot",
-        field="broken_net",
+        klass="A",
+        dataset="lg_valuation",
+        field="broken_net_ratio",
         frequency="日",
-        unit="%",
+        unit="比例（0.01=1%）",
         feeds=("v4_broken_net",),
-        note="PB<1 个股数 / 全部A股数；不可回补",
+        ref="all_a",
+        note="PB<1 个股数/全部A股数；研究层×100 转百分点",
     ),
     SeriesSpec(
         key="dy_all_a",
         title="全A 近 12 个月股息率",
-        klass="B",
-        dataset="csindex",
+        klass="A",
+        dataset="lg_valuation",
         field="dy",
         frequency="日",
         unit="%",
         feeds=("b2_dy_spread",),
-        note="可用中证全指股息率；口径需与 10Y 一致",
+        ref="all_a",
+        note="乐咕全A股息率，2005 起",
     ),
     SeriesSpec(
         key="breadth_pct",
-        title="市场宽度（上涨家数占比的分位原值）",
-        klass="C",
-        dataset="snapshot",
-        field="breadth",
+        title="市场宽度（上涨家数占比，实时快照）",
+        klass="A",
+        dataset="market_snapshot",
+        field="breadth_pct",
         frequency="日",
         unit="比例（0-1）",
         feeds=("s1_breadth",),
-        note="需全市场涨跌家数；不可回补",
+        note="全市场个股快照聚合；当日全市场口径",
+    ),
+    SeriesSpec(
+        key="breadth_pct_history",
+        title="市场宽度（逐股日K历史回补）",
+        klass="A",
+        dataset="market_snapshot_history",
+        field="breadth_pct",
+        frequency="日",
+        unit="比例（0-1）",
+        feeds=("s1_breadth",),
+        note="基于当前存续股票回补（约 4 年）；研究层实时优先、回补补空",
     ),
     SeriesSpec(
         key="index_drawdown",
         title="全A 指数距 52 周高点的回撤",
-        klass="B",
-        dataset="wind",
-        field="drawdown",
+        klass="A",
+        dataset="cs_index_long",
+        field="close",
         frequency="日",
         unit="比例（负值=回撤）",
         feeds=("s1_breadth",),
-        note="由全A 指数日线自算：close / 滚动252日最高 − 1；指数历史可回补",
+        ref="000985",
+        note="由 000985 收盘价滚动252日最高自算",
     ),
     SeriesSpec(
         key="concentration",
-        title="成交集中度（头部成交额占比）",
-        klass="C",
-        dataset="snapshot",
+        title="成交集中度（实时快照）",
+        klass="A",
+        dataset="market_snapshot",
         field="concentration",
         frequency="日",
         unit="比例（0-1）",
         feeds=("s2_concentration",),
-        note="原文未给公式，需先定口径；不可回补",
+        note="成交额前5%个股占比；当日全市场口径",
+    ),
+    SeriesSpec(
+        key="concentration_history",
+        title="成交集中度（逐股日K历史回补）",
+        klass="A",
+        dataset="market_snapshot_history",
+        field="concentration",
+        frequency="日",
+        unit="比例（0-1）",
+        feeds=("s2_concentration",),
+        note="成交额为量×收盘价近似，只影响排序；存续股票口径",
     ),
     SeriesSpec(
         key="turnover",
-        title="全A 换手率",
-        klass="B",
-        dataset="exchange",
-        field="turnover",
-        frequency="日",
-        unit="%",
+        title="全A 换手率（成交额/市价总值）",
+        klass="A",
+        dataset="market_monthly",
+        field="turnover_mcap",
+        frequency="月",
+        unit="倍",
         feeds=("s3_turnover",),
-        note="成交额/自由流通市值；交易所月报可回溯",
+        note="分母为市价总值而非自由流通市值，属口径近似",
     ),
     SeriesSpec(
         key="fund_issuance",
-        title="新成立基金发行份额",
-        klass="B",
-        dataset="amac",
-        field="fund_issuance",
+        title="新成立基金发行份额（权益类）",
+        klass="A",
+        dataset="fund_issuance",
+        field="shares_equity",
         frequency="月",
         unit="亿份",
         feeds=("s4_fund_issuance",),
-        note="按当期成立统计并保留已清盘，避免幸存者偏差",
+        note="按成立日期汇总；接口仅保留近三年",
     ),
     SeriesSpec(
         key="equity_ret_all_a",
         title="全A 指数日收益率",
-        klass="B",
-        dataset="wind",
-        field="ret",
+        klass="A",
+        dataset="cs_index_long",
+        field="close",
         frequency="日",
         unit="小数（0.01=1%）",
         feeds=("r1_vol_spread", "r2_equity_vol_3y"),
         agg="compound",
-        note="用全A 指数；沪深300 属代理",
+        ref="000985",
+        note="由 000985 收盘价日收益月度复利",
     ),
     SeriesSpec(
         key="bond_ret",
         title="债券指数日收益率",
-        klass="B",
-        dataset="chinabond",
-        field="ret",
+        klass="A",
+        dataset="bond_index",
+        field="close",
         frequency="日",
         unit="小数（0.01=1%）",
         feeds=("r1_vol_spread",),
         agg="compound",
-        note="中债总财富/中证全债；不得用国债收益率变动顶替",
+        note="中债-新综合指数；不得用国债收益率变动顶替",
     ),
 )
 
@@ -256,7 +308,11 @@ SERIES_BY_KEY = {item.key: item for item in SERIES}
 
 
 def template_keys() -> tuple[str, ...]:
-    """只给 B/C 类出模板：A 类已在库里，不需要手工填。"""
+    """需要手工补数的序列。
+
+    所有输入都已接入自动抓取（klass=A），默认没有待填模板；仍可显式传 keys
+    生成任意序列的空模板，用于本地覆盖或修正（导入逻辑见 import_dir）。
+    """
     return tuple(item.key for item in SERIES if item.klass in ("B", "C"))
 
 
@@ -265,7 +321,7 @@ def _template_text(spec: SeriesSpec) -> str:
     lines = [
         f"# 序列：{spec.key}（{spec.title}）",
         f"# 频率：{spec.frequency}；单位：{spec.unit}",
-        f"# 来源类别：{spec.klass}（B=需新数据源，C=横截面只能从现在积累）",
+        f"# 来源类别：{spec.klass}（A=库内自动抓取；B/C=需补数）",
         f"# 用途：{'、'.join(spec.feeds)}",
         f"# 说明：{spec.note}",
         "# 填写规则：只填 date 与 value；缺失留空（导入后保持 NaN，禁止填 0）",
@@ -289,9 +345,8 @@ def write_templates(out_dir: str | Path, keys: tuple[str, ...] | None = None) ->
         written.append(path)
     index = target / "_序列规格.csv"
     rows = ["key,title,klass,dataset,field,frequency,unit,feeds,note"]
+    # 索引始终列出全部序列（不只模板）：A 类虽自动抓取，也需要一份可核对的规格表。
     for spec in SERIES:
-        if spec.key not in wanted:
-            continue
         rows.append(
             ",".join(
                 [
@@ -438,11 +493,15 @@ def import_dir(
     *,
     strict: bool = True,
 ) -> ImportResult:
-    """读取目录下已填好的 CSV；结构性错误抛 OddsDataError。"""
+    """读取目录下已填好的 CSV；结构性错误抛 OddsDataError。
+
+    默认读取目录中所有规格内的序列（含 A 类），这样本地文件可以显式覆盖/修正
+    自动抓取的结果；未提供 CSV 的序列保持原状。
+    """
     source = Path(in_dir)
     if not source.exists():
         raise OddsDataError(f"输入目录不存在：{source}")
-    wanted = keys or template_keys()
+    wanted = keys or tuple(item.key for item in SERIES)
     result = ImportResult()
     for key in wanted:
         spec = SERIES_BY_KEY[key]
@@ -497,6 +556,13 @@ def merge_inputs(base: RawInputs, imported: ImportResult) -> RawInputs:
     return out
 
 
+def _expected_per_month(frequency: str) -> float:
+    """每个自然月应有的观测数：季频序列天然只有 1/3，覆盖率必须按频率归一。"""
+    if "季" in frequency:
+        return 1.0 / 3.0
+    return 1.0
+
+
 def check_db_coverage(db_path: str | Path, baseline: str = "2005-01-01") -> dict[str, Any]:
     """只读检查 observations 里 A 类序列的首末日期与覆盖率。"""
     path = Path(db_path)
@@ -525,15 +591,17 @@ def check_db_coverage(db_path: str | Path, baseline: str = "2005-01-01") -> dict
                 "coverage_span": 0.0,
                 "coverage_since_baseline": 0.0,
             }
+            where = "dataset=? AND field=? AND date>=?"
+            args: tuple[Any, ...] = (spec.dataset, spec.field, base.strftime("%Y-%m-%d"))
+            if spec.ref:
+                where += " AND ref=?"
+                args = (*args, spec.ref)
             try:
-                cur = conn.execute(
-                    "SELECT COUNT(*), MIN(date), MAX(date) FROM observations WHERE dataset=? AND field=?",
-                    (spec.dataset, spec.field),
-                )
-                count, first, last = cur.fetchone()
+                count, first, last = conn.execute(
+                    f"SELECT COUNT(*), MIN(date), MAX(date) FROM observations WHERE {where}", args
+                ).fetchone()
                 months = conn.execute(
-                    "SELECT COUNT(DISTINCT substr(date,1,7)) FROM observations WHERE dataset=? AND field=?",
-                    (spec.dataset, spec.field),
+                    f"SELECT COUNT(DISTINCT substr(date,1,7)) FROM observations WHERE {where}", args
                 ).fetchone()[0]
             except sqlite3.Error as exc:
                 row["error"] = f"查询失败：{exc}"
@@ -544,12 +612,14 @@ def check_db_coverage(db_path: str | Path, baseline: str = "2005-01-01") -> dict
             if first and last:
                 row["first"] = str(first)[:10]
                 row["last"] = str(last)[:10]
-                span = len(pd.date_range(pd.Timestamp(first).to_period("M").to_timestamp("M"),
-                                         pd.Timestamp(last).to_period("M").to_timestamp("M"), freq="ME"))
-                since = len(pd.date_range(base.to_period("M").to_timestamp("M"),
-                                          pd.Timestamp(last).to_period("M").to_timestamp("M"), freq="ME"))
-                row["coverage_span"] = round(row["months"] / span, 4) if span else 0.0
-                row["coverage_since_baseline"] = round(row["months"] / since, 4) if since else 0.0
+                span = len(pd.date_range(
+                    max(pd.Timestamp(first), base).to_period("M").to_timestamp("M"),
+                    pd.Timestamp(last).to_period("M").to_timestamp("M"),
+                    freq="ME",
+                ))
+                per_month = _expected_per_month(spec.frequency)
+                row["coverage_span"] = min(1.0, round(row["months"] / (span * per_month), 4)) if span else 0.0
+                row["coverage_since_baseline"] = row["coverage_span"]
             rows.append(row)
     finally:
         conn.close()
@@ -665,12 +735,17 @@ def run_odds_data(
         else:
             available.discard("gdp_yoy")
 
+    # 回补序列可以替代实时序列支撑同一指标：research 层是「实时优先、回补补空」，
+    # 因此只要任一来源有数据，指标就算可算。
+    for history_key, main_key in (
+        ("breadth_pct_history", "breadth_pct"),
+        ("concentration_history", "concentration"),
+    ):
+        if history_key in available:
+            available.add(main_key)
     payload["indicators"] = indicator_availability(available)
-    payload["missing_series"] = [
-        key
-        for key in template_keys()
-        if key not in available and key != "gdp_release"
-    ]
+    # 缺失清单必须覆盖全部规格（含 A 类）：库内没有行同样算缺失，不能只看待填模板。
+    payload["missing_series"] = [item.key for item in SERIES if item.key not in available]
 
     if out_dir:
         payload["outputs"] = [str(p) for p in _write_report(Path(out_dir), payload)]

@@ -51,6 +51,14 @@ MIN_WEIGHT = 0.01
 CHUNK = 200
 FAIL_RATIO_LIMIT = 0.2
 DEFAULT_RATE = 2.5
+# 东财 F10 持仓接口在高频请求后会对尾部返回空页/514；单次请求先退避重试，
+# 尾部失败批次再冷却降速重试（见 refresh）。
+FETCH_ATTEMPTS = 2
+RETRY_SLEEP = 1.2
+RETRY_ROUND_MIN_BATCH = 10
+RETRY_ROUND_MIN_FAILED = 5
+RETRY_ROUNDS = 2
+RETRY_COOLDOWN = 6.0
 
 _SECTION = re.compile(r"(<h4[^>]*>.*?</h4>)", re.S)
 _TR_ROW = re.compile(r"<tr[^>]*>(.*?)</tr>", re.S)
@@ -129,26 +137,41 @@ def holdings_param(today: pd.Timestamp | None = None) -> list[tuple[int, int]]:
     return [(year - 1, 6), (year - 1, 12)]
 
 
-def _fetch_sections(code: str, year: int, month: int, rate: float) -> list[dict[str, Any]]:
-    _throttle(rate)
-    try:
-        r = _session().get(
-            HOLDINGS_URL,
-            params={"type": "jjcc", "code": code, "topline": "1000", "year": year, "month": month, "rt": "0.1"},
-            # 该接口不带 Referer 会返回空内容（不是 403），必须显式带头；AJAX 请求
-            # 再补 X-Requested-With，否则部分批次会被判成非预期来源。
-            headers=page_headers(ajax=True),
-            timeout=20,
-            verify=tls_verify(HOLDINGS_URL),
-        )
-    except requests.RequestException as exc:
-        if isinstance(exc, requests.exceptions.SSLError):
-            log_tls_failure(HOLDINGS_URL, exc)
-        raise
-    if r.status_code != 200:
-        raise RuntimeError(f"HTTP {r.status_code}")
-    r.encoding = r.apparent_encoding or "utf-8"
-    return parse_holdings(r.text)
+def _fetch_sections(code: str, year: int, month: int, rate: float) -> list[dict[str, Any]] | None:
+    """抓一只基金某锚点报告期的持仓分节。
+
+    返回 `None` 表示接口明确返回空档案（content:""），属于“该基金无持仓档案”
+    而非限流；空列表 [] 仍视为可能失败（解析回归/限流空页），由上层重试。
+    """
+    last: Exception | None = None
+    for attempt in range(FETCH_ATTEMPTS):
+        _throttle(rate)
+        try:
+            r = _session().get(
+                HOLDINGS_URL,
+                params={"type": "jjcc", "code": code, "topline": "1000", "year": year, "month": month, "rt": "0.1"},
+                # 该接口不带 Referer 会返回空内容（不是 403），必须显式带头；AJAX 请求
+                # 再补 X-Requested-With，否则部分批次会被判成非预期来源。
+                headers=page_headers(ajax=True),
+                timeout=20,
+                verify=tls_verify(HOLDINGS_URL),
+            )
+        except requests.RequestException as exc:
+            if isinstance(exc, requests.exceptions.SSLError):
+                log_tls_failure(HOLDINGS_URL, exc)
+            last = exc
+        else:
+            if r.status_code == 200:
+                r.encoding = r.apparent_encoding or "utf-8"
+                sections = parse_holdings(r.text)
+                if not sections and re.search(r'content\s*:\s*""', r.text):
+                    return None
+                return sections
+            last = RuntimeError(f"HTTP {r.status_code}")
+        if attempt < FETCH_ATTEMPTS - 1:
+            time.sleep(RETRY_SLEEP * (attempt + 1))
+    assert last is not None
+    raise last
 
 
 def _probe_param(codes: list[str], rate: float) -> tuple[tuple[int, int] | None, str | None]:
@@ -159,7 +182,7 @@ def _probe_param(codes: list[str], rate: float) -> tuple[tuple[int, int] | None,
                 sections = _fetch_sections(code, year, month, rate)
             except Exception:  # noqa: BLE001
                 continue
-            fulls = [s["period"] for s in sections if s["scope"] == "full"]
+            fulls = [s["period"] for s in (sections or []) if s["scope"] == "full"]
             if fulls:
                 return (year, month), max(fulls)
     return None, None
@@ -294,7 +317,17 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
     # 没有新报告期时也要以“库内最新报告期”为目标补缺：只补完全没有记录的
     # 基金，会让上一期因限流/空页漏抓的基金永远停在旧报告期。
     target = probed if new_period else stored_latest
+    target_day = str(target)[:10] if target else ""
     todo = [str(c) for c in pool["code"]] if force else store.market.pending_codes(FULL_DATASET, target)
+    # 连续两次确认“无持仓档案 / 目标期只有前十大”的基金不再反复入队；
+    # 新报告期或 force 时重新尝试。
+    skip_confirmed = (
+        set()
+        if (force or new_period or not target_day)
+        else store.market.confirmed_skipped_refs(FULL_DATASET, target_day, 1)
+    )
+    if skip_confirmed:
+        todo = [c for c in todo if c not in skip_confirmed]
     cap = None if full else max(1, int(cfg.get("max_fetch", 600)))
     batch = todo if cap is None else todo[:cap]
     out["counts"].update(
@@ -325,9 +358,10 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
         )
 
     pending: dict[str, dict[str, pd.DataFrame]] = {}
-    failed: list[str] = []
     written = 0
     failed_before = store.market.latest_failed_refs(FULL_DATASET)
+    ever_failed: set[str] = set()
+    skipped_codes: list[tuple[str, str]] = []
 
     def flush() -> None:
         nonlocal written
@@ -339,45 +373,86 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
                 )
         pending.clear()
 
-    log(f"[行业配置] 待抓 {len(batch)} 只（总待抓 {len(todo)}），参数 {param}，限速 {rate}/s")
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
-        futures = {
-            executor.submit(_fetch_sections, code, param[0], param[1], rate): code for code in batch
-        }
-        for done, future in enumerate(as_completed(futures), 1):
-            code = futures[future]
-            try:
-                sections = future.result()
-            except Exception:  # noqa: BLE001
-                failed.append(code)
-            else:
-                if not sections:
-                    # 空页/空解析可能是限流或页面结构回归，也可能是新基金尚未建仓；
-                    # 统一记为失败并按“最久未尝试”重新排队，不再永久跳过。
-                    store.market.log_fetch(FULL_DATASET, code, "failed", "empty-page")
-                    failed.append(code)
+    def run_batch(codes: list[str], batch_workers: int, batch_rate: float) -> list[str]:
+        local_failed: list[str] = []
+        with ThreadPoolExecutor(max_workers=max(1, batch_workers)) as executor:
+            futures = {
+                executor.submit(_fetch_sections, code, param[0], param[1], batch_rate): code for code in codes
+            }
+            for done, future in enumerate(as_completed(futures), 1):
+                code = futures[future]
+                try:
+                    sections = future.result()
+                except Exception:  # noqa: BLE001
+                    local_failed.append(code)
                 else:
-                    frames = _series(sections, mapping, top_periods)
-                    if not frames:
-                        failed.append(code)
+                    if sections is None:
+                        # 接口明确返回空档案（后端份额/未披露）：记 skipped，不算失败。
+                        skipped_codes.append((code, target_day or "no-data"))
+                    elif not sections:
+                        local_failed.append(code)
                     else:
-                        pending[code] = frames
-            if len(pending) >= CHUNK:
-                flush()
-            if done % 300 == 0:
-                log(f"[行业配置] 进度 {done}/{len(batch)}，失败 {len(failed)}")
-    flush()
+                        frames = _series(sections, mapping, top_periods)
+                        if not frames:
+                            local_failed.append(code)
+                        else:
+                            pending[code] = frames
+                            full = frames.get(FULL_DATASET)
+                            has_target_full = True
+                            if target_day:
+                                has_target_full = (
+                                    full is not None
+                                    and not full.empty
+                                    and any(str(day)[:10] == target_day for day in full["date"])
+                                )
+                            if not has_target_full:
+                                # 目标期只有前十大/尚未成立：数据源没有该期全量，记 skipped，
+                                # 否则会永远留在待抓队列里反复重抓。
+                                skipped_codes.append((code, target_day or "no-data"))
+                if len(pending) >= CHUNK:
+                    flush()
+                if done % 300 == 0:
+                    log(f"[行业配置] 进度 {done}/{len(codes)}，失败 {len(local_failed)}")
+        flush()
+        return local_failed
+
+    log(f"[行业配置] 待抓 {len(batch)} 只（总待抓 {len(todo)}），参数 {param}，限速 {rate}/s")
+    failed = run_batch(batch, workers, rate)
+    ever_failed.update(failed)
+    # 尾部批量空页通常是东财限流；冷却后降速重试，避免失败基金被排到队尾长期补不齐。
+    for round_no in range(1, RETRY_ROUNDS + 1):
+        if not failed or len(batch) < RETRY_ROUND_MIN_BATCH:
+            break
+        if len(failed) < RETRY_ROUND_MIN_FAILED and len(failed) / len(batch) < 0.2:
+            break
+        pause = RETRY_COOLDOWN * round_no
+        log(f"[行业配置] {len(failed)} 只空页/失败，冷却 {pause:.0f}s 后第 {round_no} 轮重试")
+        time.sleep(pause)
+        failed = run_batch(
+            failed,
+            max(1, workers // (round_no + 1)),
+            max(0.5, rate / (round_no + 1)),
+        )
+        ever_failed.update(failed)
 
     failed_set = set(failed)
-    for code in batch:
-        if code not in failed_set and code in failed_before:
+    # 空页/空解析可能是限流或页面结构回归，也可能是新基金尚未建仓；
+    # 统一记为失败并留在待抓队列，不再永久跳过。明确无档案/无全量的记 skipped。
+    for code in failed:
+        store.market.log_fetch(FULL_DATASET, code, "failed", "empty-page")
+    skipped_names = {code for code, _ in skipped_codes}
+    for code, message in skipped_codes:
+        store.market.log_fetch(FULL_DATASET, code, "skipped", message)
+    for code in sorted((ever_failed | failed_before) - failed_set - skipped_names):
+        if code in batch:
             store.market.log_fetch(FULL_DATASET, code, "ok", "recovered")
 
     out["counts"].update(
         {
-            "fetched": len(batch) - len(failed),
+            "fetched": len(batch) - len(failed) - len(skipped_names),
             "rows": written,
             "failed_count": len(failed),
+            "skipped_count": len(skipped_names),
             "failed_sample": failed[:10],
             "latest_period": store.market.latest_date(FULL_DATASET),
         }
@@ -700,6 +775,7 @@ def backfill_history(
                     except Exception:  # noqa: BLE001
                         failed.append(code)
                     else:
+                        sections = sections or []
                         kept = [s for s in sections if s["scope"] == "full" and str(s["period"]) == period]
                         frame = _series(kept, mapping, top_periods=1).get(FULL_DATASET)
                         if frame is None or frame.empty:
@@ -791,6 +867,7 @@ def backfill(store: Store, config: Config, *, periods: int = 2, max_fetch: int =
                 except Exception:  # noqa: BLE001
                     failed.append(code)
                     continue
+                sections = sections or []
                 only = [s for s in sections if s["scope"] == "full" and s["period"] == period]
                 frame = _series(only, mapping, top_periods=1).get(FULL_DATASET)
                 if frame is None or frame.empty:

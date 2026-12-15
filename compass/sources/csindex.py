@@ -9,6 +9,9 @@ from compass.storage.repositories import Store
 
 # 中证 index-perf 接口的滚动市盈率字段名是 peg（历史约定，不是 PEG 指标）。
 REQUIRED_FIELDS = ("tradeDate", "close")
+# 中证官网对短时间连续请求会返回 403（同一轮的 cs_index_long 稍后又能成功），
+# 按主机留出间隔并配合 http_get 的 403 退避重试，避免把整批指数误判为源失效。
+CSINDEX_HOST_INTERVAL = 1.2
 # 只有直接进入 ERP 的沪深300 必须带 PE；其余指数（红利低波、科创等）接口
 # 可能根本不返回 peg，强制校验会让它们永久停在 failed，也会连带整源失败。
 PE_REQUIRED_CODES = frozenset({"000300"})
@@ -34,7 +37,7 @@ def _extract_pe(df: pd.DataFrame, code: str, *, label: str) -> pd.Series | None:
 def refresh_history(store: Store, code: str, *, start: str = "20140101") -> int:
     url = "https://www.csindex.com.cn/csindex-home/perf/index-perf"
     params = {"indexCode": code, "startDate": start, "endDate": "20991231"}
-    r = http_get(url, params=params, timeout=60, retries=3)
+    r = http_get(url, params=params, timeout=60, retries=4, host_interval=CSINDEX_HOST_INTERVAL)
     r.encoding = r.apparent_encoding or "utf-8"
     rows = (r.json() or {}).get("data") or []
     if not rows:
@@ -49,14 +52,16 @@ def refresh_history(store: Store, code: str, *, start: str = "20140101") -> int:
         )
     df["date"] = pd.to_datetime(df["tradeDate"].astype(str), format="%Y%m%d", errors="coerce")
     df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    # tradingValue 是成交金额（亿元）；换手率、量能类指标需要它，且历史可回补。
+    df["amount"] = pd.to_numeric(df.get("tradingValue"), errors="coerce")
     pe = _extract_pe(df, code, label="[中证]")
     df["pe"] = pe if pe is not None else float("nan")
-    df = df[["date", "close", "pe"]].dropna(subset=["date"]).sort_values("date")
+    df = df[["date", "close", "pe", "amount"]].dropna(subset=["date"]).sort_values("date")
     if pe is None:
         log(f"[中证] {code} 未返回可用 PE（peg），仅写入收盘价；该指数估值分位不可用")
     store.market.register_dataset("cs_index", "中证指数历史", "input", provider="中证指数", frequency="daily")
     return store.market.upsert_series(
-        "cs_index", code, df, ["close", "pe"], name=code,
+        "cs_index", code, df, ["close", "pe", "amount"], name=code,
         meta={"pe_available": pe is not None},
     )
 

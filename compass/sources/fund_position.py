@@ -30,6 +30,14 @@ FIELDS = ["stock_pct", "bond_pct", "cash_pct", "nav_yi"]
 CHUNK = 200
 FAIL_RATIO_LIMIT = 0.2
 DEFAULT_RATE = 5.0
+# 东财 F10 单个请求被限流时返回空页/514；单只基金先做几次退避重试，
+# 再对尾部失败批次整体冷却降速重试（见 refresh）。
+FETCH_ATTEMPTS = 3
+RETRY_SLEEP = 1.5
+RETRY_ROUND_MIN_BATCH = 10
+RETRY_ROUND_MIN_FAILED = 5
+RETRY_ROUNDS = 2
+RETRY_COOLDOWN = 6.0
 # 只回补最近若干季末的“中间期缺失”，避免把十几年历史里的正常空档全部重抓。
 GAP_CHECK_PERIODS = 4
 
@@ -91,7 +99,7 @@ def _fetch_one(code: str, history: int | None, *, rate: float = DEFAULT_RATE) ->
     """抓一只基金的仓位页；页面缺表头说明被限流或异常，退避重试后才回退直连。"""
     url = POSITION_URL.format(code=code)
     text = ""
-    for attempt in range(2):
+    for attempt in range(FETCH_ATTEMPTS):
         _throttle(rate)
         try:
             r = _session().get(url, headers=page_headers(), timeout=20, verify=tls_verify(url))
@@ -102,16 +110,24 @@ def _fetch_one(code: str, history: int | None, *, rate: float = DEFAULT_RATE) ->
         if r is not None and r.status_code == 200:
             r.encoding = r.apparent_encoding or "utf-8"
             text = r.text
-            if "报告期" in text:
+            # “暂无数据!”是明确的终态，不该再当限流空页重试。
+            if "报告期" in text or "tbnull" in text or "暂无数据" in text:
                 break
-        if attempt == 0:
-            time.sleep(1.2)
+        if attempt < FETCH_ATTEMPTS - 1:
+            time.sleep(RETRY_SLEEP * (attempt + 1))
     frame = parse_position_table(text)
-    if frame.empty and "报告期" not in text:
+    no_data = "tbnull" in text or "暂无数据" in text
+    if frame.empty and "报告期" not in text and not no_data:
         r = http_get(url, timeout=20, retries=2, headers=page_headers())
         r.encoding = r.apparent_encoding or "utf-8"
+        text = r.text
+        no_data = "tbnull" in text or "暂无数据" in text
         frame = parse_position_table(r.text)
     if frame.empty:
+        # 页面明确“暂无数据!”说明该基金没有可披露的仓位（如部分后端份额），
+        # 不能当成限流失败无限重试；用 attrs 交给 refresh 记为 skipped。
+        if no_data:
+            frame.attrs["no_data"] = True
         return frame
     frame = frame.sort_values("date").drop_duplicates("date", keep="last")
     if history:
@@ -200,9 +216,18 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
     new_period = bool(probed and (stored_latest is None or probed > stored_latest))
     target = probed if new_period else stored_latest
     todo = [str(c) for c in pool["code"]] if force else store.market.pending_codes(DATASET, target)
+    target_day = str(target)[:10] if target else ""
+    # 连续两次确认“页面暂无数据”的基金不再反复入队；新报告期或 force 时重新尝试。
+    skip_confirmed = (
+        set()
+        if (force or new_period or not target_day)
+        else store.market.confirmed_skipped_refs(DATASET, target_day, 1)
+    )
+    if skip_confirmed:
+        todo = [c for c in todo if c not in skip_confirmed]
     # 单个报告期缺口：某只基金前后期都有数据但缺中间一期时，它的“最新日期”仍是新的，
     # 只比较最新期会一直掩盖这个洞；按报告期找出缺口并把对应基金重新入队。
-    gap_codes = _gap_codes(store)
+    gap_codes = _gap_codes(store) - skip_confirmed
     if gap_codes:
         todo = sorted(gap_codes - set(todo)) + todo
     cap = None if full else max(1, int(_cfg(config).get("max_fetch", 600)))
@@ -233,11 +258,12 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
     )
 
     pending: dict[str, pd.DataFrame] = {}
-    failed: list[str] = []
     written = 0
     # 成功抓取本身不写日志（一次刷新数百只，会把 fetch_log 挤爆）；
     # 但曾经失败过的标的恢复后必须补一条 ok，否则健康度会永久停在失败。
     failed_before = store.market.latest_failed_refs(DATASET)
+    ever_failed: set[str] = set()
+    skipped_codes: list[str] = []
 
     def flush() -> None:
         nonlocal written
@@ -249,40 +275,70 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
             )
         pending.clear()
 
-    log(f"[主动权益] 待抓 {len(batch)} 只（总待抓 {len(todo)}），并发 {workers}，限速 {rate}/s")
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
-        futures = {executor.submit(_fetch_one, code, history, rate=rate): code for code in batch}
-        for done, future in enumerate(as_completed(futures), 1):
-            code = futures[future]
-            try:
-                frame = future.result()
-            except Exception:  # noqa: BLE001
-                failed.append(code)
-            else:
-                if frame.empty:
-                    # 空页可能是限流或解析回归，也可能是确实没有仓位页；统一记为失败，
-                    # 下一轮按“最久未尝试”重新排队，绝不永久移出待抓。
-                    store.market.log_fetch(DATASET, code, "failed", "empty-page")
-                    failed.append(code)
+    def run_batch(codes: list[str], batch_workers: int, batch_rate: float) -> list[str]:
+        local_failed: list[str] = []
+        with ThreadPoolExecutor(max_workers=max(1, batch_workers)) as executor:
+            futures = {executor.submit(_fetch_one, code, history, rate=batch_rate): code for code in codes}
+            for done, future in enumerate(as_completed(futures), 1):
+                code = futures[future]
+                try:
+                    frame = future.result()
+                except Exception:  # noqa: BLE001
+                    local_failed.append(code)
                 else:
-                    pending[code] = frame
-            if len(pending) >= CHUNK:
-                flush()
-            if done % 300 == 0:
-                log(f"[主动权益] 进度 {done}/{len(batch)}，失败 {len(failed)}")
-    flush()
+                    if frame.empty:
+                        if bool(frame.attrs.get("no_data")):
+                            skipped_codes.append(code)
+                        else:
+                            local_failed.append(code)
+                    else:
+                        pending[code] = frame
+                if len(pending) >= CHUNK:
+                    flush()
+                if done % 300 == 0:
+                    log(f"[主动权益] 进度 {done}/{len(codes)}，失败 {len(local_failed)}")
+        flush()
+        return local_failed
+
+    log(f"[主动权益] 待抓 {len(batch)} 只（总待抓 {len(todo)}），并发 {workers}，限速 {rate}/s")
+    failed = run_batch(batch, workers, rate)
+    ever_failed.update(failed)
+    # 东财 F10 连续几百次请求后会对尾部整批返回空页；若直接留给下一轮，
+    # 失败标的会按 last_at 排到队尾而被 max_fetch 持续截断。这里冷却后降速重试。
+    for round_no in range(1, RETRY_ROUNDS + 1):
+        if not failed or len(batch) < RETRY_ROUND_MIN_BATCH:
+            break
+        if len(failed) < RETRY_ROUND_MIN_FAILED and len(failed) / len(batch) < 0.2:
+            break
+        pause = RETRY_COOLDOWN * round_no
+        log(f"[主动权益] {len(failed)} 只空页/失败，冷却 {pause:.0f}s 后第 {round_no} 轮重试")
+        time.sleep(pause)
+        failed = run_batch(
+            failed,
+            max(1, workers // (round_no + 1)),
+            max(0.5, rate / (round_no + 1)),
+        )
+        ever_failed.update(failed)
 
     failed_set = set(failed)
-    for code in batch:
-        if code not in failed_set and code in failed_before:
+    # 空页可能是限流或解析回归，也可能是确实没有仓位页；统一记为失败并留在待抓队列，
+    # 绝不永久跳过。页面明确“暂无数据”的记 skipped，连续确认后不再重复抓取。
+    for code in failed:
+        store.market.log_fetch(DATASET, code, "failed", "empty-page")
+    skipped_set = set(skipped_codes)
+    for code in sorted(skipped_set):
+        store.market.log_fetch(DATASET, code, "skipped", target_day or "no-data")
+    for code in sorted((ever_failed | failed_before) - failed_set - skipped_set):
+        if code in batch:
             store.market.log_fetch(DATASET, code, "ok", "recovered")
 
     latest = store.market.latest_date(DATASET)
     out["counts"].update(
         {
-            "fetched": len(batch) - len(failed),
+            "fetched": len(batch) - len(failed) - len(skipped_set),
             "rows": written,
             "failed_count": len(failed),
+            "skipped_count": len(skipped_set),
             "failed_sample": failed[:10],
             "latest_period": latest,
         }

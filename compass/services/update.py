@@ -171,14 +171,18 @@ def run_update(
     *,
     fetch: bool = True,
     force: bool = False,
+    backfill: bool = False,
     log=print,
 ) -> dict[str, Any]:
-    """默认先刷新核心数据，再做本地分析；fetch=False 时只重算。"""
+    """默认先刷新核心数据，再做本地分析；fetch=False 时只重算。
+
+    ``backfill=True`` 强制重跑赔率历史横截面回补；默认只在历史缺失时执行一次。
+    """
     refresh = None
     if fetch:
         from compass.services.refresh import refresh_all
 
-        refresh = refresh_all(store, config, force=force, log=log)
+        refresh = refresh_all(store, config, force=force, backfill=backfill, log=log)
     raw = build_raw(store, config)
     quality = assess_data_quality(store, config)
     blocking = [issue for issue in quality["issues"] if issue["severity"] == "error"]

@@ -422,6 +422,31 @@ def test_refresh_uses_catalog_and_skips_existing(store, monkeypatch) -> None:
     assert calls == []
 
 
+def test_refresh_skips_empty_archive_and_stops_retrying(store, monkeypatch) -> None:
+    """接口明确 content:"" 属于无持仓档案，不能当失败无限重抓。"""
+    config = load_config()
+    _catalog(store, ["000001", "000002"])
+    monkeypatch.setattr(fi, "_probe_param", lambda codes, rate: ((2026, 6), "2026-06-30"))
+    calls: list[str] = []
+
+    def fake_fetch(code, year, month, rate):
+        calls.append(code)
+        if code == "000001":
+            return None
+        return _full_section()
+
+    monkeypatch.setattr(fi, "_fetch_sections", fake_fetch)
+    out = fi.refresh(store, config)
+    assert out["counts"]["skipped_count"] == 1
+    assert out["counts"]["failed_count"] == 0
+    assert "fetch" not in out["failed"]
+    assert store.market.latest_fetch_status()["fund_holdings_full"]["status"] == "skipped"
+    # 明确无档案/无全量后不再进入待抓清单。
+    assert fi.refresh(store, config)["counts"]["target"] == 0
+    assert calls.count("000001") == 1
+    assert calls.count("000002") == 1
+
+
 def test_refresh_all_empty_pages_is_failure(store, monkeypatch) -> None:
     """整批空页必须置失败，且下一轮仍可重试，不能永久 no-data。"""
     config = load_config()

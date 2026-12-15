@@ -76,6 +76,20 @@ def _stub_core_sources(monkeypatch, calls: list[str] | None = None) -> list[str]
     monkeypatch.setattr(refresh_mod, "load_lg_pe", lambda *a, **k: None)
     monkeypatch.setattr(refresh_mod.long_history, "refresh_cs_long", note("cs_index_long"))
     monkeypatch.setattr(refresh_mod.long_history, "refresh_asset", note("long_asset"))
+    monkeypatch.setattr(
+        refresh_mod.long_history, "refresh_etf_real",
+        lambda *a, **k: {"counts": {"rows": 0}, "failed": {}},
+    )
+    # 综合赔率输入源：离线测试不得真实联网，统一替换为轻量返回。
+    monkeypatch.setattr(refresh_mod, "refresh_all_a_valuation", note("lg_valuation"))
+    monkeypatch.setattr(refresh_mod.macro_cn, "refresh", note("macro_cn"))
+    monkeypatch.setattr(refresh_mod.market_monthly, "refresh", note("market_monthly"))
+    monkeypatch.setattr(refresh_mod.bond_index, "refresh", note("bond_index"))
+    monkeypatch.setattr(refresh_mod.fund_issuance, "refresh", note("fund_issuance"))
+    monkeypatch.setattr(refresh_mod.market_snapshot, "refresh", note("market_snapshot"))
+    # 赔率历史回补是一次性动作，测试里视为「已回补且无缺日」，避免真实抓 5000 只股票。
+    monkeypatch.setattr(refresh_mod.market_history, "is_backfilled", lambda *a, **k: True)
+    monkeypatch.setattr(refresh_mod.market_history, "recent_missing_days", lambda *a, **k: [])
     monkeypatch.setattr(refresh_mod, "refresh_etf_quotes", note("etf_quotes"))
     monkeypatch.setattr(refresh_mod, "refresh_portfolio_quotes", note("portfolio_quotes"))
     monkeypatch.setattr(refresh_mod.treasury, "refresh", note("treasury"))
@@ -233,6 +247,25 @@ def test_cli_shares_backfill_runs_without_refresh(store, config_path, monkeypatc
     assert calls == {}
     assert "510300" in payload["refresh_failed"]["national_team.shares_backfill.fetch"]
     assert store.market.fetch_log(200) == []
+
+
+def test_retry_failed_reruns_only_failed_steps(store, monkeypatch) -> None:
+    config = load_config()
+    calls = _stub_flows_sources(monkeypatch)
+    store.market.log_fetch("margin", "", "failed", "network down")
+    store.market.log_fetch("etf_universe", "", "failed", "prices: empty")
+
+    dry = refresh_mod.retry_failed(store, config, dry_run=True, log=lambda message: None)
+    assert set(dry["steps"]) == {"margin", "etf_universe"}
+    assert dry["entries"] == 2
+    assert calls == {}
+
+    result = refresh_mod.retry_failed(store, config, log=lambda message: None)
+    assert result["run"]["status"] == "ok"
+    assert set(calls) == {"margin", "etf_universe"}
+    status = store.market.latest_fetch_status()
+    assert status["margin"]["status"] == "ok"
+    assert status["etf_universe"]["status"] == "ok"
 
 
 def test_refresh_all_logs_one_run_id_and_skips_sw_benchmark(store, monkeypatch) -> None:

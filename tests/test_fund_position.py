@@ -185,6 +185,18 @@ def test_fund_position_view_empty_without_data(store) -> None:
     assert view["note"]
 
 
+def test_pending_codes_prioritizes_latest_failure(store) -> None:
+    """最近失败的标的必须排在待抓队首，否则每轮被 max_fetch 截断永远补不齐。"""
+    _catalog(store)
+    store.market.log_fetch("fund_positions", "000003", "failed", "empty-page")
+    todo = store.market.pending_codes("fund_positions", None)
+    assert todo[0] == "000003"
+    # 后来成功恢复的标的不再占用优先位。
+    store.market.log_fetch("fund_positions", "000003", "ok", "recovered")
+    todo = store.market.pending_codes("fund_positions", None)
+    assert todo[0] != "000003"
+
+
 def test_refresh_fetches_only_new_funds_until_new_period(store, monkeypatch) -> None:
     config = load_config()
     pool = pd.DataFrame(
@@ -260,6 +272,39 @@ def test_refresh_keeps_empty_pages_recoverable(store, monkeypatch) -> None:
     # 库内最新期已经追平，成功抓取的基金不再重复入队。
     assert out["counts"]["pending"] == 0
     assert calls == []
+
+
+def test_refresh_marks_explicit_no_data_as_skipped(store, monkeypatch) -> None:
+    """页面明确“暂无数据”不能当限流失败无限重试；连续两次确认后停止入队。"""
+    config = load_config()
+    pool = pd.DataFrame(
+        [
+            {"code": "000001", "name": "甲基金A", "type": "股票型", "base": "甲基金"},
+            {"code": "000002", "name": "乙基金A", "type": "股票型", "base": "乙基金"},
+        ]
+    )
+    monkeypatch.setattr(fp, "fund_pool", lambda cfg: pool)
+    store.market.upsert_fund_catalog(pool.to_dict("records"))
+    monkeypatch.setattr(fp, "_probe_latest", lambda codes, **kw: "2026-09-30")
+    _write(store, "000002", [("2026-09-30", 80.0, 10.0)])
+    empty = pd.DataFrame(columns=["date", *fp.FIELDS])
+    empty.attrs["no_data"] = True
+    calls: list[str] = []
+
+    def fake(code: str, history, **kw):
+        calls.append(code)
+        return empty
+
+    monkeypatch.setattr(fp, "_fetch_one", fake)
+    out = fp.refresh(store, config)
+    assert out["counts"]["skipped_count"] == 1
+    assert out["counts"]["failed_count"] == 0
+    assert "fetch" not in out["failed"]
+    assert store.market.latest_fetch_status()["fund_positions"]["status"] == "skipped"
+    # 明确“暂无数据”已确认该期无披露，下一次不再进入待抓清单。
+    out2 = fp.refresh(store, config)
+    assert out2["counts"]["target"] == 0
+    assert calls == ["000001"]
 
 
 def test_refresh_backfills_missing_report_period(store, monkeypatch) -> None:

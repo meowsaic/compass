@@ -8,6 +8,7 @@ import pandas as pd
 
 from compass.domain.types import Panels
 from compass.domain.universes import cs_codes_from_config
+from compass.logging import log
 from compass.storage.repositories import Store
 
 DY_CONST = {"000300": 2.5, "000905": 1.5, "000852": 1.2, "930955": 4.5, "H30269": 4.5}
@@ -86,8 +87,10 @@ def blend_pe_erp(cs: pd.DataFrame, lg: pd.DataFrame) -> pd.DataFrame:
     等于主动丢弃已知信息；实测两源重叠期 ERP 中位仅差 0.16pp、2011-06 接缝
     跳变 0.06pp，平滑收益为零而引入的滞后最大 1.5pp。
 
-    乐咕只用于补中证首个有效 PE 之前的历史：2011-06 之后中证 PE 缺失就是缺失，
-    不得回退乐咕静态 PE，否则时效校验（assert_input_fresh）看不到缺口。
+    乐咕用于补中证首个有效 PE 之前的历史；2011-06 之后若中证 PE 出现**整段断档**
+    （如 000300 在 2012-01~02 官网缺失），用乐咕月末值兜底并记录区间——否则月末
+    调仓会看到 61 天前的值、被时效校验拒绝，让整段回测失败。兜底只发生在缺口处，
+    且会打日志，不静默改写正常的日频段。
     """
     out = cs.copy()
     out["date"] = pd.to_datetime(out["date"])
@@ -110,7 +113,15 @@ def blend_pe_erp(cs: pd.DataFrame, lg: pd.DataFrame) -> pd.DataFrame:
         # 留给下游按“缺少有效 PE”明确报错。
         out["pe_erp"] = pd.Series(float("nan"), index=out.index)
     else:
-        out["pe_erp"] = cs_pe.where(out["date"] >= first_cs, lg_pe)
+        base = cs_pe.where(out["date"] >= first_cs, lg_pe)
+        gap = base.isna() & lg_pe.notna()
+        out["pe_erp"] = base.where(~gap, lg_pe)
+        if gap.any():
+            days = out.loc[gap, "date"]
+            log(
+                f"[ERP] 中证 PE 在 {days.min().date()} ~ {days.max().date()} 有 "
+                f"{int(gap.sum())} 个交易日缺失，已用乐咕月末值兜底（回测时效检查才可通过）"
+            )
     out = out.drop(columns=["pe_lg"])
     if "name" not in out.columns:
         out["name"] = "沪深300"

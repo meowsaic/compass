@@ -1,23 +1,32 @@
 """长历史快照：中证长史、国债、黄金、美股、豆粕、乐咕 PE。"""
 from __future__ import annotations
 
+import time
+from typing import Any
+
 import pandas as pd
 
 from compass.config import Config
 from compass.domain.universes import cs_codes_from_config
 from compass.logging import log
-from compass.sources.csindex import REQUIRED_FIELDS, _extract_pe
+from compass.sources.csindex import CSINDEX_HOST_INTERVAL, REQUIRED_FIELDS, _extract_pe
 from compass.sources.http import http_get
+from compass.sources.kline import fetch_daily as fetch_kline_daily
 from compass.sources.legulegu import load_lg_pe
 from compass.storage.repositories import Store
 
 CS_LONG_DATASET = "cs_index_long"
+ETF_REAL_DATASET = "etf_real"
+
+# 综合赔率研究的主口径指数：中证全指（全A）。刻意不放进 config 的 cs 成员，
+# 避免改变现有面板/回测口径；由刷新编排单独调用。
+ODDS_INDEXES = ("000985",)
 
 
 def _cs_long(code: str) -> pd.DataFrame:
     url = "https://www.csindex.com.cn/csindex-home/perf/index-perf"
     params = {"indexCode": code, "startDate": "20050101", "endDate": "20991231"}
-    r = http_get(url, params=params, timeout=60, retries=3)
+    r = http_get(url, params=params, timeout=60, retries=4, host_interval=CSINDEX_HOST_INTERVAL)
     r.encoding = r.apparent_encoding or "utf-8"
     rows = (r.json() or {}).get("data") or []
     df = pd.DataFrame(rows)
@@ -32,9 +41,10 @@ def _cs_long(code: str) -> pd.DataFrame:
         )
     df["date"] = pd.to_datetime(df["tradeDate"].astype(str), format="%Y%m%d", errors="coerce")
     df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    df["amount"] = pd.to_numeric(df.get("tradingValue"), errors="coerce")
     pe = _extract_pe(df, code, label="[中证长史]")
     df["pe"] = pe if pe is not None else float("nan")
-    return df[["date", "close", "pe"]].dropna(subset=["date"]).sort_values("date")
+    return df[["date", "close", "pe", "amount"]].dropna(subset=["date"]).sort_values("date")
 
 
 def _treasury_long() -> pd.DataFrame:
@@ -126,6 +136,13 @@ def refresh_long(store: Store, config: Config | None = None) -> dict[str, int]:
         except Exception as exc:  # noqa: BLE001
             log(f"[{spec['title']}] 刷新失败：{exc}")
     try:
+        etf_real = refresh_etf_real(store)
+        out["etf_real"] = int((etf_real.get("counts") or {}).get("rows", 0))
+        for detail in (etf_real.get("failed") or {}).values():
+            log(f"[ETF真实] 部分失败：{detail}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[ETF真实] 刷新失败：{exc}")
+    try:
         out["legulegu_pe"] = len(load_lg_pe(refresh=True, store=store, raise_on_failure=True))
     except Exception as exc:  # noqa: BLE001
         log(f"[乐咕] 刷新失败：{exc}")
@@ -142,7 +159,7 @@ def refresh_cs_long(store: Store, code: str) -> int:
     """刷新单个中证指数长历史；失败直接抛出，由调用方记失败状态。"""
     df = _cs_long(code)
     store.market.register_dataset(CS_LONG_DATASET, "中证指数长历史", "input", provider="中证指数")
-    return store.market.upsert_series(CS_LONG_DATASET, code, df, ["close", "pe"], name=code)
+    return store.market.upsert_series(CS_LONG_DATASET, code, df, ["close", "pe", "amount"], name=code)
 
 
 def refresh_asset(store: Store, dataset: str) -> int:
@@ -151,3 +168,42 @@ def refresh_asset(store: Store, dataset: str) -> int:
     df = spec["fn"]()
     store.market.register_dataset(dataset, spec["title"], "input", provider=spec["provider"])
     return store.market.upsert_series(dataset, spec["ref"], df, spec["fields"], name=spec["name"])
+
+
+def refresh_etf_real(store: Store) -> dict[str, Any]:
+    """用备用 K 线源补齐 etf_real 的场内价格序列（仅 ``*_sina`` 结尾的 ref）。
+
+    etf_real 是历史迁移数据：同一代码同时存了 ``*_sina``（场内收盘价）与
+    ``*_nav``（净值），两者量纲不同，价格 K 线只能续写 ``*_sina``，绝不能写入
+    ``*_nav``；场外基金代码没有交易所 K 线也跳过。只追加库内最新日期之后的
+    新行，不覆盖历史归档值。
+    """
+    out: dict[str, Any] = {"counts": {}, "failed": {}}
+    last_by_ref = store.market.latest_dates(ETF_REAL_DATASET)
+    targets = sorted(ref for ref in last_by_ref if str(ref).endswith("_sina"))
+    out["counts"]["refs"] = len(targets)
+    if not targets:
+        return out
+    rows = 0
+    updated = 0
+    failed: list[str] = []
+    for ref in targets:
+        code = str(ref).split("_", 1)[0]
+        last = pd.Timestamp(last_by_ref[ref])
+        try:
+            start = (last + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+            frame = fetch_kline_daily(code, start=start)
+        except Exception as exc:  # noqa: BLE001
+            failed.append(f"{ref}({type(exc).__name__})")
+            continue
+        tail = frame[frame["date"] > last][["date", "close"]]
+        if tail.empty:
+            continue
+        rows += store.market.upsert_series(ETF_REAL_DATASET, str(ref), tail, ["close"], name="")
+        updated += 1
+        time.sleep(0.05)
+    out["counts"].update({"updated": updated, "rows": rows})
+    if failed:
+        out["failed"]["etf_real"] = f"{len(failed)} 个标的失败：" + ", ".join(failed[:8])
+    log(f"[ETF真实] 补齐 {updated}/{len(targets)} 条价格序列，新增 {rows} 行")
+    return out

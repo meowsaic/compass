@@ -33,12 +33,16 @@ CREATE TABLE IF NOT EXISTS series_meta (
   PRIMARY KEY (dataset, ref, field)
 );
 
+-- release_date 是「最早可用日」：低频数据（GDP 等）的发布日与所属期不同，
+-- 研究层必须按 release_date 对齐而不是按 date 回填，否则会引入前视偏差。
+-- NULL 表示「收盘即得」，语义等同于 date。
 CREATE TABLE IF NOT EXISTS observations (
   dataset TEXT NOT NULL,
   ref TEXT NOT NULL DEFAULT '',
   date TEXT NOT NULL,
   field TEXT NOT NULL,
   value REAL,
+  release_date TEXT,
   PRIMARY KEY (dataset, ref, date, field)
 ) WITHOUT ROWID;
 

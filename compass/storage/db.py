@@ -237,12 +237,24 @@ def _migrate_to_8(conn: sqlite3.Connection) -> None:
     _exec_schema(conn)
 
 
+def _migrate_to_9(conn: sqlite3.Connection) -> None:
+    """v9：观测增加 release_date（最早可用日），支持低频数据的时点对齐。
+
+    NULL 语义为「date 当日可得」，因此存量数据无需回填；新增列对已有行
+    只是元数据变更，不改变主键与查询路径。
+    """
+    if "release_date" not in _table_columns(conn, "observations"):
+        conn.execute("ALTER TABLE observations ADD COLUMN release_date TEXT")
+    _exec_schema(conn)
+
+
 MIGRATIONS: dict[int, tuple[str, callable]] = {
     4: ("artifact_history_and_quality_indexes", _migrate_to_4),
     5: ("transaction_total_order", _migrate_to_5),
     6: ("etf_index_catalog", _migrate_to_6),
     7: ("fund_equity_catalog", _migrate_to_7),
     8: ("stock_industry_map", _migrate_to_8),
+    9: ("observation_release_date", _migrate_to_9),
 }
 
 
@@ -250,6 +262,7 @@ REQUIRED_COLUMNS = {
     "transactions": {"seq"},
     "artifacts": {"config_hash", "engine_version"},
     "fetch_log": {"run_id"},
+    "observations": {"release_date"},
 }
 
 
@@ -288,6 +301,8 @@ def _repair_current_structure(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE transactions ADD COLUMN seq INTEGER")
     if "fetch_log" in tables and "run_id" not in _table_columns(conn, "fetch_log"):
         conn.execute("ALTER TABLE fetch_log ADD COLUMN run_id TEXT NOT NULL DEFAULT ''")
+    if "observations" in tables and "release_date" not in _table_columns(conn, "observations"):
+        conn.execute("ALTER TABLE observations ADD COLUMN release_date TEXT")
     if "artifacts" in tables:
         artifact_columns = _table_columns(conn, "artifacts")
         for name, ddl in (

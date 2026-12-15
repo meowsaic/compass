@@ -16,6 +16,8 @@ log = logging.getLogger(__name__)
 _local = threading.local()
 _rate_lock = threading.Lock()
 _next_slot = 0.0
+_host_lock = threading.Lock()
+_host_next: dict[str, float] = {}
 
 # TLS 默认校验证书；只有 config.json 的 sources.tls.insecure_hosts 显式列出的主机
 # 才关闭校验。策略由 load_config 刷新，缺省为空集会覆盖所有数据源。
@@ -91,8 +93,32 @@ def throttle(rate: float) -> None:
         time.sleep(delay)
 
 
+def throttle_host(url: str, interval: float) -> None:
+    """同一主机的最小请求间隔。
+
+    中证/东财等站点在连续密集请求后会返回 403/空页，即使总量不大；
+    按主机留出间隔比全局 qps 更能避免“同一接口连续调用触发封禁”。
+    """
+    if interval <= 0:
+        return
+    host = (urlsplit(url).hostname or "").lower()
+    if not host:
+        return
+    with _host_lock:
+        now = time.monotonic()
+        slot = max(now, _host_next.get(host, 0.0))
+        _host_next[host] = slot + interval
+    delay = slot - time.monotonic()
+    if delay > 0:
+        time.sleep(delay)
+
+
 def with_retry(fn, *, attempts: int = 3, base_delay: float = 1.5):
-    """交易所/网页接口偶发超时；同一请求短退避重试，避免单日抖动让整段数据落空。"""
+    """交易所/网页接口偶发超时；同一请求短退避重试，避免单日抖动让整段数据落空。
+
+    限流类错误（Push2RateLimitError / HTTP 429）退避更长：这类错误短时间重试
+    只会延长封禁，必须给服务端恢复窗口。
+    """
     last: Exception | None = None
     for i in range(attempts):
         try:
@@ -100,9 +126,58 @@ def with_retry(fn, *, attempts: int = 3, base_delay: float = 1.5):
         except Exception as exc:  # noqa: BLE001
             last = exc
             if i < attempts - 1:
-                time.sleep(base_delay * (i + 1))
+                delay = base_delay * (i + 1)
+                if is_rate_limit(exc):
+                    delay = max(delay, 6.0 * (i + 1))
+                time.sleep(delay)
     assert last is not None
     raise last
+
+
+def is_rate_limit(exc: BaseException) -> bool:
+    """识别限流类错误：名称含 RateLimit、HTTP 429/403、Too Many Requests。"""
+    text = f"{type(exc).__name__} {exc}"
+    return (
+        "RateLimit" in text
+        or "429" in text
+        or "Too Many Requests" in text
+        or "HTTP 403" in text
+        or "Forbidden" in text
+    )
+
+
+def parallel_map(
+    items: list,
+    fn,
+    *,
+    workers: int = 6,
+    rate: float = 10.0,
+) -> tuple[list, dict[str, str]]:
+    """线程池批量执行：全局限速 + 单任务失败隔离。
+
+    用于「逐股/逐基金」这类 N 次独立请求的场景：连接复用 + 并发能把抓取时间
+    从 O(N×延迟) 压到 O(N×延迟/workers)。限速是全局限速，避免并发把服务端打挂。
+    返回 (成功结果列表, {失败键: 错误})，调用方自己决定失败是否阻断。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    results: list = []
+    errors: dict[str, str] = {}
+
+    def worker(item):
+        throttle(rate)
+        try:
+            return item, fn(item), None
+        except Exception as exc:  # noqa: BLE001
+            return item, None, exc
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for item, value, exc in pool.map(worker, items):
+            if exc is None:
+                results.append(value)
+            else:
+                errors[str(item)] = f"{type(exc).__name__} {str(exc)[:120]}"
+    return results, errors
 
 
 def page_headers(referer: str = "https://fundf10.eastmoney.com/", *, ajax: bool = False) -> dict[str, str]:
@@ -132,24 +207,34 @@ def http_get(
     timeout: int = 25,
     retries: int = 3,
     headers: dict | None = None,
+    host_interval: float = 0.0,
 ) -> requests.Response:
     """直连优先，失败后走系统代理；适配本机网络环境。
 
-    证书校验固定由 tls_verify 决定：调用方无法传入 verify=False，只有显式配置的
-    例外主机才关闭校验，并在关闭/失败时记录警告。
+    连接复用：走线程内共享 Session，避免每次请求重新 TLS 握手（批量抓取时
+    单次握手 100-300ms，累计是主要开销）。证书校验固定由 tls_verify 决定：
+    调用方无法传入 verify=False，只有显式配置的例外主机才关闭校验，并在
+    关闭/失败时记录警告。``host_interval`` 为同一主机的最小请求间隔，
+    用于中证这类“短时间连续请求就 403”的站点；403/429 会退避后重试。
     """
     h = {"User-Agent": UA, "Accept": "*/*"}
     if headers:
         h.update(headers)
     verify = tls_verify(url)
+    sess = session()
     last_err: Exception | None = None
     for i in range(retries):
+        throttle_host(url, host_interval)
         try:
-            s = requests.Session()
-            s.trust_env = False
-            r = s.get(url, params=params, headers=h, timeout=timeout, verify=verify)
+            r = sess.get(url, params=params, headers=h, timeout=timeout, verify=verify)
             if r.status_code == 200:
                 return r
+            if r.status_code in (403, 429):
+                label = "Forbidden" if r.status_code == 403 else "Too Many Requests"
+                last_err = RuntimeError(f"HTTP {r.status_code} {label}")
+                # 站点限流/临时封禁：给服务端恢复窗口，短重试只会延长封禁。
+                time.sleep(4.0 * (i + 1) if r.status_code == 403 else 5.0 * (i + 1))
+                continue
             last_err = RuntimeError(f"HTTP {r.status_code}")
         except Exception as e:  # noqa: BLE001
             if _tls_error(e):

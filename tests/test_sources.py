@@ -279,3 +279,89 @@ def test_fund_industry_direct_request_verifies_certificate(monkeypatch) -> None:
     sections = fund_industry._fetch_sections("000001", 2026, 6, 2.5)
     assert seen == [True]
     assert sections and sections[0]["scope"] == "full"
+
+
+def test_http_get_retries_after_403_and_recovers(monkeypatch) -> None:
+    """中证短时 403（限流）必须退避重试后恢复，而不是直接让整批失败。"""
+    from compass.sources import http as http_mod
+
+    http_mod.configure_tls_policy({})
+    statuses = [403, 200]
+    calls: list[int] = []
+
+    class Response:
+        def __init__(self, status_code: int) -> None:
+            self.status_code = status_code
+
+    def fake_get(self, url, **kwargs):
+        calls.append(1)
+        return Response(statuses.pop(0))
+
+    monkeypatch.setattr(http_mod.requests.Session, "get", fake_get)
+    monkeypatch.setattr(http_mod.time, "sleep", lambda _seconds: None)
+    response = http_mod.http_get("https://www.csindex.com.cn/csindex-home/perf/index-perf", retries=3)
+    assert response.status_code == 200
+    assert len(calls) == 2
+
+
+def test_kline_normalize_and_parse_sources() -> None:
+    from compass.sources import kline
+
+    assert kline.normalize_symbol("513500") == "sh513500"
+    assert kline.normalize_symbol("159985") == "sz159985"
+    assert kline.normalize_symbol("430047") == "bj430047"
+    payload = {
+        "data": {
+            "sh513500": {
+                "day": [["2026-12-14", "2.50", "2.54", "2.55", "2.49", "1000", "253"]]
+            }
+        }
+    }
+    frame = kline.parse_tencent(payload, "sh513500")
+    assert len(frame) == 1
+    assert float(frame["close"].iloc[0]) == pytest.approx(2.54)
+    text = (
+        'var x=([{"day":"2026-12-14","open":"2.5","high":"2.55","low":"2.49",'
+        '"close":"2.54","volume":"1000"}]);'
+    )
+    sina = kline.parse_sina(text)
+    assert len(sina) == 1
+    assert float(sina["close"].iloc[0]) == pytest.approx(2.54)
+
+
+def test_refresh_etf_real_only_extends_sina_price_refs(store, monkeypatch) -> None:
+    from compass.sources import long_history as lh
+
+    store.market.upsert_series(
+        "etf_real", "513500_标普500ETF博时_sina",
+        pd.DataFrame({"date": ["2026-12-03"], "close": [2.589]}), ["close"],
+    )
+    store.market.upsert_series(
+        "etf_real", "513500_标普500ETF博时_nav",
+        pd.DataFrame({"date": ["2026-12-03"], "close": [2.600]}), ["close"],
+    )
+    calls: list[tuple[str, str]] = []
+
+    def fake_fetch(code, start=None, **kwargs):
+        calls.append((code, str(start)))
+        return pd.DataFrame(
+            {
+                "date": pd.to_datetime(["2026-12-03", "2026-12-04"]),
+                "open": [2.58, 2.59],
+                "close": [2.589, 2.60],
+                "high": [2.6, 2.61],
+                "low": [2.57, 2.58],
+                "volume": [1.0, 2.0],
+                "amount": [1.0, 2.0],
+            }
+        )
+
+    monkeypatch.setattr(lh, "fetch_kline_daily", fake_fetch)
+    out = lh.refresh_etf_real(store)
+    assert out["counts"]["refs"] == 1
+    assert out["counts"]["updated"] == 1
+    assert calls == [("513500", "2026-12-04")]
+    price = store.market.load_frame("etf_real", ref="513500_标普500ETF博时_sina")
+    assert pd.Timestamp("2026-12-04") in price.index
+    nav = store.market.load_frame("etf_real", ref="513500_标普500ETF博时_nav")
+    assert pd.Timestamp("2026-12-04") not in nav.index

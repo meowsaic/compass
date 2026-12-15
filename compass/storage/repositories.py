@@ -81,8 +81,12 @@ class MarketStore:
         ref: str,
         df: pd.DataFrame,
         fields: list[str],
-    ) -> list[tuple[str, str, str, str, float]]:
-        """把 DataFrame 展开为观测行；无有效日期或数值时返回空列表。"""
+    ) -> list[tuple[str, str, str, str, float, str | None]]:
+        """把 DataFrame 展开为观测行；无有效日期或数值时返回空列表。
+
+        `release_date` 列（可选）写入「最早可用日」：低频数据必须按它做时点
+        对齐，缺列时留空（NULL 语义为 date 当日可得）。
+        """
         if df is None or df.empty:
             return []
         frame = df.copy()
@@ -95,16 +99,21 @@ class MarketStore:
         frame = frame.dropna(subset=["_date"])
         if frame.empty:
             return []
+        if "release_date" in frame.columns:
+            releases = pd.to_datetime(frame["release_date"], errors="coerce")
+        else:
+            releases = pd.Series([pd.NaT] * len(frame), index=frame.index)
 
-        rows: list[tuple[str, str, str, str, float]] = []
+        rows: list[tuple[str, str, str, str, float, str | None]] = []
         for field in fields:
             if field not in frame.columns:
                 continue
             values = pd.to_numeric(frame[field], errors="coerce")
-            for date, value in zip(frame["_date"], values, strict=False):
+            for date, value, release in zip(frame["_date"], values, releases, strict=False):
                 if pd.isna(value):
                     continue
-                rows.append((dataset, ref, date.strftime("%Y-%m-%d"), field, float(value)))
+                rel = None if pd.isna(release) else release.strftime("%Y-%m-%d")
+                rows.append((dataset, ref, date.strftime("%Y-%m-%d"), field, float(value), rel))
         return rows
 
     def _write_series(
@@ -112,7 +121,7 @@ class MarketStore:
         conn: sqlite3.Connection,
         dataset: str,
         ref: str,
-        rows: list[tuple[str, str, str, str, float]],
+        rows: list[tuple[str, str, str, str, float, str | None]],
         fields: list[str],
         *,
         name: str,
@@ -126,8 +135,10 @@ class MarketStore:
         )
         conn.executemany(
             """
-            INSERT INTO observations(dataset,ref,date,field,value) VALUES(?,?,?,?,?)
-            ON CONFLICT(dataset,ref,date,field) DO UPDATE SET value=excluded.value
+            INSERT INTO observations(dataset,ref,date,field,value,release_date)
+            VALUES(?,?,?,?,?,?)
+            ON CONFLICT(dataset,ref,date,field) DO UPDATE SET
+              value=excluded.value, release_date=excluded.release_date
             """,
             rows,
         )
@@ -219,8 +230,15 @@ class MarketStore:
         fields: list[str] | None = None,
         start: str | None = None,
         end: str | None = None,
+        *,
+        with_release: bool = False,
     ) -> pd.DataFrame:
-        sql = "SELECT dataset,ref,date,field,value FROM observations WHERE dataset=?"
+        columns = "dataset,ref,date,field,value"
+        if with_release:
+            # available_date 是研究层唯一该用的时点：低频数据取发布日，
+            # 其余取观测日（NULL 兼容存量行）。
+            columns += ",COALESCE(release_date,date) AS available_date"
+        sql = f"SELECT {columns} FROM observations WHERE dataset=?"
         args: list[Any] = [dataset]
         if ref is not None:
             sql += " AND ref=?"
@@ -238,8 +256,13 @@ class MarketStore:
         with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             out = pd.read_sql_query(sql, conn, params=args)
         if out.empty:
-            return pd.DataFrame(columns=["dataset", "ref", "date", "field", "value"])
+            empty = ["dataset", "ref", "date", "field", "value"]
+            if with_release:
+                empty.append("available_date")
+            return pd.DataFrame(columns=empty)
         out["date"] = pd.to_datetime(out["date"])
+        if with_release:
+            out["available_date"] = pd.to_datetime(out["available_date"])
         return out
 
     def load_frame(
@@ -400,8 +423,9 @@ class MarketStore:
 
         target_period 为 None 时只补完全没有记录的基金；给出目标期时，
         已披露新期但库内仍是旧期的基金会重新进入清单，形成可恢复的抓取进度。
-        排序按“从未尝试 -> 最久未尝试”推进，失败/空页的基金不会被永久跳过，
-        也不会因为 max_fetch 截断而永远占住队首。
+        排序按“最近失败 -> 从未尝试 -> 最久未尝试”推进：失败/空页的基金必须
+        优先重试，否则它们按 last_at 排到队尾，每轮都被 max_fetch 截断，
+        形成永远补不齐的尾部缺口。
         """
         sql = """
         SELECT f.code FROM fund_catalog f
@@ -409,7 +433,10 @@ class MarketStore:
           SELECT ref, MAX(date) AS last FROM observations WHERE dataset=? GROUP BY ref
         ) o ON o.ref=f.code
         LEFT JOIN (
-          SELECT ref, MAX(at) AS last_at FROM fetch_log WHERE dataset=? GROUP BY ref
+          SELECT fl.ref, fl.status, fl.at AS last_at
+          FROM fetch_log fl JOIN (
+            SELECT ref, MAX(id) AS id FROM fetch_log WHERE dataset=? GROUP BY ref
+          ) m ON m.id=fl.id
         ) l ON l.ref=f.code
         WHERE o.last IS NULL
         """
@@ -417,7 +444,10 @@ class MarketStore:
         if target_period:
             sql += " OR o.last < ?"
             args.append(str(target_period)[:10])
-        sql += " ORDER BY CASE WHEN l.last_at IS NULL THEN 0 ELSE 1 END, l.last_at, f.code"
+        sql += (
+            " ORDER BY CASE WHEN l.status='failed' THEN 0"
+            " WHEN l.last_at IS NULL THEN 1 ELSE 2 END, l.last_at, f.code"
+        )
         with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(sql, args).fetchall()
         return [str(r["code"]) for r in rows]
@@ -678,6 +708,31 @@ class MarketStore:
                 (dataset,),
             ).fetchall()
         return {str(r["ref"]) for r in rows}
+
+    def fetch_status_for(self, dataset: str, ref: str) -> dict[str, Any] | None:
+        """指定 dataset+ref 的最新一条抓取状态；用于清理旧日志键残留。"""
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
+            row = conn.execute(
+                "SELECT dataset,ref,status,message,at FROM fetch_log "
+                "WHERE dataset=? AND ref=? ORDER BY id DESC LIMIT 1",
+                (dataset, ref),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def latest_failed_entries(self) -> list[dict[str, Any]]:
+        """每个 dataset+ref 最近一次状态为 failed 的记录，用于定向重试。"""
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
+            rows = conn.execute(
+                """
+                SELECT f.dataset, f.ref, f.message, f.at
+                FROM fetch_log f JOIN (
+                  SELECT dataset, ref, MAX(id) AS id FROM fetch_log GROUP BY dataset, ref
+                ) latest ON latest.id=f.id
+                WHERE f.status='failed'
+                ORDER BY f.at DESC, f.dataset, f.ref
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def latest_fetch_status(self) -> dict[str, dict[str, Any]]:
         with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:

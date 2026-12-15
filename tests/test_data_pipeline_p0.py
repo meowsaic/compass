@@ -255,10 +255,20 @@ def _stub_core_sources(monkeypatch, refresh_mod) -> None:
     monkeypatch.setattr(refresh_mod, "load_lg_pe", lambda *a, **k: pd.DataFrame())
     monkeypatch.setattr(refresh_mod.long_history, "refresh_cs_long", lambda *a, **k: 0)
     monkeypatch.setattr(refresh_mod.long_history, "refresh_asset", lambda *a, **k: 0)
+    monkeypatch.setattr(
+        refresh_mod.long_history, "refresh_etf_real",
+        lambda *a, **k: {"counts": {"rows": 0}, "failed": {}},
+    )
     monkeypatch.setattr(refresh_mod, "refresh_etf_quotes", lambda *a, **k: 0)
     monkeypatch.setattr(refresh_mod, "refresh_portfolio_quotes", lambda *a, **k: 0)
     monkeypatch.setattr(refresh_mod.margin, "fetch_margin", lambda *a, **k: 0)
     monkeypatch.setattr(refresh_mod.treasury, "refresh", lambda *a, **k: 0)
+    # 综合赔率输入源：测试不得真实联网。
+    monkeypatch.setattr(refresh_mod, "refresh_all_a_valuation", lambda *a, **k: {"counts": {}, "failed": {}})
+    for module_name in ("macro_cn", "market_monthly", "bond_index", "fund_issuance", "market_snapshot"):
+        monkeypatch.setattr(getattr(refresh_mod, module_name), "refresh", lambda *a, **k: 0)
+    monkeypatch.setattr(refresh_mod.market_history, "is_backfilled", lambda *a, **k: True)
+    monkeypatch.setattr(refresh_mod.market_history, "recent_missing_days", lambda *a, **k: [])
     for module_name in ("national_team", "etf_universe", "fund_position", "fund_industry"):
         monkeypatch.setattr(
             getattr(refresh_mod, module_name), "refresh",
@@ -341,8 +351,9 @@ def test_refresh_all_includes_long_history(store, monkeypatch) -> None:
     monkeypatch.setattr(refresh_mod.long_history, "refresh_asset", lambda s, d: asset_seen.append(d) or 0)
 
     report = refresh_mod.refresh_all(store, config)
-    assert cs_seen == lh.configured_cs_codes(config)
-    assert asset_seen == ["gold", "spx", "soybean"]
+    # 长历史包含配置内标的 + 综合赔率专用的中证全指（000985），后者不进面板。
+    assert cs_seen == list(lh.configured_cs_codes(config)) + list(lh.ODDS_INDEXES)
+    assert asset_seen == ["gold", "spx", "ndx", "soybean"]
     assert report.steps["gold"] == "ok"
 
 

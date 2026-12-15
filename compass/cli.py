@@ -85,7 +85,13 @@ def cmd_update(args: argparse.Namespace) -> None:
 
         n = refresh_portfolio_quotes(store)
         log(f"[行情] 刷新 {n} 只")
-    run_update(store, config, fetch=not getattr(args, "no_fetch", False), log=log)
+    run_update(
+        store,
+        config,
+        fetch=not getattr(args, "no_fetch", False),
+        backfill=bool(getattr(args, "backfill", False)),
+        log=log,
+    )
 
 
 def cmd_all(args: argparse.Namespace) -> None:
@@ -214,13 +220,16 @@ def cmd_research(args: argparse.Namespace) -> None:
 
         mode = str(getattr(args, "mode", None) or "point_in_time")
         data_dir = getattr(args, "data_dir", None)
-        payload = run_odds_research(config.raw, panels, store, mode=mode, data_dir=data_dir)
+        freq = str(getattr(args, "freq", None) or "monthly")
+        payload = run_odds_research(
+            config.raw, panels, store, mode=mode, data_dir=data_dir, freq=freq
+        )
         cov = payload["coverage"]
         if mode == MODE_ARTICLE:
             log("[研究] 警告：article_replication 口径使用全样本 P25/P75，含前视偏差，仅作对照")
         log(
-            "[研究] 已写入 文档/研究/odds_research.md"
-            f"（口径 {mode}；可算 {cov['usable']}/{cov['indicators_total']} 项、"
+            f"[研究] 已写入 文档/研究/odds_research{'' if freq == 'monthly' else '_' + freq}.md"
+            f"（口径 {mode}、频率 {freq}；可算 {cov['usable']}/{cov['indicators_total']} 项、"
             f"缺 {cov['missing']} 项，合成覆盖率 {cov['composite_latest']:.0%}）"
         )
     elif what == "odds-proxy":
@@ -464,6 +473,38 @@ def cmd_data(args: argparse.Namespace) -> None:
         )
         print(f"数据库已是 v{SCHEMA_VERSION}；迁移前备份：{backup_path or '无需迁移'}")
         return
+    if action == "retry-failed":
+        from compass.services.refresh import retry_failed
+
+        dry_run = bool(getattr(args, "dry_run", False))
+        store = _store(args, initialize=not dry_run, require_current=True)
+        result = retry_failed(
+            store,
+            _config(args),
+            dataset=getattr(args, "dataset", None),
+            dry_run=dry_run,
+            log=log,
+        )
+        if _json_output(args):
+            _print_json(result)
+            return
+        steps = "、".join(result.get("steps") or []) or "无"
+        print(f"失败记录 {result['entries']} 条；待补步骤：{steps}")
+        for gap in result.get("gaps") or []:
+            print(f"- 缺口 {gap['dataset']} 最新期 {gap['target']} 缺 {gap['missing']} 只")
+        if result.get("unmatched"):
+            print(f"- 未匹配到刷新步骤的失败记录 {len(result['unmatched'])} 类（示例：{result['unmatched'][:3]}）")
+        run = result.get("run")
+        if run:
+            print(f"补齐结果：{run['status']}（run_id={run['run_id']}）")
+            for name, status in run["steps"].items():
+                print(f"- {name}: {status}")
+            if run["failures"]:
+                detail = "; ".join(f"{k}: {v}" for k, v in list(run["failures"].items())[:6])
+                print(f"仍失败 {len(run['failures'])} 项：{detail}")
+        elif result.get("dry_run"):
+            print("dry-run：未执行任何联网请求")
+        return
     # 查看/质量不迁移且要求当前结构；备份/导出允许旧库，方便迁移前留档。
     readonly_any_version = action in ("backup", "export")
     store = _store(
@@ -471,6 +512,23 @@ def cmd_data(args: argparse.Namespace) -> None:
         initialize=action not in ("status", "backup", "export", "quality"),
         require_current=not readonly_any_version,
     )
+    if action == "backfill-snapshot":
+        from compass.sources.market_history import backfill
+
+        result = backfill(
+            store,
+            years=int(getattr(args, "years", 1) or 1),
+            workers=int(getattr(args, "workers", 6) or 6),
+            limit=getattr(args, "limit", None),
+        )
+        if _json_output(args):
+            _print_json(result)
+        else:
+            print(
+                f"回补完成：{result['rows']} 行（{result['first']} ~ {result['last']}），"
+                f"股票 {result['codes']} 只，失败 {result['failed']} 只"
+            )
+        return
     if action == "prune-runs":
         keep = args.keep if getattr(args, "keep", None) is not None else _config(args).artifact_runs_keep
         result = store.artifacts.prune_runs(keep, dry_run=bool(getattr(args, "dry_run", False)))
@@ -625,11 +683,21 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("update", help="刷新数据、重算分析并写入产物")
     p.add_argument("--refresh-quotes", action="store_true")
     p.add_argument("--no-fetch", action="store_true", help="只本地重算，不联网")
+    p.add_argument(
+        "--backfill",
+        action="store_true",
+        help="强制重跑赔率历史横截面回补（默认仅在历史缺失时自动执行一次）",
+    )
     p.set_defaults(func=cmd_update)
 
     p = sub.add_parser("all", help="update + backtest + validation")
     p.add_argument("--refresh-quotes", action="store_true")
     p.add_argument("--no-fetch", action="store_true", help="只本地重算，不联网")
+    p.add_argument(
+        "--backfill",
+        action="store_true",
+        help="强制重跑赔率历史横截面回补（默认仅在历史缺失时自动执行一次）",
+    )
     p.set_defaults(func=cmd_all)
 
     p = sub.add_parser("check", help="终端查看当前结论")
@@ -694,6 +762,20 @@ def build_parser() -> argparse.ArgumentParser:
     q = dsub.add_parser("quality", help="检查数据新鲜度与缺失")
     q.add_argument("--json", action="store_true")
     q.set_defaults(func=cmd_data)
+    q = dsub.add_parser(
+        "backfill-snapshot",
+        help="回补全市场历史宽度/集中度（逐股日K聚合，只落聚合值）",
+    )
+    q.add_argument(
+        "--years",
+        type=int,
+        default=1,
+        help="回补年数（默认 1；≤4 走新浪 JSONP，>4 走新浪全历史/东财/腾讯轮换，20 年约 15 分钟）",
+    )
+    q.add_argument("--workers", type=int, default=6, help="并发请求数（默认 6）")
+    q.add_argument("--limit", type=int, default=None, help="只处理前 N 只股票（调试/抽样用）")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_data)
     q = dsub.add_parser("repair-sw", help="审计/补全申万历史缺失估值字段")
     q.add_argument("--fill", action="store_true")
     q.add_argument("--json", action="store_true")
@@ -734,6 +816,14 @@ def build_parser() -> argparse.ArgumentParser:
     q.set_defaults(func=cmd_data)
     q = dsub.add_parser("refresh-long")
     q.set_defaults(func=cmd_data)
+    q = dsub.add_parser(
+        "retry-failed",
+        help="按 fetch_log 失败清单与基金报告期缺口定向重抓（不重跑整轮 update）",
+    )
+    q.add_argument("--dataset", help="只处理指定数据集（如 fund_positions）")
+    q.add_argument("--dry-run", action="store_true", help="只列出将重抓的清单，不联网不写库")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_data)
 
     p = sub.add_parser("baseline-compare", help="逐期比较冻结 v5 与当前回测")
     p.add_argument(
@@ -762,6 +852,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["point_in_time", "article_replication"],
         default="point_in_time",
         help="odds 口径：point_in_time（默认，唯一可评估）/ article_replication（含前视偏差，仅对照）",
+    )
+    p.add_argument(
+        "--freq",
+        choices=["monthly", "daily"],
+        default="monthly",
+        help="odds 频率：monthly（默认，原文口径）/ daily（交易日重算，窗口按月×21 换算）",
     )
     p.set_defaults(func=cmd_research)
 

@@ -13,6 +13,27 @@ SW_COLUMNS = ["date", "code", "name", "close", "pe", "pb", "dy"]
 # 取 29 而不是 31：允许个别行业当月确无估值，但截断响应（历史实测只回 10~16 个）
 # 必须被判为失败，不能把残缺月份当成“该月只有这些行业”写入。
 MIN_INDUSTRIES = 29
+AKSHARE_ATTEMPTS = 2
+AKSHARE_PAUSE = 0.8
+
+
+def _retry_call(fn, *, attempts: int = AKSHARE_ATTEMPTS, pause: float = AKSHARE_PAUSE):
+    """akshare 偶发超时/连接重置：只在网络类异常时短退避重试。
+
+    KeyError/TypeError/ValueError 属于解析或“该期无数据”的信号，重试不会变好。
+    """
+    last: Exception | None = None
+    for i in range(attempts):
+        try:
+            return fn()
+        except (KeyError, TypeError, ValueError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if i < attempts - 1:
+                time.sleep(pause * (i + 1))
+    assert last is not None
+    raise last
 
 
 def _normalize(df: pd.DataFrame) -> pd.DataFrame:
@@ -59,7 +80,7 @@ def refresh_monthly(store: Store, *, force: bool = False, months: int = 6) -> in
     import akshare as ak
 
     latest = store.market.latest_date("sw_monthly")
-    dates_df = ak.index_analysis_week_month_sw(symbol="month")
+    dates_df = _retry_call(lambda: ak.index_analysis_week_month_sw(symbol="month"))
     all_dates = pd.to_datetime(dates_df["date"]).sort_values()
     if all_dates.empty:
         raise RuntimeError("[申万月度] 报告期日历为空，无法判断需要补哪些月份")
@@ -113,7 +134,7 @@ def refresh_weekly(store: Store, *, start: str = "2006-10-01", force: bool = Fal
     """
     import akshare as ak
 
-    dates_df = ak.index_analysis_week_month_sw(symbol="week")
+    dates_df = _retry_call(lambda: ak.index_analysis_week_month_sw(symbol="week"))
     all_dates = pd.to_datetime(dates_df["date"]).sort_values()
     existing = store.market.load_wide("sw_weekly", "close")
     # 早期年份（申万旧分类）本来就只有 16 个行业有估值，这是历史真值而非缺失，
@@ -125,11 +146,13 @@ def refresh_weekly(store: Store, *, start: str = "2006-10-01", force: bool = Fal
     ]
     total = 0
     written = 0
+    absent_weeks = 0
     request_errors: list[str] = []
     parse_regressions: list[str] = []
     for i, d in enumerate(use_dates, 1):
         frame = None
         payload_seen = False
+        week_absent = False
         probe_errors = 0
         # 日历接口给出的“周日期”与数据接口的发布日期偶尔差一天（如 2009-11-05
         # 实际发布在 11-06），且部分早期周只返回十几个行业。先在邻近日期里找一份
@@ -137,7 +160,16 @@ def refresh_weekly(store: Store, *, start: str = "2006-10-01", force: bool = Fal
         for offset in (0, 1, -1, 2, -2):
             probe = d + pd.Timedelta(days=offset)
             try:
-                candidate = ak.index_analysis_weekly_sw(symbol="一级行业", date=probe.strftime("%Y%m%d"))
+                candidate = _retry_call(
+                    lambda p=probe: ak.index_analysis_weekly_sw(
+                        symbol="一级行业", date=p.strftime("%Y%m%d")
+                    )
+                )
+            except KeyError:
+                # akshare 对无报告的周（如 2009-12-31 年末周）返回缺“发布日期”的表并抛
+                # KeyError，这是“该周无报告”，不是网络错误，不能算请求失败。
+                week_absent = True
+                continue
             except Exception:  # noqa: BLE001
                 probe_errors += 1
                 continue
@@ -157,6 +189,8 @@ def refresh_weekly(store: Store, *, start: str = "2006-10-01", force: bool = Fal
                 parse_regressions.append(str(d.date()))
             elif probe_errors:
                 request_errors.append(str(d.date()))
+            elif week_absent:
+                absent_weeks += 1
             log(f"[申万周度] {d.date()} 附近无完整数据，跳过")
             time.sleep(0.02)
             continue
@@ -184,7 +218,7 @@ def refresh_weekly(store: Store, *, start: str = "2006-10-01", force: bool = Fal
             f"[申万周度] 请求失败 {len(request_errors)} 周、解析异常 {len(parse_regressions)} 周，"
             f"已写入 {written}/{len(use_dates)} 周"
         )
-    if use_dates and total == 0:
+    if use_dates and total == 0 and absent_weeks < len(use_dates):
         raise RuntimeError(f"[申万周度] {len(use_dates)} 个待补周均未返回可用数据")
     if total:
         log(f"[申万周度] 新增 {total} 行，{written} 个周报，最新 {all_dates.max().date()}")

@@ -27,6 +27,7 @@ def _full_inputs(months: int = 240) -> odds.RawInputs:
         {
             "pe_all_a": pd.Series(pe, index=cal),
             "gdp_yoy": gdp,
+            "gdp_ttm": pd.Series(100000 + 800 * np.arange(n), index=cal),
             "total_mcap": pd.Series(30 + np.linspace(0, 40, n), index=cal),
             "pb_median": pd.Series(2.5 + 1.2 * np.sin(np.linspace(0, 7 * np.pi, n)), index=cal),
             "broken_net": pd.Series(5 + 4 * np.cos(np.linspace(0, 7 * np.pi, n)), index=cal),
@@ -84,7 +85,10 @@ def _panels(cal: pd.DatetimeIndex, margin: pd.DataFrame | None = None) -> tuple[
     )
     store = SimpleNamespace(
         market=SimpleNamespace(
-            load_frame=lambda dataset, ref="": margin if (dataset == "margin" and margin is not None) else pd.DataFrame()
+            load_frame=lambda dataset, ref="": margin if (dataset == "margin" and margin is not None) else pd.DataFrame(),
+            load_series=lambda dataset, ref=None, with_release=False, **kwargs: pd.DataFrame(
+                columns=["dataset", "ref", "date", "field", "value", "available_date"]
+            ),
         )
     )
     return store, panels
@@ -115,7 +119,7 @@ def test_spec_covers_fourteen_indicators_with_page_and_formula() -> None:
         assert item.page.startswith("p."), item.key
         assert item.formula and item.source and item.release_lag, item.key
         assert item.direction in (1, -1), item.key
-        assert item.caliber in ("exact", "missing"), item.key
+        assert item.caliber in ("exact", "proxy", "missing"), item.key
         if item.caliber == "missing":
             assert item.reason, f"{item.key} 缺数据必须给出原因"
     assert len({i.key for i in odds.SPEC}) == 14
@@ -196,15 +200,17 @@ def test_gdp_is_aligned_by_release_date_not_period_end() -> None:
     assert aligned.loc[pd.Timestamp("2020-04-30")] == -6.8
 
 
-def test_conservative_lag_pushes_availability_forward() -> None:
+def test_conservative_lag_pushes_availability_forward(monkeypatch) -> None:
     cal = pd.date_range("2020-01-31", "2020-05-31", freq="ME")
     s = pd.Series(1.0, index=pd.to_datetime(["2020-01-31", "2020-02-29", "2020-03-31"]))
     # T+1：1 月末的值到 2 月才可用
     aligned = odds._pit_series(s, cal, "margin_balance")
     assert pd.isna(aligned.loc[pd.Timestamp("2020-01-31")])
     assert aligned.loc[pd.Timestamp("2020-02-29")] == 1.0
-    # 月度统计类（35 天保守滞后）：1 月末的值要到 3 月末才可用
-    slow = odds._pit_series(s, cal, "turnover")
+    # 月度统计类（35 天保守滞后）：1 月末的值要到 3 月末才可用。
+    # 现行数据源已带 release_date，这里用临时滞后项验证机制本身仍然生效。
+    monkeypatch.setattr(odds, "LAG_DAYS", {**odds.LAG_DAYS, "slow_key": 35})
+    slow = odds._pit_series(s, cal, "slow_key")
     assert pd.isna(slow.loc[pd.Timestamp("2020-02-29")])
     assert slow.loc[pd.Timestamp("2020-03-31")] == 1.0
 
@@ -302,7 +308,7 @@ def test_sensitivity_only_variates_implementation_params() -> None:
     rows = odds.sensitivity_table(_full_inputs())
     assert len(rows) == len(odds.PARAM_GRID["min_months"]) * len(odds.PARAM_GRID["detrend_window"])
     for row in rows:
-        assert set(row) == {"min_months", "detrend_window", "composite_months", "latest_score", "coverage_latest"}
+        assert set(row) == {"min_months", "detrend_window", "composite_periods", "latest_score", "coverage_latest"}
         assert "weight" not in row
 
 
@@ -322,7 +328,7 @@ def test_coverage_table_reports_gap_intervals() -> None:
     rows = {row["key"]: row for row in odds.coverage_table(scores, inputs.calendar)}
     row = rows["l1_margin_yoy"]
     assert row["gaps"], "缺 6 个月原始数据必须体现为缺失区间"
-    assert max(gap["months"] for gap in row["gaps"]) >= 6
+    assert max(gap["periods"] for gap in row["gaps"]) >= 6
     built = odds.build_composite(scores, inputs.calendar)
     assert pd.isna(built["composite"].loc[pd.Timestamp("2018-03-31")])
     assert built["dim_status"]["leverage"]["complete"] is False
@@ -389,6 +395,8 @@ def _fill_full_dir(target, months: int = 240, start: str = "2005-01-31") -> None
         for i, d in enumerate(cal)
     ]
     _write_csv(target / "gdp_yoy.csv", gdp_rows, header="date,value,release_date")
+    ttm_rows = [f"{d.date()},{100000 + 500 * i:.4f}" for i, d in enumerate(cal)]
+    _write_csv(target / "gdp_ttm.csv", ttm_rows)
 
 
 def test_templates_are_empty_and_documented(tmp_path) -> None:
@@ -499,7 +507,7 @@ def test_indicator_availability_tracks_missing_inputs() -> None:
     assert rows["l1_margin_yoy"]["computable"] is False
     assert rows["b2_dy_spread"]["missing"] == ["dy_all_a"]
 
-    full = {"cn10y", "pe_all_a", "gdp_yoy", "total_mcap", "pb_median", "broken_net",
+    full = {"cn10y", "pe_all_a", "gdp_yoy", "gdp_ttm", "total_mcap", "pb_median", "broken_net",
             "dy_all_a", "breadth_pct", "index_drawdown", "concentration", "turnover",
             "fund_issuance", "margin_balance", "guarantee_ratio",
             "equity_ret_all_a", "bond_ret"}
@@ -538,7 +546,9 @@ def test_data_dir_does_not_fill_missing_series(tmp_path, monkeypatch) -> None:
     payload = odds.run_odds_research(
         {"meta": {"version": "test"}}, panels, store, data_dir=str(data_dir)
     )
-    # 只补 pe 还不够：ERP 利差要 84 个月剔趋势 + 36 个月扩展窗口，样本不足仍为 NaN
-    assert payload["coverage"]["usable"] == 2  # 仅 l1、l2
+    # 只补 pe 仍不够：ERP 要 84 个月剔趋势，而面板到 2018-04 只覆盖 76 个月，
+    # 因此可算项仍只有 l1、l2，其余必须缺失（不得因为「有数据目录」就放宽）。
+    assert payload["coverage"]["usable"] == 2
     assert payload["coverage"]["composite_latest"] == 0.2
     assert "b1_erp_spread" in payload["coverage"]["missing_keys"]
+    assert "v1_macro_pe_deviation" in payload["coverage"]["missing_keys"]
