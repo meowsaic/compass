@@ -338,6 +338,7 @@ def _schema_drift_error(problems: list[str]) -> RuntimeError:
         f"数据库结构与 schema.sql 不一致：{detail}{more}。"
         "这通常意味着 schema.sql 新增了表/列但没有对应迁移；"
         "请先备份数据库，再新增迁移并提升 SCHEMA_VERSION 后重新执行 data migrate。"
+        "若确认只需补齐缺失的表/索引，可显式执行 data migrate --repair-schema（会自动备份）。"
         "本次未修改数据库。"
     )
 
@@ -374,11 +375,15 @@ def migration_backup(source: Path, old_version: int) -> Path:
     return backup(source, target)
 
 
-def init_db(path: Path | str | None = None) -> Path | None:
+def init_db(path: Path | str | None = None, *, repair: bool = False) -> Path | None:
     """初始化或升级数据库；返回迁移前备份路径（如有）。
 
     全新空库直接建立最新 schema。已有数据的旧库先做一致性备份，再在一个
     写事务中逐版本迁移；任何失败都会回滚本次 DDL 并保留原库。
+
+    repair=False（默认）时，v8 库与 schema.sql 的漂移仍然硬阻断；显式传入
+    repair=True 才会在备份后复用 _repair_current_structure 补建缺失结构，
+    修复后仍不一致则回滚并报错。
     """
     p = Path(path or DB)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -390,19 +395,25 @@ def init_db(path: Path | str | None = None) -> Path | None:
             raise RuntimeError(f"数据库版本 v{old_version} 高于程序支持的 v{SCHEMA_VERSION}，拒绝用旧程序写入")
         has_data = _has_core_tables(conn)
         structure_problems = _structure_problems(conn) if has_data else []
-        if old_version == SCHEMA_VERSION and has_data and not structure_problems:
-            # 版本号一致不代表结构一致：schema.sql 新增的表/列对旧库不会生效。
-            # 发现漂移就直接失败并给出操作提示，不做“看起来成功”的静默补建。
-            drift = schema_drift_problems(conn)
-            if drift:
-                raise _schema_drift_error(drift)
+        # 版本号一致但不一致的结构：core 表缺失走既有同版本修复；core 完好但
+        # schema.sql 有库内没有的表/列才是需要显式 repair 的漂移。
+        drift = (
+            schema_drift_problems(conn)
+            if (old_version == SCHEMA_VERSION and has_data and not structure_problems)
+            else []
+        )
+        if old_version == SCHEMA_VERSION and has_data and not structure_problems and not drift:
             return None
+        if drift and not repair:
+            # 版本号一致不代表结构一致：schema.sql 新增的表/列对旧库不会生效。
+            # 默认直接失败并给出操作提示，不做“看起来成功”的静默补建。
+            raise _schema_drift_error(drift)
         if old_version > 0 and old_version < SCHEMA_VERSION:
             backup_path = migration_backup(p, old_version)
         elif old_version == 0 and has_data:
             backup_path = migration_backup(p, 0)
-        elif old_version == SCHEMA_VERSION and has_data and structure_problems:
-            # 同版本结构修复同样会改写结构，先留一致性备份再动手。
+        elif old_version == SCHEMA_VERSION and has_data and (structure_problems or drift):
+            # 同版本结构修复（含显式 repair）会改写结构，先留一致性备份再动手。
             backup_path = migration_backup(p, old_version)
 
         conn.execute("BEGIN IMMEDIATE")
@@ -428,7 +439,9 @@ def init_db(path: Path | str | None = None) -> Path | None:
                         (version, "legacy_baseline", _now()),
                     )
                 current = 3
-            if current == SCHEMA_VERSION and structure_problems:
+            if current == SCHEMA_VERSION and (structure_problems or drift):
+                # 显式 repair 或同版本结构缺失：复用同一套修复逻辑（先补列、再按
+                # rowid 重建 seq、最后幂等补齐 schema.sql 的表与索引）。
                 _repair_current_structure(conn)
             for version in range(max(current + 1, 4), SCHEMA_VERSION + 1):
                 name, fn = MIGRATIONS[version]

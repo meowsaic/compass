@@ -4,15 +4,12 @@ from __future__ import annotations
 import pandas as pd
 
 from compass import SCHEMA_VERSION, __version__
-from compass.config import EXPECTED_BUCKET_IDS, policy_fingerprint
+from compass.config import EXPECTED_BUCKET_IDS, TACTICAL_BUCKET_IDS, policy_fingerprint
 from compass.domain.allocation import _erp_from_raw, allocate_with_caps, instrument_amounts
 from compass.domain.format import band_lookup, clamp
 from compass.domain.industries import cyclical_codes
 from compass.domain.valuation import attach_certainty, build_index_metrics, build_industry_metrics, score_asset
 from compass.storage.repositories import clean_json, now_str
-
-# 参与权益预算分配的战术桶；配置可删减，分析按实际存在的桶降级。
-TACTICAL_BUCKET_IDS = ("broad", "resources", "dividend", "value")
 
 
 def build_analysis(
@@ -22,6 +19,13 @@ def build_analysis(
     cache: dict | None = None,
     as_of: str | None = None,
 ) -> dict:
+    configured = config.get("instruments")
+    if not isinstance(configured, list):
+        # 直接 config["instruments"] 会抛 KeyError，页面只能看到 500 而没有可操作信息。
+        raise ValueError(
+            "配置缺少 instruments 列表（或类型不是数组）：无法把标的映射到桶，"
+            "请在 config.json 中补回 instruments 后再重算"
+        )
     configured_ids = {str(b.get("id")) for b in config["buckets"]}
     tactical_ids = [bid for bid in TACTICAL_BUCKET_IDS if bid in configured_ids]
     if not tactical_ids:
@@ -285,7 +289,7 @@ def build_analysis(
             f"配置缺少 defensive 桶，但 ERP 决定的防御预算为 {defensive_target * 100:.1f}%；"
             "请补回 defensive 桶并至少启用一只防御标的，不能把防御预算静默并入权益。"
         )
-    active_buckets = {str(i["bucket"]) for i in config["instruments"] if i.get("active", True)}
+    active_buckets = {str(i["bucket"]) for i in configured if i.get("active", True)}
     unfunded = [
         (bid, target) for bid, target in bucket_targets.items()
         if target > 1e-9 and bid not in active_buckets
@@ -340,7 +344,7 @@ def build_analysis(
 
     # 映射到具体标的
     instruments = []
-    for ins in config.get("instruments", []):
+    for ins in configured:
         if not ins.get("active", True):
             continue
         bid = ins["bucket"]
@@ -354,7 +358,7 @@ def build_analysis(
         else:
             same = [
                 x
-                for x in config["instruments"]
+                for x in configured
                 if x["bucket"] == bid and x.get("active", True)
             ]
             s = sum(float(x.get("weight", 0)) for x in same) or 1.0

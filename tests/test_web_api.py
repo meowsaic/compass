@@ -76,6 +76,30 @@ def test_invalid_range_is_structured_422(client) -> None:
     assert response.json()["error"]["code"] == "validation_error"
 
 
+def test_overview_reports_failed_analysis_task(client) -> None:
+    """分析任务失败后，页面必须能看到“仍是上一轮结论”，而不是静默展示旧产物。"""
+    manager = client.app.state.tasks
+    assert client.get("/api/overview").json()["analysis_status"]["task"] is None
+
+    def job(log):
+        raise RuntimeError("数据质量阻断，分析未更新")
+
+    task = manager.submit("recalculate", job)
+    current = manager.get(task["id"])
+    for _ in range(100):
+        current = manager.get(task["id"])
+        if current["status"] in {"completed", "partial", "failed"}:
+            break
+        time.sleep(0.02)
+    assert current["status"] == "failed"
+
+    status = client.get("/api/overview").json()["analysis_status"]
+    assert status["task"]["kind"] == "recalculate"
+    assert status["task"]["status"] == "failed"
+    assert "数据质量阻断" in status["task"]["error"]["message"]
+    assert status["artifact_generated_at"] is None
+
+
 def test_partial_refresh_is_not_reported_as_full_success(client) -> None:
     manager = client.app.state.tasks
 

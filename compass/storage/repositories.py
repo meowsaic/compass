@@ -537,6 +537,29 @@ class MarketStore:
             db.rebuild_series_meta(self.path)
         return removed
 
+    def delete_periods(self, dataset: str, dates: list[str], *, ref_suffix: str = "") -> int:
+        """删除指定报告期的观测（可按 ref 后缀限定口径），返回删除行数。
+
+        用于可重算派生层的“整期替换”：否则只会 upsert，重算后消失或跌破
+        阈值的旧行会一直留在库里。原始观测不得调用本方法。
+        """
+        clean = sorted({str(d)[:10] for d in dates if d})
+        if not clean:
+            return 0
+        sql = "DELETE FROM observations WHERE dataset=? AND date IN ({})".format(
+            ",".join("?" for _ in clean)
+        )
+        args: list[Any] = [dataset, *clean]
+        if ref_suffix:
+            sql += " AND ref LIKE ?"
+            args.append(f"%{ref_suffix}")
+        with db.transaction(self.path) as conn:
+            cursor = conn.execute(sql, args)
+            removed = int(cursor.rowcount or 0)
+        if removed:
+            db.rebuild_series_meta(self.path)
+        return removed
+
     def skipped_refs(self, dataset: str, period: str) -> set[str]:
         """已确认在某个报告期“没有全量数据”的基金，避免回溯每轮重复抓同一批。"""
         with db.connect(self.path, readonly=self.readonly) as conn:

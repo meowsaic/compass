@@ -123,6 +123,47 @@ def test_schema_drift_missing_column_fails_and_does_not_touch_database(tmp_path)
     assert "pb" not in columns
 
 
+def test_schema_drift_missing_table_can_be_repaired_explicitly(tmp_path) -> None:
+    """显式 repair 才能在备份后补建缺失结构；默认仍阻断。"""
+    import pandas as pd
+
+    path = tmp_path / "drift-repair.db"
+    store = Store(path)
+    store.init()
+    store.market.upsert_series(
+        "demo", "x", pd.DataFrame({"date": ["2026-01-01"], "v": [1.0]}), ["v"]
+    )
+    with db.transaction(path) as conn:
+        conn.execute("DROP TABLE etf_catalog")
+    with pytest.raises(RuntimeError, match="etf_catalog"):
+        db.init_db(path)
+    assert "etf_catalog" not in _tables(path)
+
+    backup_path = db.init_db(path, repair=True)
+    assert backup_path is not None and backup_path.exists()
+    assert "etf_catalog" in _tables(path)
+    # 修复只补结构，不改动业务数据。
+    assert float(store.market.load_series("demo")["value"].iloc[0]) == 1.0
+    assert db.verify_database(path)["ok"] is True
+    assert db.init_db(path) is None
+
+
+def test_repair_schema_flag_does_not_mask_unfixable_drift(tmp_path) -> None:
+    """repair 不是万能旁路：无法自动补的列缺失仍要回滚报错。"""
+    path = tmp_path / "drift-repair-column.db"
+    Store(path).init()
+    with db.transaction(path) as conn:
+        conn.execute("ALTER TABLE quotes DROP COLUMN pb")
+    with pytest.raises(RuntimeError, match="quotes"):
+        db.init_db(path, repair=True)
+    conn = sqlite3.connect(path)
+    try:
+        columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(quotes)")}
+    finally:
+        conn.close()
+    assert "pb" not in columns
+
+
 def test_schema_drift_new_schema_table_is_reported(tmp_path, monkeypatch) -> None:
     """schema.sql 新增表但没提升 SCHEMA_VERSION：旧库必须报错，而不是当作已是最新。"""
     path = tmp_path / "drift-new-schema.db"

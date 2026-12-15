@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "investment-compass"
-version = "6.1.0"
+version = "6.1.1"
 description = "个人投资罗盘：SQLite + 本地 Web 的 ETF 配置、回测与研究系统"
 requires-python = ">=3.12"
 dependencies = [

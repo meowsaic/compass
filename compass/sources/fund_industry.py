@@ -383,13 +383,32 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
     if batch and len(failed) / len(batch) > FAIL_RATIO_LIMIT:
         # 空页也算失败：整批空页时不能再以“都跳过了”为由报成功。
         out["failed"]["fetch"] = f"{len(failed)}/{len(batch)} 只抓取失败或空页，行业聚合不完整"
-    if failed:
-        # 聚合层是永久层：用缺了一批基金的明细重算，会把“少抓的基金”当成 0 持仓，
-        # 永久污染历史分位。本轮一律不写聚合，等抓取补齐后由下一轮或
-        # `data repair-fund-agg` 重算。
-        out["counts"]["aggregate_skipped"] = len(failed)
-        log(f"[行业配置] 有 {len(failed)} 只抓取失败，本轮跳过聚合层更新，避免污染历史分位")
+    # 聚合层是永久层：用缺了一批基金的明细重算，会把“少抓的基金”当成 0 持仓，
+    # 永久污染历史分位。但只有“目标报告期内没有任何记录”的失败基金才构成缺口；
+    # 失败基金若在该期已有记录（只是本轮重抓被限流/空页），不应阻断整轮聚合，
+    # 否则补缺队列每轮都有滞后基金，聚合层会被永久饿死。
+    target_day = str(target or "")[:10]
+    covered = store.market.latest_dates(FULL_DATASET)
+
+    def _missing_target(code: str) -> bool:
+        latest = covered.get(code)
+        if latest is None:
+            # 完全没有明细记录的基金，凑不出聚合所需的样本。
+            return True
+        # 没有目标期时（库内与探测都没有报告期），有任意记录就不算缺口。
+        return bool(target_day) and str(latest) < target_day
+
+    blocking = sorted(c for c in failed if _missing_target(c))
+    if blocking:
+        out["counts"]["aggregate_skipped"] = len(blocking)
+        log(
+            f"[行业配置] {len(blocking)} 只失败基金在目标期 {target_day or '—'} 无记录，"
+            "本轮跳过聚合层更新，避免污染历史分位"
+        )
     else:
+        if failed:
+            out["counts"]["aggregate_refilled"] = len(failed)
+            log(f"[行业配置] 失败的 {len(failed)} 只基金目标期已有记录，按现有明细重算聚合层")
         aggregated = _write_aggregates(store, config)
         if aggregated:
             log(f"[行业配置] 聚合层更新 {aggregated} 个行业期")
@@ -500,13 +519,34 @@ def _write_aggregates(store: Store, config: Config) -> int:
 def rebuild_aggregates(store: Store, config: Config) -> dict[str, Any]:
     """按当前明细重算永久聚合层；可重复执行，用于修正历史上在残缺明细上算出的值。
 
-    只覆盖当前明细里仍存在的报告期（明细裁剪过的老期数保持原值，无法再用
-    明细重算），因此不会因为重建而丢掉长期历史。
+    重算前先删除“当前明细仍存在的报告期”的旧聚合行：只 upsert 的话，行业内
+    某些基金消失、或行业占比跌破写入阈值后，旧行会一直留在库里，历史分位与
+    明细再也对不上。明细已被裁剪掉的老期数没有可重算的输入，保持原值不动。
     """
+    if store.market.load_fund_catalog().empty or store.market.load_series("fund_positions").empty:
+        # 缺少重算输入时不能先删后写，否则会把现有聚合层清空。
+        existing = store.market.available_dates(AGG_DATASET)
+        return {
+            "rows": 0,
+            "removed": 0,
+            "periods": len(existing),
+            "latest": existing[-1] if existing else None,
+            "hint": "缺少基金目录或仓位明细，未做替换；请先补齐数据",
+        }
+    removed = 0
+    for dataset, scope in (
+        (FULL_DATASET, "full"),
+        (TOP_DATASET, "top10"),
+        (SAMPLE_DATASET, SAMPLE_SCOPE),
+    ):
+        periods = store.market.available_dates(dataset)
+        if periods:
+            removed += store.market.delete_periods(AGG_DATASET, periods, ref_suffix=f"|{scope}")
     rows = _write_aggregates(store, config)
     periods = store.market.available_dates(AGG_DATASET)
     return {
         "rows": rows,
+        "removed": removed,
         "periods": len(periods),
         "latest": periods[-1] if periods else None,
         "hint": "聚合层已按当前明细重算；若最近一次抓取仍有失败，请先补齐明细再重跑",

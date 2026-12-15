@@ -136,6 +136,13 @@ def test_drop_value_degrades_without_key_error() -> None:
     _assert_weights_sum_to_one(analysis)
 
 
+def test_missing_instruments_key_raises_readable_error() -> None:
+    config = _base_config()
+    config.pop("instruments")
+    with pytest.raises(ValueError, match="instruments"):
+        build_analysis(_raw(), config, write=False)
+
+
 def test_only_broad_bucket_degrades() -> None:
     config = _without_buckets(_base_config(), "resources", "dividend", "value")
     # 只剩宽基时，权益预算全部落在宽基上，需把 broad.max 放宽到足以容纳 ERP 预算。

@@ -112,6 +112,32 @@ def test_data_migrate_reports_actual_backup(tmp_path, capsys) -> None:
     assert list(tmp_path.glob("*.bak.db"))
 
 
+def test_data_migrate_repair_schema_recovers_missing_table(tmp_path, capsys) -> None:
+    import sqlite3
+
+    from compass.cli import main
+    from compass.storage import db
+    from compass.storage.repositories import Store
+
+    path = tmp_path / "drift.db"
+    Store(path).init()
+    with db.transaction(path) as conn:
+        conn.execute("DROP TABLE etf_catalog")
+    # 默认仍阻断，且不修改数据库。
+    with pytest.raises(SystemExit) as info:
+        main(["--db", str(path), "data", "migrate"])
+    assert info.value.code == 1
+    assert "etf_catalog" in capsys.readouterr().err
+    main(["--db", str(path), "data", "migrate", "--repair-schema"])
+    assert "迁移前备份" in capsys.readouterr().out
+    conn = sqlite3.connect(str(path))
+    try:
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        conn.close()
+    assert "etf_catalog" in tables
+
+
 def test_cli_and_web_share_current_profile_amounts(store, tmp_path, capsys) -> None:
     import json
 

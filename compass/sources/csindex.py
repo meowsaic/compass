@@ -3,11 +3,32 @@ from __future__ import annotations
 
 import pandas as pd
 
+from compass.logging import log
 from compass.sources.http import http_get
 from compass.storage.repositories import Store
 
 # 中证 index-perf 接口的滚动市盈率字段名是 peg（历史约定，不是 PEG 指标）。
-REQUIRED_FIELDS = ("tradeDate", "close", "peg")
+REQUIRED_FIELDS = ("tradeDate", "close")
+# 只有直接进入 ERP 的沪深300 必须带 PE；其余指数（红利低波、科创等）接口
+# 可能根本不返回 peg，强制校验会让它们永久停在 failed，也会连带整源失败。
+PE_REQUIRED_CODES = frozenset({"000300"})
+
+
+def _extract_pe(df: pd.DataFrame, code: str, *, label: str) -> pd.Series | None:
+    """取出 PE 序列；缺 peg 或整列为空时，只对需要 PE 的代码报错。
+
+    返回 None 表示该指数 PE 不可用，调用方应只写入收盘价，而不是写一列空 PE。
+    """
+    if "peg" in df.columns:
+        pe = pd.to_numeric(df["peg"], errors="coerce")
+        if pe.notna().any():
+            return pe
+    if code in PE_REQUIRED_CODES:
+        raise RuntimeError(
+            f"{label} {code} 返回缺少字段 ['peg']（实际字段 {sorted(map(str, df.columns))}），"
+            "拒绝写入全空 PE；请检查接口字段是否改名"
+        )
+    return None
 
 
 def refresh_history(store: Store, code: str, *, start: str = "20140101") -> int:
@@ -21,18 +42,23 @@ def refresh_history(store: Store, code: str, *, start: str = "20140101") -> int:
     df = pd.DataFrame(rows)
     missing = [name for name in REQUIRED_FIELDS if name not in df.columns]
     if missing:
-        # 缺列时 pd.to_numeric(df.get(...)) 会得到整列 NaN，静默写 0 行 PE，
-        # 让 ERP 与时效检查都看不到缺口。这里必须直接失败。
+        # 缺日期/收盘价时整列会是 NaN，静默写 0 行会让时效检查看不到缺口。
         raise RuntimeError(
             f"[中证] {code} 返回缺少字段 {missing}（实际字段 {sorted(map(str, df.columns))}），"
-            "拒绝写入全空 PE；请检查接口字段是否改名"
+            "拒绝写入空序列；请检查接口字段是否改名"
         )
     df["date"] = pd.to_datetime(df["tradeDate"].astype(str), format="%Y%m%d", errors="coerce")
     df["close"] = pd.to_numeric(df["close"], errors="coerce")
-    df["pe"] = pd.to_numeric(df["peg"], errors="coerce")
+    pe = _extract_pe(df, code, label="[中证]")
+    df["pe"] = pe if pe is not None else float("nan")
     df = df[["date", "close", "pe"]].dropna(subset=["date"]).sort_values("date")
+    if pe is None:
+        log(f"[中证] {code} 未返回可用 PE（peg），仅写入收盘价；该指数估值分位不可用")
     store.market.register_dataset("cs_index", "中证指数历史", "input", provider="中证指数", frequency="daily")
-    return store.market.upsert_series("cs_index", code, df, ["close", "pe"], name=code)
+    return store.market.upsert_series(
+        "cs_index", code, df, ["close", "pe"], name=code,
+        meta={"pe_available": pe is not None},
+    )
 
 
 def refresh_dividend(store: Store, code: str) -> int:

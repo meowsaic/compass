@@ -133,12 +133,18 @@ def export_snapshot(
 
     analysis = queries.analysis()
     quality = queries.quality()
+    analysis_info = store.artifacts.info("analysis")
     overview = {
         "analysis": analysis,
         "portfolio": queries.portfolio_view(analysis),
         "freshness": queries.freshness(),
         "quality": {k: quality[k] for k in QUALITY_KEYS},
         "config_hash": fingerprint,
+        # 静态快照没有后台任务，保持与实时 API 相同的字段形状。
+        "analysis_status": {
+            "task": None,
+            "artifact_generated_at": analysis_info.generated_at if analysis_info else None,
+        },
     }
 
     portfolio = queries.portfolio_view()

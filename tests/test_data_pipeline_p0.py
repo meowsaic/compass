@@ -125,17 +125,54 @@ def test_sw_monthly_partial_industry_payload_is_failure(store, monkeypatch) -> N
     assert store.market.load_series("sw_monthly").empty
 
 
+def test_sw_monthly_truncated_payload_is_failure_even_above_ten(store, monkeypatch) -> None:
+    """20 个行业仍属截断响应：不能因为超过旧阈值 10 就被当成完整月份。"""
+    from compass.sources import sw
+
+    assert sw.MIN_INDUSTRIES >= 29
+    fake = types.SimpleNamespace(
+        index_analysis_week_month_sw=lambda symbol: pd.DataFrame({"date": ["2026-11-30"]}),
+        index_analysis_monthly_sw=lambda symbol, date: _sw_monthly_frame(20),
+        index_analysis_daily_sw=lambda symbol, start_date, end_date: pd.DataFrame(),
+    )
+    monkeypatch.setitem(sys.modules, "akshare", fake)
+    with pytest.raises(RuntimeError, match="1/1 个月"):
+        sw.refresh_monthly(store, force=True)
+    assert store.market.load_series("sw_monthly").empty
+
+
+def _sw_daily_frame(count: int, date: str = "2026-11-30") -> pd.DataFrame:
+    frame = _sw_monthly_frame(count)
+    frame["发布日期"] = date
+    return frame
+
+
+def test_sw_monthly_truncated_response_falls_back_to_daily(store, monkeypatch) -> None:
+    """月报被截断时，日度月末值足够完整仍可补出该月。"""
+    from compass.sources import sw
+
+    fake = types.SimpleNamespace(
+        index_analysis_week_month_sw=lambda symbol: pd.DataFrame({"date": ["2026-11-30"]}),
+        index_analysis_monthly_sw=lambda symbol, date: _sw_monthly_frame(20),
+        index_analysis_daily_sw=lambda symbol, start_date, end_date: _sw_daily_frame(31),
+    )
+    monkeypatch.setitem(sys.modules, "akshare", fake)
+    written = sw.refresh_monthly(store, force=True)
+    assert written == 31 * 4
+    assert store.market.latest_date("sw_monthly") == "2026-11-30"
+
+
 def test_sw_monthly_full_payload_is_written(store, monkeypatch) -> None:
     from compass.sources import sw
 
     fake = types.SimpleNamespace(
         index_analysis_week_month_sw=lambda symbol: pd.DataFrame({"date": ["2026-11-30"]}),
-        index_analysis_monthly_sw=lambda symbol, date: _sw_monthly_frame(12),
+        index_analysis_monthly_sw=lambda symbol, date: _sw_monthly_frame(31),
         index_analysis_daily_sw=lambda symbol, start_date, end_date: pd.DataFrame(),
     )
     monkeypatch.setitem(sys.modules, "akshare", fake)
     written = sw.refresh_monthly(store, force=True)
-    assert written == 12 * 4  # 12 个行业 × close/pe/pb/dy
+    assert written == 31 * 4  # 31 个行业 × close/pe/pb/dy
     assert store.market.latest_date("sw_monthly") == "2026-11-30"
 
 
@@ -178,6 +215,31 @@ def test_csindex_with_pe_column_is_written(store, monkeypatch) -> None:
     assert csindex.refresh_history(store, "000300") == 2
     frame = store.market.load_frame("cs_index", ref="000300")
     assert float(frame["pe"].iloc[-1]) == pytest.approx(12.0)
+
+
+def test_csindex_missing_pe_is_allowed_for_non_erp_code(store, monkeypatch) -> None:
+    """非 ERP 指数不返回 peg：只写收盘价并记录 PE 不可用，不能永久 failed。"""
+    from compass.sources import csindex
+
+    payload = {"data": [{"tradeDate": "20260105", "close": 1200.0}]}
+    monkeypatch.setattr(csindex, "http_get", lambda *args, **kwargs: _FakeResponse(payload))
+    assert csindex.refresh_history(store, "930955") == 1
+    frame = store.market.load_frame("cs_index", ref="930955")
+    assert float(frame["close"].iloc[-1]) == pytest.approx(1200.0)
+    assert "pe" not in frame.columns or frame["pe"].isna().all()
+    assert "930955" in set(store.market.load_series("cs_index")["ref"].astype(str))
+
+
+def test_csindex_long_missing_pe_is_allowed_for_non_erp_code(store, monkeypatch) -> None:
+    from compass.sources import long_history
+
+    payload = {"data": [{"tradeDate": "20260105", "close": 1200.0}]}
+    monkeypatch.setattr(long_history, "http_get", lambda *args, **kwargs: _FakeResponse(payload))
+    assert long_history.refresh_cs_long(store, "930955") == 1
+    frame = store.market.load_frame("cs_index_long", ref="930955")
+    assert float(frame["close"].iloc[-1]) == pytest.approx(1200.0)
+    assert "pe" not in frame.columns or frame["pe"].isna().all()
+
 
 
 def _stub_core_sources(monkeypatch, refresh_mod) -> None:

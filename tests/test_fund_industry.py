@@ -520,6 +520,74 @@ def test_refresh_does_not_aggregate_when_any_fetch_failed(store, monkeypatch) ->
     assert not store.market.load_series(fi.AGG_DATASET).empty
 
 
+def test_refresh_aggregates_when_failed_fund_already_has_target_period(store, monkeypatch) -> None:
+    """失败基金在目标期已有记录时不算缺口，不能因此饿死聚合层。"""
+    config = load_config()
+    _catalog(store, ["000001", "000002"])
+    for code, nav in (("000001", 100.0), ("000002", 300.0)):
+        store.market.upsert_series(
+            "fund_positions", code,
+            pd.DataFrame([{"date": "2026-06-30", "stock_pct": 88.0, "nav_yi": nav}]),
+            ["stock_pct", "nav_yi"],
+        )
+        store.market.upsert_series(
+            "fund_holdings_full", code,
+            pd.DataFrame([{"date": "2026-06-30", "801120": 8.0}]), ["801120"],
+        )
+
+    def partly_failing(code, year, month, rate):
+        if code == "000002":
+            raise RuntimeError("HTTP 514")
+        return _full_section(pct=8.0)
+
+    monkeypatch.setattr(fi, "_fetch_sections", partly_failing)
+    monkeypatch.setattr(fi, "_probe_param", lambda codes, rate: ((2026, 6), "2026-06-30"))
+    # force 会顺带刷新行业映射；映射已由 _catalog 落库，这里不依赖 akshare。
+    monkeypatch.setattr(fi, "sync_industry_map", lambda _store: {"counts": {}, "failed": {}})
+
+    # force：两只都重抓；000002 失败但目标期已有记录，不构成聚合缺口。
+    out = fi.refresh(store, config, force=True)
+    assert out["counts"]["failed_count"] == 1
+    assert "aggregate_skipped" not in out["counts"]
+    assert out["counts"]["aggregate_refilled"] == 1
+    agg = store.market.load_series(fi.AGG_DATASET)
+    assert not agg.empty
+    weight = agg[
+        (agg["ref"] == "801120|full")
+        & (agg["date"] == pd.Timestamp("2026-06-30"))
+        & (agg["field"] == "weight_pct")
+    ]
+    # (8%×100 + 8%×300) / 400 = 8%
+    assert float(weight["value"].iloc[0]) == pytest.approx(8.0)
+
+
+
+def test_rebuild_aggregates_removes_rows_that_no_longer_exist(store) -> None:
+    """重算必须整期替换：消失的行业/跌破阈值的旧行不能靠 upsert 留下来。"""
+    _seed(store)
+    # 一个在明细里不存在的行业，以及一个已被裁剪掉、无法再重算的老报告期。
+    store.market.upsert_series(
+        fi.AGG_DATASET, "801160|full",
+        pd.DataFrame([{"date": "2026-06-30", "weight_pct": 3.0, "value_yi": 9.0,
+                       "fund_count": 1, "nav_yi": 400.0}]),
+        fi.AGG_FIELDS,
+    )
+    store.market.upsert_series(
+        fi.AGG_DATASET, "801160|full",
+        pd.DataFrame([{"date": "2014-06-30", "weight_pct": 2.0, "value_yi": 1.0,
+                       "fund_count": 1, "nav_yi": 50.0}]),
+        fi.AGG_FIELDS,
+    )
+    result = fi.rebuild_aggregates(store, load_config())
+    assert result["removed"] >= 1
+    long = store.market.load_series(fi.AGG_DATASET)
+    stale = long[(long["ref"] == "801160|full") & (long["date"] == pd.Timestamp("2026-06-30"))]
+    assert stale.empty
+    # 明细已裁剪、无法重算的老期数保留原值，长历史不会因重建丢失。
+    old = long[(long["ref"] == "801160|full") & (long["date"] == pd.Timestamp("2014-06-30"))]
+    assert not old.empty
+
+
 def test_rebuild_aggregates_recomputes_polluted_history(store) -> None:
     """聚合层可重算：历史污染值能被当前明细覆盖回来。"""
     _seed(store)

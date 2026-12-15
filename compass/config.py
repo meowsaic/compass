@@ -39,6 +39,9 @@ EXPECTED_BUCKET_IDS = (
     "ai_watch",
 )
 KNOWN_BUCKET_IDS = frozenset(EXPECTED_BUCKET_IDS)
+# 参与权益预算分配的战术桶：桶内权重来自 members，固定桶（防御/海外/黄金等）
+# 直接按 instruments 权重分配。members 缺失时战术桶目标会被静默算成 0。
+TACTICAL_BUCKET_IDS = ("broad", "resources", "dividend", "value")
 
 
 class ConfigError(ValueError):
@@ -316,6 +319,42 @@ def validate_config(config: dict[str, Any]) -> None:
     orphan = sorted(instrument_refs - active_refs)
     if orphan:
         _fail("config", f"启用标的引用了未启用成员：{orphan}")
+
+    # 战术桶的真实权重来自 members；桶内有启用标的却没有任何启用成员，
+    # 或启用标的的 ref 不在该桶启用成员中时，分析会把目标权重静默算成 0。
+    for b in buckets:
+        bid = str(b.get("id", ""))
+        if bid not in TACTICAL_BUCKET_IDS:
+            continue
+        active_ins = [
+            ins
+            for ins in config.get("instruments", [])
+            if str(ins.get("bucket")) == bid and ins.get("active", True)
+        ]
+        if not active_ins:
+            continue
+        active_members = {
+            str(m.get("ref"))
+            for m in b.get("members", [])
+            if m.get("active", True) and m.get("ref")
+        }
+        if not active_members:
+            _fail(
+                "config",
+                f"bucket {bid} 有启用标的但 members 为空或没有启用成员；"
+                "战术桶目标权重会被静默算成 0，请补齐成员或把标的移出该桶",
+            )
+        lost = sorted(
+            str(ins.get("ref") or ins.get("code"))
+            for ins in active_ins
+            if str(ins.get("ref") or "") not in active_members
+        )
+        if lost:
+            _fail(
+                "config",
+                f"bucket {bid} 的启用标的 {lost} 未包含在该桶启用成员中；"
+                "ref 缺失或未启用会让其目标权重为 0",
+            )
     tactical_base = sum(float(b.get("base", 0.0)) for b in buckets if b.get("id") in ("broad", "resources", "dividend", "value"))
     if tactical_base <= 0:
         _fail("config", "战术桶 base 合计必须大于 0")

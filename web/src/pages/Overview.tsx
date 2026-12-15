@@ -11,6 +11,8 @@ export default function Overview({ navigate }: { navigate: (page: string) => voi
   const totals = portfolio.totals || {}
   const quality = data?.quality || {}
   const fresh = data?.freshness || {}
+  const analysisStatus = data?.analysis_status || {}
+  const analysisTask = analysisStatus.task || null
   const [capital, setCapital] = useState<string>('')
   const [monthly, setMonthly] = useState<string>('')
   const snapshots = usePolling(() => api.get<any>('/api/decision-snapshots'), [])
@@ -42,6 +44,7 @@ export default function Overview({ navigate }: { navigate: (page: string) => voi
   return <>
     <PageHeader eyebrow="DECISION DESK / 决策台" description="ERP 决定权益总预算，固定桶比例决定内部结构。" actions={<Status tone={!quality.decision_ready ? 'bad' : warningCount ? 'warn' : 'good'}>{!quality.decision_ready ? `${quality.blocking_issue_count || 0} 项阻断` : warningCount ? `核心数据可用 · ${warningCount} 项警告` : '核心数据可用'}</Status>} />
     {fresh.stale && <div className="notice warn">分析产物可能过期：{fresh.reasons?.length ? fresh.reasons.join('；') : `数据截至 ${shortDate(fresh.as_of)}`}。</div>}
+    {analysisTask?.status === 'failed' && <div className="notice bad">最近一次分析任务失败：{analysisTask.error?.message || analysisTask.message || '未知错误'}。下方仍是上一轮结论（生成于 {analysisStatus.artifact_generated_at || '—'}），请修复后重算。</div>}
     {!quality.decision_ready && <div className="notice bad">当前数据质量检查未通过。{quality.issues?.slice(0, 3).map((i: any) => i.message).join('；')}</div>}
     {quality.decision_ready && warningCount > 0 && <div className="notice warn">数据质量有 {warningCount} 项警告。{quality.issues?.filter((i: any) => i.severity === 'warning').slice(0, 3).map((i: any) => i.message).join('；')}</div>}
     <div className="metric-grid">

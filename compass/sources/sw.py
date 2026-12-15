@@ -9,9 +9,10 @@ from compass.logging import log
 from compass.storage.repositories import Store
 
 SW_COLUMNS = ["date", "code", "name", "close", "pe", "pb", "dy"]
-# 申万一级行业共 31 个；补月报/月报本身低于该下限说明接口字段或分页异常，
-# 不能把残缺月份当成“该月只有这些行业”写入。
-MIN_INDUSTRIES = 10
+# 申万一级行业共 31 个；月报/日度补月报低于该下限说明接口分页或字段异常。
+# 取 29 而不是 31：允许个别行业当月确无估值，但截断响应（历史实测只回 10~16 个）
+# 必须被判为失败，不能把残缺月份当成“该月只有这些行业”写入。
+MIN_INDUSTRIES = 29
 
 
 def _normalize(df: pd.DataFrame) -> pd.DataFrame:

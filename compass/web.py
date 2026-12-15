@@ -112,16 +112,33 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
     def health():
         return {"ok": True, "version": __version__, "schema_version": SCHEMA_VERSION}
 
+    def _latest_analysis_task() -> dict | None:
+        """最近一次产出分析的任务状态；失败时页面据此提示“仍是上一轮结论”。"""
+        for item in app.state.tasks.list():
+            if item.get("kind") in ("update", "recalculate"):
+                return {
+                    key: item.get(key)
+                    for key in ("id", "kind", "status", "message", "created_at", "finished_at", "error")
+                }
+        return None
+
     @app.get("/api/overview")
     def overview():
         analysis = context.queries.analysis()
         quality = context.queries.quality()
+        info = context.store.artifacts.info("analysis")
         return {
             "analysis": analysis,
             "portfolio": context.queries.portfolio_view(analysis),
             "freshness": context.queries.freshness(),
             "quality": {k: quality[k] for k in ("checked_at", "decision_ready", "status", "issue_count", "blocking_issue_count", "issues")},
             "config_hash": policy_fingerprint(context.config.raw),
+            # 任务失败不会改动 artifact：页面必须显式看到“这是上一轮结论”，
+            # 否则重算失败后仪表盘仍像刚更新过一样展示旧数字。
+            "analysis_status": {
+                "task": _latest_analysis_task(),
+                "artifact_generated_at": info.generated_at if info else None,
+            },
         }
 
     @app.get("/api/config")

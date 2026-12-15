@@ -433,7 +433,10 @@ def cmd_data(args: argparse.Namespace) -> None:
         from compass import SCHEMA_VERSION
         from compass.storage.db import init_db
 
-        backup_path = init_db(Path(getattr(args, "db", None) or DB))
+        backup_path = init_db(
+            Path(getattr(args, "db", None) or DB),
+            repair=bool(getattr(args, "repair_schema", False)),
+        )
         print(f"数据库已是 v{SCHEMA_VERSION}；迁移前备份：{backup_path or '无需迁移'}")
         return
     # 查看/质量不迁移且要求当前结构；备份/导出允许旧库，方便迁移前留档。
@@ -621,6 +624,11 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--json", action="store_true")
     q.set_defaults(func=cmd_data)
     q = dsub.add_parser("migrate", help="初始化/迁移数据库并自动备份")
+    q.add_argument(
+        "--repair-schema",
+        action="store_true",
+        help="结构漂移时显式补建缺失表/索引（先自动备份；默认仍阻断）",
+    )
     q.set_defaults(func=cmd_data)
     q = dsub.add_parser("quality", help="检查数据新鲜度与缺失")
     q.add_argument("--json", action="store_true")

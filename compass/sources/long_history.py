@@ -6,7 +6,7 @@ import pandas as pd
 from compass.config import Config
 from compass.engine.panels import cs_codes_from_config
 from compass.logging import log
-from compass.sources.csindex import REQUIRED_FIELDS
+from compass.sources.csindex import REQUIRED_FIELDS, _extract_pe
 from compass.sources.http import http_get
 from compass.sources.legulegu import load_lg_pe
 from compass.storage.repositories import Store
@@ -25,14 +25,15 @@ def _cs_long(code: str) -> pd.DataFrame:
         raise RuntimeError(f"[中证长史] {code} 接口返回空")
     missing = [name for name in REQUIRED_FIELDS if name not in df.columns]
     if missing:
-        # 缺列会让 PE 整列为空却照常返回行数，回测与 ERP 只会看到“没有 PE”。
+        # 缺日期/收盘价会让序列整列为空却照常返回行数，回测只会看到“没有数据”。
         raise RuntimeError(
             f"[中证长史] {code} 返回缺少字段 {missing}（实际字段 {sorted(map(str, df.columns))}），"
-            "拒绝写入全空 PE；请检查接口字段是否改名"
+            "拒绝写入空序列；请检查接口字段是否改名"
         )
     df["date"] = pd.to_datetime(df["tradeDate"].astype(str), format="%Y%m%d", errors="coerce")
     df["close"] = pd.to_numeric(df["close"], errors="coerce")
-    df["pe"] = pd.to_numeric(df["peg"], errors="coerce")
+    pe = _extract_pe(df, code, label="[中证长史]")
+    df["pe"] = pe if pe is not None else float("nan")
     return df[["date", "close", "pe"]].dropna(subset=["date"]).sort_values("date")
 
 
