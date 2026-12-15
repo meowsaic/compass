@@ -37,6 +37,8 @@ def test_profile_must_be_non_negative() -> None:
 
 
 def test_artifact_runs_retention_must_be_positive_integer() -> None:
+    from compass.config import retention_keep
+
     raw = _raw()
     raw["retention"] = {"artifact_runs_per_name": 0}
     with pytest.raises(ConfigError, match="artifact_runs_per_name"):
@@ -47,9 +49,13 @@ def test_artifact_runs_retention_must_be_positive_integer() -> None:
     raw["retention"] = {"unknown": 1}
     with pytest.raises(ConfigError, match="未知配置项"):
         validate_config(raw)
-    # 省略该键时使用默认值，不影响策略指纹。
+    # 省略保留键（甚至整块）表示保留全部历史，不影响策略指纹。
     raw.pop("retention")
     validate_config(raw)
+    assert retention_keep(raw) is None
+    raw["retention"] = {"artifact_runs_per_name": 25}
+    validate_config(raw)
+    assert retention_keep(raw) == 25
 
 
 def test_active_instrument_requires_active_member() -> None:

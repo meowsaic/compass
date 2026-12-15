@@ -159,6 +159,79 @@ def test_data_prune_runs_keeps_latest_artifact(tmp_path, capsys) -> None:
     assert len(store.artifacts.history("analysis", 10)) == 2
 
 
+def test_data_prune_runs_requires_keep_without_config(tmp_path, capsys) -> None:
+    """没有 --keep 且配置未设置保留数时必须报错，不能静默清空历史。"""
+    import json
+
+    from compass.cli import main
+    from compass.config import save_config
+    from compass.paths import CONFIG
+    from compass.storage.repositories import Store
+
+    path = tmp_path / "prune-required.db"
+    store = Store(path)
+    store.init()
+    for i in range(3):
+        store.artifacts.put("analysis", {"n": i}, config_version="1", data_as_of=None)
+    raw = json.loads(CONFIG.read_text(encoding="utf-8"))
+    raw.pop("retention", None)
+    config_path = tmp_path / "config.json"
+    save_config(raw, config_path)
+
+    with pytest.raises(SystemExit) as info:
+        main(["--db", str(path), "--config", str(config_path), "data", "prune-runs"])
+    assert info.value.code == 1
+    assert "--keep" in capsys.readouterr().err
+    assert len(store.artifacts.history("analysis", 10)) == 3
+
+
+def test_data_prune_runs_dry_run_never_writes(tmp_path, capsys) -> None:
+    import json
+
+    from compass.cli import main
+    from compass.storage.repositories import Store
+
+    path = tmp_path / "prune-dry.db"
+    store = Store(path)
+    store.init()
+    for i in range(5):
+        store.artifacts.put("analysis", {"n": i}, config_version="1", data_as_of=None)
+
+    main(["--db", str(path), "data", "prune-runs", "--keep", "2", "--dry-run", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is True
+    assert payload["deleted"] == 3
+    assert len(store.artifacts.history("analysis", 10)) == 5
+    assert store.artifacts.get("analysis")["n"] == 4
+
+
+def test_data_prune_runs_uses_config_retention(tmp_path, capsys) -> None:
+    """配置了 retention 时，不传 --keep 也按配置裁剪。"""
+    import json
+
+    from compass.cli import main
+    from compass.config import save_config
+    from compass.paths import CONFIG
+    from compass.storage.repositories import Store
+
+    path = tmp_path / "prune-config.db"
+    store = Store(path)
+    store.init()
+    for i in range(4):
+        store.artifacts.put("analysis", {"n": i}, config_version="1", data_as_of=None)
+    raw = json.loads(CONFIG.read_text(encoding="utf-8"))
+    raw["retention"] = {"artifact_runs_per_name": 2}
+    config_path = tmp_path / "config.json"
+    save_config(raw, config_path)
+
+    main(["--db", str(path), "--config", str(config_path), "data", "prune-runs", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["keep"] == 2
+    assert payload["deleted"] == 2
+    assert len(store.artifacts.history("analysis", 10)) == 2
+    assert store.artifacts.get("analysis")["n"] == 3
+
+
 def test_cli_and_web_share_current_profile_amounts(store, tmp_path, capsys) -> None:
     import json
 

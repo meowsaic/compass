@@ -14,7 +14,7 @@ from typing import Any
 
 import pandas as pd
 
-from compass import DEFAULT_ARTIFACT_RUNS_KEEP, SCHEMA_VERSION, __version__
+from compass import SCHEMA_VERSION, __version__
 from compass.domain.types import ArtifactInfo, DatasetInfo, Quote, Transaction
 from compass.paths import DB
 from compass.storage import db
@@ -791,14 +791,14 @@ class ArtifactStore:
         path: Path | str | None = None,
         *,
         readonly: bool = False,
-        keep_runs: int = DEFAULT_ARTIFACT_RUNS_KEEP,
+        keep_runs: int | None = None,
         concurrent_reads: bool = False,
     ) -> None:
-        if keep_runs < 1:
+        if keep_runs is not None and keep_runs < 1:
             raise ValueError("artifact_runs 保留条数必须 ≥ 1，否则会删掉当前 latest 产物")
         self.path = Path(path or DB)
         self.readonly = readonly
-        self.keep_runs = int(keep_runs)
+        self.keep_runs = None if keep_runs is None else int(keep_runs)
         self.concurrent_reads = concurrent_reads
 
     def put(
@@ -837,7 +837,9 @@ class ArtifactStore:
                 """,
                 (name, SCHEMA_VERSION, config_version, config_hash, engine_version, data_as_of, generated_at, text),
             )
-            self._prune_locked(conn, name, self.keep_runs)
+            # 默认不限量：只有显式配置 retention.artifact_runs_per_name 才自动裁剪。
+            if self.keep_runs is not None:
+                self._prune_locked(conn, name, self.keep_runs)
 
     @staticmethod
     def _prune_locked(conn: sqlite3.Connection, name: str, keep: int) -> int:
@@ -857,8 +859,15 @@ class ArtifactStore:
         """按产物名保留最近 keep 条 artifact_runs；返回每个名字的处理结果。
 
         只删除历史行，不改 artifacts 表，因此任何情况下都不会删除当前 latest 产物。
+        keep 与实例配置都缺省时拒绝执行，避免误把全部历史清空。
         """
-        limit = int(self.keep_runs if keep is None else keep)
+        limit = self.keep_runs if keep is None else keep
+        if limit is None:
+            raise ValueError(
+                "未指定 artifact_runs 保留条数：请传 --keep N，"
+                "或在 config.json 配置 retention.artifact_runs_per_name"
+            )
+        limit = int(limit)
         if limit < 1:
             raise ValueError("artifact_runs 保留条数必须 ≥ 1，否则会删掉当前 latest 产物")
         if dry_run:
@@ -1079,7 +1088,7 @@ class Store:
         path: Path | str | None = None,
         *,
         readonly: bool = False,
-        keep_runs: int = DEFAULT_ARTIFACT_RUNS_KEEP,
+        keep_runs: int | None = None,
         concurrent_reads: bool = False,
     ) -> None:
         self.path = Path(path or DB)

@@ -144,7 +144,20 @@ def test_artifact_payload_cache_invalidates_on_rewrite(store: Store, monkeypatch
     assert calls["n"] == 3
 
 
-def test_artifact_runs_retention_keeps_latest(tmp_path) -> None:
+def test_artifact_runs_kept_in_full_by_default(tmp_path) -> None:
+    """默认不自动裁剪：写入多少条历史就保留多少条。"""
+    path = tmp_path / "keep-all.db"
+    s = Store(path)
+    s.init()
+    for i in range(45):
+        s.artifacts.put("analysis", {"n": i}, config_version="1", data_as_of=None)
+    history = s.artifacts.history("analysis", 100)
+    assert len(history) == 45
+    assert s.artifacts.get("analysis")["n"] == 44
+
+
+def test_artifact_runs_retention_applies_only_when_configured(tmp_path) -> None:
+    """只有显式配置正整数才在写入后裁剪；latest 始终保留。"""
     path = tmp_path / "retention.db"
     s = Store(path, keep_runs=3)
     s.init()
@@ -179,6 +192,8 @@ def test_prune_runs_is_per_name_and_dry_run_safe(store: Store) -> None:
     assert store.artifacts.get("backtest")["n"] == 3
     with pytest.raises(ValueError):
         store.artifacts.prune_runs(0)
+    with pytest.raises(ValueError, match="--keep"):
+        store.artifacts.prune_runs()
 
 
 def test_concurrent_reads_do_not_block_writes(tmp_path) -> None:

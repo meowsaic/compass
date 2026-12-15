@@ -251,7 +251,9 @@ def test_web_read_path_never_opens_writable_connections(tmp_path, monkeypatch) -
 
     context = _web_context(tmp_path)
     assert context.store.readonly is True
-    assert context.store.artifacts.keep_runs == context.config.artifact_runs_keep
+    # 默认不自动裁剪，只有显式配置 retention 才启用。
+    assert context.store.artifacts.keep_runs is None
+    assert context.config.artifact_runs_keep is None
 
     calls: list[tuple[bool, bool]] = []
     real = db_module.connect

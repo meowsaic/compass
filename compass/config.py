@@ -9,7 +9,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from compass import DEFAULT_ARTIFACT_RUNS_KEEP
 from compass.paths import CONFIG
 
 _RULE_KEYS = {
@@ -100,8 +99,8 @@ class Config:
         return list(self.raw.get("buckets") or [])
 
     @property
-    def artifact_runs_keep(self) -> int:
-        """artifact_runs 每个产物名保留的历史条数（不影响策略指纹）。"""
+    def artifact_runs_keep(self) -> int | None:
+        """artifact_runs 自动裁剪条数；缺省为 None，表示保留全部历史。"""
         return retention_keep(self.raw)
 
     @property
@@ -146,15 +145,18 @@ def save_config(raw: dict[str, Any], path: Path | None = None) -> None:
 POLICY_KEYS = ("rules", "buckets", "instruments", "engine", "industry_meta")
 
 
-def retention_keep(raw: dict[str, Any]) -> int:
-    """历史产物的保留条数；不属于策略键，因此不参与 policy_fingerprint。"""
-    block = raw.get("retention") or {}
+def retention_keep(raw: dict[str, Any]) -> int | None:
+    """artifact_runs 自动裁剪条数；未显式配置时返回 None（保留全部历史）。
+
+    该键不属于策略键，因此不参与 policy_fingerprint。
+    """
+    block = raw.get("retention")
     if not isinstance(block, dict):
-        return DEFAULT_ARTIFACT_RUNS_KEEP
-    try:
-        return max(1, int(block.get("artifact_runs_per_name", DEFAULT_ARTIFACT_RUNS_KEEP)))
-    except (TypeError, ValueError):
-        return DEFAULT_ARTIFACT_RUNS_KEEP
+        return None
+    value = block.get("artifact_runs_per_name")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
 
 
 def policy_fingerprint(raw: dict[str, Any]) -> str:
@@ -401,7 +403,7 @@ def validate_config(config: dict[str, Any]) -> None:
 
 
 def _validate_retention(config: dict[str, Any]) -> None:
-    """历史产物保留策略：可省略；出现时必须显式声明合法条数。"""
+    """历史产物保留策略：整块可省略（默认不裁剪）；显式值必须是 ≥1 的整数。"""
     retention = config.get("retention")
     if retention is None:
         return
@@ -410,7 +412,9 @@ def _validate_retention(config: dict[str, Any]) -> None:
     unknown = sorted(set(retention) - {"artifact_runs_per_name"})
     if unknown:
         _fail("retention", f"含未知配置项：{unknown}")
-    keep = retention.get("artifact_runs_per_name", DEFAULT_ARTIFACT_RUNS_KEEP)
+    if "artifact_runs_per_name" not in retention:
+        return
+    keep = retention["artifact_runs_per_name"]
     if isinstance(keep, bool) or not isinstance(keep, int) or keep < 1:
         _fail("retention.artifact_runs_per_name", "必须是大于等于 1 的整数")
 
