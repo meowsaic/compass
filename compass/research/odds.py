@@ -727,8 +727,10 @@ def compute_indicators(inputs: RawInputs, params: dict[str, int] | None = None) 
     if balance is None:
         out["l1_margin_yoy"] = _nan(cal)
     else:
+        # fill_method=None：缺失月必须保持 NaN，不能被 pandas 2.x 的默认前填补齐
+        # （仓库允许 pandas>=2.3，默认行为在 3.0 才改为不前填）。
         out["l1_margin_yoy"] = _score(
-            balance.pct_change(12) * 100.0, -1, p["min_months"]
+            balance.pct_change(12, fill_method=None) * 100.0, -1, p["min_months"]
         ).reindex(cal)
     guarantee = series("guarantee_ratio")
     out["l2_guarantee_ratio"] = (

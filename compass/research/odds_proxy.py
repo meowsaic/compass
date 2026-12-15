@@ -87,7 +87,9 @@ def build_proxy_scores(store: Store, panels: Panels) -> dict[str, Any]:
         balance = _pit_series(_monthly_last(margin, "margin_balance"), cal, "margin_balance")
         guarantee = _pit_series(_monthly_last(margin, "avg_guarantee_ratio"), cal, "guarantee_ratio")
         scores["leverage"] = pd.concat(
-            [_score(balance.pct_change(12) * 100.0, -1), _score(guarantee, -1)], axis=1
+            # 与 odds.py 一致：缺失月保持 NaN，不让 pandas 2.x 默认前填参与计算。
+            [_score(balance.pct_change(12, fill_method=None) * 100.0, -1), _score(guarantee, -1)],
+            axis=1,
         ).mean(axis=1, skipna=False)
 
     frame = pd.concat(scores, axis=1)
