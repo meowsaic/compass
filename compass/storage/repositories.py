@@ -2,26 +2,21 @@
 from __future__ import annotations
 
 import json
-import math
 import sqlite3
 import threading
 from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
 from compass import SCHEMA_VERSION, __version__
+from compass.domain.serialization import clean_json, now_str
 from compass.domain.types import ArtifactInfo, DatasetInfo, Quote, Transaction
 from compass.paths import DB
 from compass.storage import db
-
-
-def now_str() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
 @contextmanager
@@ -38,24 +33,6 @@ def read_scope(path: Path, readonly: bool, *, concurrent: bool = False):
         yield conn
     finally:
         conn.close()
-
-
-def clean_json(value: Any) -> Any:
-    """把 pandas/numpy 标量与 NaN/Inf 转成可 JSON 化的值。"""
-    if isinstance(value, dict):
-        return {str(k): clean_json(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [clean_json(x) for x in value]
-    if hasattr(value, "item"):
-        try:
-            value = value.item()
-        except Exception:
-            pass
-    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
-        return None
-    if isinstance(value, (pd.Timestamp, datetime)):
-        return value.strftime("%Y-%m-%d")
-    return value
 
 
 class MarketStore:

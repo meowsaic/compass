@@ -7,6 +7,7 @@ import pandas as pd
 
 from compass import __version__
 from compass.config import Config, policy_fingerprint
+from compass.domain.analysis import build_analysis
 from compass.engine.panels import (
     MAX_PE_INPUT_STALE_DAYS,
     MAX_RATE_INPUT_STALE_DAYS,
@@ -14,7 +15,6 @@ from compass.engine.panels import (
     blend_pe_erp,
     sw_frame,
 )
-from compass.services.analysis import build_analysis
 from compass.services.data_quality import assess_data_quality, data_snapshot
 from compass.services.erp_diag import erp_diagnostics
 from compass.storage.repositories import Store

@@ -23,6 +23,7 @@ from compass import SCHEMA_VERSION, __version__
 from compass.config import load_config, policy_fingerprint
 from compass.domain.allocation import erp_value
 from compass.domain.metrics import drawdown_detail, metrics, nav_series, slice_period, yearly_returns
+from compass.domain.serialization import now_str
 from compass.domain.types import Panels
 from compass.engine import backtest as bt
 from compass.engine.panels import build_panels, panels_fingerprint
@@ -32,7 +33,7 @@ from compass.render.backtest_report import CSS, svg_drawdown, svg_lines
 from compass.render.html import table
 from compass.research import stress
 from compass.research.common import num, pct
-from compass.storage.repositories import Store, now_str
+from compass.storage.repositories import Store
 
 START = "2006-12-31"
 OUT_HTML = REPORTS / "长周期回测.html"

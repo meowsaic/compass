@@ -4,10 +4,11 @@ from __future__ import annotations
 from typing import Any
 
 from compass.config import Config
+from compass.domain.serialization import now_str
 from compass.domain.types import Quote
 from compass.logging import log
 from compass.sources.http import http_get, parse_tencent_quotes
-from compass.storage.repositories import Store, now_str
+from compass.storage.repositories import Store
 
 
 def fetch_quotes(items: list[dict[str, Any]], *, strict: bool = False) -> dict[str, dict]:

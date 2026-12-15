@@ -8,8 +8,8 @@ from compass.config import EXPECTED_BUCKET_IDS, TACTICAL_BUCKET_IDS, policy_fing
 from compass.domain.allocation import _erp_from_raw, allocate_with_caps, instrument_amounts
 from compass.domain.format import band_lookup, clamp
 from compass.domain.industries import cyclical_codes
+from compass.domain.serialization import clean_json, now_str
 from compass.domain.valuation import attach_certainty, build_index_metrics, build_industry_metrics, score_asset
-from compass.storage.repositories import clean_json, now_str
 
 
 def build_analysis(

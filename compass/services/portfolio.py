@@ -5,9 +5,10 @@ from typing import Any
 
 from compass.config import Config
 from compass.domain import ledger
+from compass.domain.serialization import now_str
 from compass.domain.types import Transaction
 from compass.storage import db
-from compass.storage.repositories import Store, now_str
+from compass.storage.repositories import Store
 
 
 class PortfolioService:

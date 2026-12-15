@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 
 from compass.config import ConfigError, load_config, validate_config
-from compass.services.analysis import build_analysis
+from compass.domain.analysis import build_analysis
 
 BUCKET_TARGETS = {
     "broad": 0.196077,

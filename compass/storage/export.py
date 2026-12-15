@@ -4,8 +4,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from compass.domain.serialization import now_str
 from compass.paths import EXPORTS, SNAPSHOTS
-from compass.storage.repositories import Store, now_str
+from compass.storage.repositories import Store
 
 
 def export_csv(store: Store, out_dir: Path | None = None, dataset: str | None = None) -> list[Path]:

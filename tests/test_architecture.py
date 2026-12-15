@@ -11,7 +11,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_domain_does_not_depend_on_adapters_or_frameworks() -> None:
-    forbidden = ("compass.storage", "compass.services", "compass.sources", "compass.tui", "compass.render", "fastapi", "textual")
+    forbidden = (
+        "compass.storage",
+        "compass.services",
+        "compass.sources",
+        "compass.tui",
+        "compass.render",
+        "compass.engine",
+        "compass.web",
+        "compass.cli",
+        "fastapi",
+        "textual",
+    )
     violations = []
     for path in (ROOT / "compass" / "domain").glob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -42,6 +53,24 @@ def test_sources_do_not_depend_on_engine() -> None:
                 names = [node.module]
             for name in names:
                 if name == "compass.engine" or name.startswith("compass.engine."):
+                    violations.append(f"{path.name}:{node.lineno}: {name}")
+    assert violations == []
+
+
+def test_engine_does_not_depend_on_services() -> None:
+    # 回测与面板只依赖 domain 与 storage；分析流水线已下沉 domain，
+    # engine 不得再反向依赖用例编排层。
+    violations = []
+    for path in (ROOT / "compass" / "engine").glob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module]
+            for name in names:
+                if name == "compass.services" or name.startswith("compass.services."):
                     violations.append(f"{path.name}:{node.lineno}: {name}")
     assert violations == []
 

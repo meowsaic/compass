@@ -11,7 +11,9 @@ import pandas as pd
 from compass import SCHEMA_VERSION, __version__
 from compass.config import load_config, policy_fingerprint
 from compass.domain.allocation import erp_value
+from compass.domain.analysis import build_analysis
 from compass.domain.metrics import alpha_beta, excess_stats, metrics, period_metrics, yearly_returns
+from compass.domain.serialization import now_str
 from compass.domain.types import Panels
 from compass.engine.panels import (
     BUCKET_RET,
@@ -26,8 +28,6 @@ from compass.engine.panels import (
     panels_fingerprint,
 )
 from compass.logging import log as _log
-from compass.services.analysis import build_analysis
-from compass.storage.repositories import now_str
 
 START = "2011-03-31"
 DESIGN_END = pd.Timestamp("2018-12-31")
