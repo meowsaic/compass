@@ -185,7 +185,11 @@ def backfill_steps(
     history: bool = False,
     history_sample: int | None = None,
 ) -> list[RefreshStep]:
-    """一次性回补步骤：不写 fetch_log，避免污染日常数据源健康度。"""
+    """一次性回补步骤：不写编排层汇总 fetch_log，避免污染日常数据源健康度。
+
+    注意 ``fund_industry`` 回溯内部仍会按数据集写 ``skipped`` 等状态行；
+    回补步骤自身的失败只出现在本次结果里，不落库。
+    """
     steps: list[RefreshStep] = []
     if periods > 0:
         max_fetch = int((config.flows.get("fund_industry") or {}).get("max_fetch", 600))
@@ -219,7 +223,12 @@ def backfill_steps(
 
 
 def refresh_all(store: Store, config: Config, *, force: bool = False, log=default_log) -> RefreshResult:
-    """日常刷新（update / CLI all）：决策数据 + 资金面，不含行业基准权重。"""
+    """日常刷新（update / CLI all）：决策数据 + 资金面，不含行业基准权重。
+
+    ``force=True`` 会继续传给 ``fund_position`` / ``fund_industry`` 的 ``full``，
+    让它们跳过每轮 ``max_fetch`` 限量、一次抓取全部待补基金；``update`` 路径
+    （``run_update``）目前不传 ``force=True``，只有 ``flows --refresh --force`` 会触发。
+    """
     return _run_steps(store, core_steps(store, config, force=force), run_id=_new_run_id(), log=log)
 
 
