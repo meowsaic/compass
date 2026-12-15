@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from types import SimpleNamespace
 
 import numpy as np
@@ -7,7 +8,7 @@ import pandas as pd
 import pytest
 
 from compass.domain.types import Panels
-from compass.research import odds, odds_proxy
+from compass.research import odds, odds_data, odds_proxy
 
 
 def _calendar(months: int = 240, start: str = "2005-01-31") -> pd.DatetimeIndex:
@@ -348,3 +349,196 @@ def test_proxy_branch_is_separately_labelled(tmp_path, monkeypatch) -> None:
     assert (tmp_path / "odds_proxy_research.md").exists()
     assert not (tmp_path / "odds_research.md").exists()
     assert payload["baselines"]["caliber"] == odds.MODE_PIT  # 代理分支也用扩展分位
+
+
+# ---------------------------------------------------------------------------
+# 本地运行包：模板 / CSV 导入 / DB 覆盖率
+# ---------------------------------------------------------------------------
+
+
+def _write_csv(path, rows, header="date,value"):
+    text = "# 测试夹具（非真实数据）\n" + header + "\n" + "\n".join(rows) + "\n"
+    path.write_text(text, encoding="utf-8")
+
+
+def _fill_full_dir(target, months: int = 240, start: str = "2005-01-31") -> None:
+    """写一整套满足 14 项指标的 CSV，用于验证 data_dir 合并路径（合成数据）。"""
+    target.mkdir(parents=True, exist_ok=True)
+    cal = _calendar(months, start=start)
+    rng = np.random.default_rng(23)
+    n = len(cal)
+    easy = {
+        "pe_all_a": 12 + 4 * np.sin(np.linspace(0, 8 * np.pi, n)),
+        "total_mcap": 30 + np.linspace(0, 40, n),
+        "pb_median": 2.5 + 1.0 * np.sin(np.linspace(0, 7 * np.pi, n)),
+        "broken_net": 5 + 3 * np.cos(np.linspace(0, 7 * np.pi, n)),
+        "dy_all_a": 2.2 + 0.5 * np.sin(np.linspace(0, 5 * np.pi, n)),
+        "breadth_pct": np.clip(rng.normal(0.5, 0.2, n), 0, 1),
+        "index_drawdown": rng.uniform(-0.2, 0.02, n),
+        "concentration": 0.3 + 0.1 * np.sin(np.linspace(0, 6 * np.pi, n)),
+        "turnover": 1.5 + 0.6 * np.cos(np.linspace(0, 6 * np.pi, n)),
+        "fund_issuance": 500 + 200 * np.sin(np.linspace(0, 8 * np.pi, n)),
+        "equity_ret_all_a": rng.normal(0.006, 0.06, n),
+        "bond_ret": rng.normal(0.003, 0.005, n),
+    }
+    for key, values in easy.items():
+        rows = [f"{d.date()},{float(v):.6f}" for d, v in zip(cal, values, strict=False)]
+        _write_csv(target / f"{key}.csv", rows)
+    gdp_rows = [
+        f"{d.date()},{float(8 + 2 * np.sin(i / 12)):.4f},{(d + pd.Timedelta(days=20)).date()}"
+        for i, d in enumerate(cal)
+    ]
+    _write_csv(target / "gdp_yoy.csv", gdp_rows, header="date,value,release_date")
+
+
+def test_templates_are_empty_and_documented(tmp_path) -> None:
+    paths = odds_data.write_templates(tmp_path)
+    names = {p.name for p in paths}
+    for key in odds_data.template_keys():
+        assert f"{key}.csv" in names
+    assert "_序列规格.csv" in names
+    for key in odds_data.template_keys():
+        text = (tmp_path / f"{key}.csv").read_text(encoding="utf-8")
+        body = [line for line in text.splitlines() if line and not line.startswith("#")]
+        assert body[0].startswith("date,value"), key
+        assert len(body) == 1, f"{key} 模板不得包含数据行"
+        assert "单位" in text, key
+        assert "禁止填 0" in text, key
+
+
+def test_import_keeps_nan_and_parses_dates(tmp_path) -> None:
+    _write_csv(
+        tmp_path / "pe_all_a.csv",
+        ["2020-01-31,12.5", "2020-02-29,", "2020-03-31,13.1"],
+    )
+    result = odds_data.import_dir(tmp_path)
+    series = result.series["pe_all_a"]
+    assert len(series) == 3
+    assert pd.isna(series.loc[pd.Timestamp("2020-02-29")])  # 空值仍是 NaN，没有被填 0
+    assert series.loc[pd.Timestamp("2020-01-31")] == 12.5
+    assert int(series.notna().sum()) == 2
+
+
+def test_import_missing_column_raises(tmp_path) -> None:
+    _write_csv(tmp_path / "pe_all_a.csv", ["2020-01-31"], header="value")
+    with pytest.raises(odds_data.OddsDataError, match="缺少必需列"):
+        odds_data.import_dir(tmp_path)
+
+
+def test_import_missing_date_raises(tmp_path) -> None:
+    (tmp_path / "pe_all_a.csv").write_text("date,value\nnot-a-date,12.0\n", encoding="utf-8")
+    with pytest.raises(odds_data.OddsDataError, match="日期无法解析"):
+        odds_data.import_dir(tmp_path)
+
+
+def test_gdp_without_release_column_raises(tmp_path) -> None:
+    cal = _calendar(60)
+    rows = [f"{d.date()},{7.0 + i * 0.01:.4f}" for i, d in enumerate(cal)]
+    _write_csv(tmp_path / "gdp_yoy.csv", rows, header="date,value")
+    with pytest.raises(odds_data.OddsDataError, match="release_date"):
+        odds_data.import_dir(tmp_path)
+
+
+def test_gdp_with_empty_release_dates_is_unusable(tmp_path) -> None:
+    cal = _calendar(60)
+    rows = [f"{d.date()},{7.0 + i * 0.01:.4f}," for i, d in enumerate(cal)]
+    _write_csv(tmp_path / "gdp_yoy.csv", rows, header="date,value,release_date")
+    base = odds.RawInputs(calendar=cal)
+    merged = odds_data.merge_inputs(base, odds_data.import_dir(tmp_path))
+    assert merged.get("gdp_yoy") is None
+    assert "release_date" in merged.reasons["gdp_yoy"]
+
+
+def test_gdp_with_release_date_uses_pit_alignment(tmp_path) -> None:
+    cal = _calendar(6, start="2020-01-31")
+    rows = [
+        "2020-01-31,6.0,2020-02-20",
+        "2020-02-29,5.5,2020-03-20",
+    ]
+    _write_csv(tmp_path / "gdp_yoy.csv", rows, header="date,value,release_date")
+    base = odds.RawInputs(calendar=cal)
+    merged = odds_data.merge_inputs(base, odds_data.import_dir(tmp_path))
+    aligned = merged.get("gdp_yoy")
+    assert aligned is not None
+    assert pd.isna(aligned.loc[pd.Timestamp("2020-01-31")])  # 2/20 才发布
+    assert aligned.loc[pd.Timestamp("2020-02-29")] == 6.0
+    assert aligned.loc[pd.Timestamp("2020-03-31")] == 5.5
+
+
+def test_check_db_coverage_reads_observations(tmp_path) -> None:
+    db = tmp_path / "compass.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE observations (dataset TEXT, ref TEXT, date TEXT, field TEXT, value REAL)")
+    rows = [
+        ("margin", "", "2012-09-28", "margin_balance", 7000.0),
+        ("margin", "", "2013-01-31", "margin_balance", 7200.0),
+        ("margin", "", "2013-01-31", "avg_guarantee_ratio", 250.0),
+        ("treasury_long", "", "2013-01-31", "cn10y", 3.5),
+    ]
+    conn.executemany("INSERT INTO observations VALUES (?,?,?,?,?)", rows)
+    conn.commit()
+    conn.close()
+
+    coverage = odds_data.check_db_coverage(db)
+    assert coverage["exists"] is True
+    by_key = {row["key"]: row for row in coverage["rows"]}
+    assert by_key["margin_balance"]["rows"] == 2
+    assert by_key["margin_balance"]["first"] == "2012-09-28"
+    assert by_key["margin_balance"]["last"] == "2013-01-31"
+    assert by_key["guarantee_ratio"]["rows"] == 1
+    assert by_key["cn10y"]["months"] == 1
+
+    missing = odds_data.check_db_coverage(tmp_path / "nope.db")
+    assert missing["exists"] is False and "不存在" in missing["error"]
+
+
+def test_indicator_availability_tracks_missing_inputs() -> None:
+    rows = {row["key"]: row for row in odds_data.indicator_availability({"cn10y"})}
+    assert rows["b1_erp_spread"]["missing"] == ["pe_all_a"]
+    assert rows["b1_erp_spread"]["computable"] is False
+    assert rows["l1_margin_yoy"]["computable"] is False
+    assert rows["b2_dy_spread"]["missing"] == ["dy_all_a"]
+
+    full = {"cn10y", "pe_all_a", "gdp_yoy", "total_mcap", "pb_median", "broken_net",
+            "dy_all_a", "breadth_pct", "index_drawdown", "concentration", "turnover",
+            "fund_issuance", "margin_balance", "guarantee_ratio",
+            "equity_ret_all_a", "bond_ret"}
+    assert all(row["computable"] for row in odds_data.indicator_availability(full))
+
+
+def test_data_dir_merges_csv_and_keeps_point_in_time(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(odds, "OUT_DIR", tmp_path / "out")
+    cal = _calendar(240)
+    store, panels = _panels(cal, _margin_frame(cal))
+    data_dir = tmp_path / "data"
+    _fill_full_dir(data_dir, months=240)
+
+    payload = odds.run_odds_research(
+        {"meta": {"version": "test"}}, panels, store, data_dir=str(data_dir)
+    )
+    assert payload["caliber_mode"] == odds.MODE_PIT
+    assert payload["evaluable"] is True
+    assert payload["data_dir"] == str(data_dir)
+    assert payload["coverage"]["usable"] == 14
+    assert payload["coverage"]["composite_latest"] == 1.0
+    assert payload["data_dir"] is not None
+    assert "gdp_yoy" not in payload["input_reasons"]
+
+
+def test_data_dir_does_not_fill_missing_series(tmp_path, monkeypatch) -> None:
+    """只给一个 CSV，其余仍必须是 NaN（不得因为「有数据目录」就放宽）。"""
+    monkeypatch.setattr(odds, "OUT_DIR", tmp_path / "out")
+    cal = _calendar(160)
+    store, panels = _panels(cal, _margin_frame(cal))
+    data_dir = tmp_path / "partial"
+    data_dir.mkdir()
+    rows = [f"{d.date()},{12.0 + i * 0.01:.4f}" for i, d in enumerate(_calendar(120, start="2012-01-31"))]
+    _write_csv(data_dir / "pe_all_a.csv", rows)
+
+    payload = odds.run_odds_research(
+        {"meta": {"version": "test"}}, panels, store, data_dir=str(data_dir)
+    )
+    # 只补 pe 还不够：ERP 利差要 84 个月剔趋势 + 36 个月扩展窗口，样本不足仍为 NaN
+    assert payload["coverage"]["usable"] == 2  # 仅 l1、l2
+    assert payload["coverage"]["composite_latest"] == 0.2
+    assert "b1_erp_spread" in payload["coverage"]["missing_keys"]

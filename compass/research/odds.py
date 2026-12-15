@@ -505,8 +505,12 @@ def _pit_series(s: pd.Series | None, calendar: pd.DatetimeIndex, key: str) -> pd
     return _asof_to_calendar(_apply_lag(s, LAG_DAYS.get(key, 1)), calendar)
 
 
-def load_inputs(store: Store, panels: Panels) -> RawInputs:
-    """按数据集逐个探测；缺失即记原因，不做跨源临时替代。"""
+def load_inputs(store: Store, panels: Panels, data_dir: str | None = None) -> RawInputs:
+    """按数据集逐个探测；缺失即记原因，不做跨源临时替代。
+
+    `data_dir` 给出时，用目录下用户填好的 CSV 覆盖/补充（本地运行包），
+    合并规则见 `odds_data.merge_inputs`：GDP 必须有发布日，其余按保守滞后 asof。
+    """
     calendar = _monthly_index(panels)
     inputs = RawInputs(calendar=calendar)
 
@@ -557,6 +561,12 @@ def load_inputs(store: Store, panels: Panels) -> RawInputs:
         ("bond_ret", "无债券指数/债券总财富指数"),
     ):
         inputs.reasons[key] = reason
+
+    if data_dir:
+        # 延迟导入：避免 odds_data（依赖本模块）与 odds 形成循环
+        from compass.research.odds_data import import_dir, merge_inputs
+
+        inputs = merge_inputs(inputs, import_dir(data_dir))
     return inputs
 
 
@@ -809,6 +819,7 @@ def coverage_table(scores: dict[str, pd.Series], cal: pd.DatetimeIndex) -> list[
                 "dim": item.dim,
                 "name": item.name,
                 "caliber": item.caliber,
+                "status": "可用" if int(valid.sum()) > 0 else "缺失",
                 "page": item.page,
                 "valid_months": int(valid.sum()),
                 "total_months": total,
@@ -964,6 +975,7 @@ def run_odds_research(
     *,
     mode: str = MODE_PIT,
     params: dict[str, int] | None = None,
+    data_dir: str | None = None,
 ) -> dict[str, Any]:
     """默认 `mode=point_in_time`：只算时点可用口径。
 
@@ -972,7 +984,7 @@ def run_odds_research(
     if mode not in MODES:
         raise ValueError(f"未知口径 {mode!r}，只允许 {MODES}")
     p = {**PARAMS, **(params or {})}
-    inputs = load_inputs(store, panels)
+    inputs = load_inputs(store, panels, data_dir=data_dir)
     scores = compute_indicators(inputs, p)
     cal = inputs.calendar
     built = build_composite(scores, cal)
@@ -985,8 +997,10 @@ def run_odds_research(
     )
     baseline = pit_thresholds(built["composite"], ret, p["min_months"])
 
-    exact = [r for r in rows if r["caliber"] == "exact" and r["valid_months"] > 0]
-    missing = [r for r in rows if r["caliber"] == "missing" or r["valid_months"] == 0]
+    # 运行期可算 vs 声明口径：CSV 补数后指标可算，但「原文口径」仍只指仓库自带同口径序列
+    usable = [r for r in rows if r["valid_months"] > 0]
+    missing = [r for r in rows if r["valid_months"] == 0]
+    declared_exact = [r for r in rows if r["caliber"] == "exact" and r["valid_months"] > 0]
     composite_valid = built["composite"].dropna()
     coverage_latest = float(built["coverage"].dropna().iloc[-1]) if len(built["coverage"].dropna()) else 0.0
 
@@ -1001,15 +1015,17 @@ def run_odds_research(
             "缺数据的指标返回 NaN，不用代理填充；代理版本见 odds_proxy.py。"
         ),
         "params": p,
+        "data_dir": str(data_dir) if data_dir else None,
         "spec": [item.__dict__ for item in SPEC],
         "audit": [item.__dict__ for item in AUDIT],
         "pit_rules": {"lag_days": LAG_DAYS, "aligned": inputs.pit},
         "coverage": {
             "indicators_total": len(SPEC),
-            "exact": len(exact),
+            "usable": len(usable),
             "missing": len(missing),
-            "exact_keys": [r["key"] for r in exact],
+            "usable_keys": [r["key"] for r in usable],
             "missing_keys": [r["key"] for r in missing],
+            "declared_exact_usable": len(declared_exact),
             "composite_latest": coverage_latest,
             "rows": rows,
         },
@@ -1052,7 +1068,8 @@ def _render(payload: dict[str, Any]) -> str:
         "",
         f"- 生成时间：{payload['generated_at']}；数据截止：{payload['data_as_of']}",
         f"- 口径模式：`{payload['caliber_mode']}`（默认唯一可评估口径；阈值/标准化/权重只用 ≤决策日 的数据）",
-        f"- 细分指标：{cov['indicators_total']} 项；原文口径 {cov['exact']}、缺数据 {cov['missing']}",
+        f"- 细分指标：{cov['indicators_total']} 项；当前可算 {cov['usable']}、缺失 {cov['missing']}"
+        f"（其中仓库原文口径 {cov['declared_exact_usable']} 项）",
         f"- 合成读数覆盖率（最新）：{cov['composite_latest']:.0%}",
         f"- 评估窗口（按真实可得数据截断）：{win['truncated_start'] or '—'} ~ {win['truncated_end'] or '—'}"
         f"（{win['composite_months']} 个月）；面板区间 {win['panel_start'] or '—'} ~ {win['panel_end'] or '—'}",

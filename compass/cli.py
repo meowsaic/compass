@@ -156,12 +156,49 @@ def cmd_backtest(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_research(args: argparse.Namespace) -> None:
+    what = getattr(args, "what", "bvc")
+    # odds-data 只读库/读写 CSV，不建面板也不建库：必须在 _store()/build_panels() 之前分流
+    if what == "odds-data":
+        from compass.research.odds_data import run_odds_data
+
+        payload = run_odds_data(
+            db_path=getattr(args, "db", None) or DB,
+            template_dir=getattr(args, "template_dir", None),
+            input_dir=getattr(args, "input_dir", None),
+            out_dir=getattr(args, "out_dir", None),
+            check=bool(getattr(args, "check", False)),
+        )
+        if _json_output(args):
+            _print_json(payload)
+        else:
+            if payload["templates"]:
+                log(f"[数据] 已生成 {len(payload['templates'])} 个模板文件")
+            cov = payload["coverage"]
+            if cov.get("error"):
+                log(f"[数据] {cov['error']}")
+            elif cov.get("rows"):
+                log("[数据] A 类序列覆盖率：")
+                for row in cov["rows"]:
+                    log(
+                        f"  - {row['key']}: {row['rows']} 行，{row['months']} 个月，"
+                        f"{row['first'] or '—'} ~ {row['last'] or '—'}，"
+                        f"区间内 {row['coverage_span']:.0%} / 2005 起 {row['coverage_since_baseline']:.0%}"
+                    )
+            if payload.get("import"):
+                log(f"[数据] 已导入 {len(payload['import']['files'])} 个 CSV")
+                for warn in payload["import"]["warnings"]:
+                    log(f"[数据] 警告：{warn}")
+            ready = sum(1 for item in payload["indicators"] if item["computable"])
+            log(f"[数据] 指标可用 {ready}/{len(payload['indicators'])}；缺失序列 {len(payload['missing_series'])} 项")
+            if payload.get("outputs"):
+                log(f"[数据] 已写入 {'、'.join(payload['outputs'])}")
+        return
+
     from compass.engine.panels import build_panels
 
     store = _store(args)
     config = _config(args)
     panels = build_panels(store, config.raw)
-    what = getattr(args, "what", "bvc")
     if what == "erp":
         from compass.research.erp import run_erp_research
 
@@ -176,14 +213,15 @@ def cmd_research(args: argparse.Namespace) -> None:
         from compass.research.odds import MODE_ARTICLE, run_odds_research
 
         mode = str(getattr(args, "mode", None) or "point_in_time")
-        payload = run_odds_research(config.raw, panels, store, mode=mode)
+        data_dir = getattr(args, "data_dir", None)
+        payload = run_odds_research(config.raw, panels, store, mode=mode, data_dir=data_dir)
         cov = payload["coverage"]
         if mode == MODE_ARTICLE:
             log("[研究] 警告：article_replication 口径使用全样本 P25/P75，含前视偏差，仅作对照")
         log(
             "[研究] 已写入 文档/研究/odds_research.md"
-            f"（口径 {mode}；原文口径 {cov['exact']} 项、缺数据 {cov['missing']} 项，"
-            f"合成覆盖率 {cov['composite_latest']:.0%}）"
+            f"（口径 {mode}；可算 {cov['usable']}/{cov['indicators_total']} 项、"
+            f"缺 {cov['missing']} 项，合成覆盖率 {cov['composite_latest']:.0%}）"
         )
     elif what == "odds-proxy":
         from compass.research.odds_proxy import run_odds_proxy_research
@@ -670,7 +708,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_baseline_compare)
 
     p = sub.add_parser("research", help="受控研究实验（不修改正式配置）")
-    p.add_argument("--what", choices=["bvc", "erp", "buckets", "odds", "odds-proxy"], default="bvc")
+    p.add_argument(
+        "--what",
+        choices=["bvc", "erp", "buckets", "odds", "odds-proxy", "odds-data"],
+        default="bvc",
+    )
+    p.add_argument("--json", action="store_true", help="odds-data：以 JSON 输出（便于贴回）")
+    p.add_argument("--data-dir", default=None, help="CSV 补数目录（覆盖/补充库内缺失序列）")
+    p.add_argument("--template-dir", default=None, help="odds-data：生成空 CSV 模板的目录")
+    p.add_argument("--input-dir", default=None, help="odds-data：读取已填好 CSV 的目录")
+    p.add_argument("--out-dir", default=None, help="odds-data：覆盖率报告输出目录")
+    p.add_argument("--check", action="store_true", help="odds-data：检查数据库内 A 类序列覆盖率")
     # 默认只算时点可用口径；article_replication 必须显式指定，且只作对照
     p.add_argument(
         "--mode",
