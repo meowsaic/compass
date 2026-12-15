@@ -92,6 +92,18 @@ def test_engine_does_not_depend_on_render() -> None:
     assert violations == []
 
 
+def test_services_do_not_touch_sql_directly() -> None:
+    # 用例层只通过 storage 仓库层读写数据库：直接 conn.execute 会把事务边界和
+    # 表结构口径散落到 services，并绕开 PortfolioStore 的行级语义。
+    violations = []
+    for path in (ROOT / "compass" / "services").glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if ".execute(" in line or "sqlite3" in line:
+                violations.append(f"{path.name}:{lineno}: {line.strip()}")
+    assert violations == []
+
+
 def test_policy_fingerprint_is_stable_and_sensitive() -> None:
     config = load_config()
     assert policy_fingerprint(config.raw) == "bb52e983f96639b7dc650aaf0dcc7c1cde66650b8344173896ea74536fc477d3"

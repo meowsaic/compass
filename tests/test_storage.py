@@ -255,6 +255,24 @@ def test_portfolio_and_cash(store: Store) -> None:
     assert store.portfolio.transactions() == []
 
 
+def test_portfolio_store_accepts_shared_connection(store: Store) -> None:
+    """同一事务内先用 conn 写入，读写方法必须立刻看到未提交数据。"""
+    tx = Transaction(
+        id="t2", date="2024-01-03", side="buy", code="510500", market="sh", shares=10, price=5.0, fee=0.0
+    )
+    with db.transaction(store.path) as conn:
+        store.portfolio.add(tx, conn=conn)
+        assert [row.id for row in store.portfolio.transactions(conn=conn)] == ["t2"]
+        store.portfolio.set_cash(1234.5, conn=conn)
+        assert store.portfolio.cash(conn=conn) == pytest.approx(1234.5)
+        assert store.portfolio.delete_by_id(conn, "t2") == 1
+        assert store.portfolio.delete_by_id(conn, "t2") == 0
+        assert store.portfolio.transactions(conn=conn) == []
+    # 提交后由新连接读取，结果与事务内写入一致。
+    assert store.portfolio.cash() == pytest.approx(1234.5)
+    assert store.portfolio.transactions() == []
+
+
 def test_quotes(store: Store) -> None:
     store.portfolio.save_quotes([Quote(key="sh510300", code="510300", market="sh", price=4.1)])
     quotes = store.portfolio.quotes()

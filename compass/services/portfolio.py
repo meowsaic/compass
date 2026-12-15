@@ -47,8 +47,10 @@ class PortfolioService:
         note: str = "",
     ) -> dict[str, Any]:
         with db.transaction(self.store.path) as conn:
-            rows = conn.execute("SELECT * FROM transactions ORDER BY COALESCE(seq, 9223372036854775807), date, created_at, id").fetchall()
-            pf = ledger.portfolio_from_rows([dict(r) for r in rows], self.store.portfolio.cash())
+            pf = ledger.portfolio_from_rows(
+                [tx.to_dict() for tx in self.store.portfolio.transactions(conn=conn)],
+                self.store.portfolio.cash(conn=conn),
+            )
             tx = ledger.add_transaction(
                 pf, self.config.raw, side=side, code=code, shares=shares, price=price,
                 fee=fee, date=date, name=name, market=market, bucket=bucket, note=note,
@@ -58,24 +60,21 @@ class PortfolioService:
 
     def remove(self, ref: str) -> dict[str, Any]:
         with db.transaction(self.store.path) as conn:
-            rows = conn.execute("SELECT * FROM transactions ORDER BY COALESCE(seq, 9223372036854775807), date, created_at, id").fetchall()
-            pf = ledger.portfolio_from_rows([dict(r) for r in rows], self.store.portfolio.cash())
+            pf = ledger.portfolio_from_rows(
+                [tx.to_dict() for tx in self.store.portfolio.transactions(conn=conn)],
+                self.store.portfolio.cash(conn=conn),
+            )
             removed = ledger.remove_transaction(pf, ref, self.config.raw)
-            cursor = conn.execute("DELETE FROM transactions WHERE id=?", (removed["id"],))
-            if cursor.rowcount != 1:
+            if self.store.portfolio.delete_by_id(conn, removed["id"]) != 1:
                 raise ledger.PortfolioError(f"交易记录已被其他操作修改：{ref}")
         return removed
 
     def set_cash(self, amount: float) -> float:
         with db.transaction(self.store.path) as conn:
-            row = conn.execute("SELECT cash FROM account WHERE id=1").fetchone()
-            current_cash = float(row["cash"]) if row else 0.0
-            value = ledger.set_cash({"cash": current_cash}, amount)
-            conn.execute(
-                "INSERT INTO account(id,cash,updated_at) VALUES(1,?,?) "
-                "ON CONFLICT(id) DO UPDATE SET cash=excluded.cash, updated_at=excluded.updated_at",
-                (float(value), now_str()),
+            value = ledger.set_cash(
+                {"cash": self.store.portfolio.cash(conn=conn)}, amount
             )
+            self.store.portfolio.set_cash(value, conn=conn)
         return value
 
     def refresh_quotes(self) -> int:

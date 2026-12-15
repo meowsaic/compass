@@ -963,11 +963,14 @@ class PortfolioStore:
         self.readonly = readonly
         self.concurrent_reads = concurrent_reads
 
-    def transactions(self) -> list[Transaction]:
-        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
-            rows = conn.execute(
-                "SELECT * FROM transactions ORDER BY COALESCE(seq, 9223372036854775807), date, created_at, id"
-            ).fetchall()
+    def transactions(self, conn: sqlite3.Connection | None = None) -> list[Transaction]:
+        """读取全部交易；传 conn 时复用调用方事务，能看到该事务内未提交的写入。"""
+        if conn is None:
+            with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as own_conn:
+                return self.transactions(conn=own_conn)
+        rows = conn.execute(
+            "SELECT * FROM transactions ORDER BY COALESCE(seq, 9223372036854775807), date, created_at, id"
+        ).fetchall()
         return [Transaction(**dict(r)) for r in rows]
 
     def add(self, tx: Transaction, conn=None) -> None:
@@ -1004,9 +1007,12 @@ class PortfolioStore:
             conn.execute("DELETE FROM transactions WHERE id=?", (target.id,))
         return target
 
-    def cash(self) -> float:
-        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
-            row = conn.execute("SELECT cash FROM account WHERE id=1").fetchone()
+    def cash(self, conn: sqlite3.Connection | None = None) -> float:
+        """读取现金余额；传 conn 时复用调用方事务。"""
+        if conn is None:
+            with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as own_conn:
+                return self.cash(conn=own_conn)
+        row = conn.execute("SELECT cash FROM account WHERE id=1").fetchone()
         return float(row["cash"]) if row else 0.0
 
     def has_account(self) -> bool:
@@ -1021,15 +1027,23 @@ class PortfolioStore:
             ).fetchone()
         return row is not None
 
-    def set_cash(self, amount: float) -> None:
+    def set_cash(self, amount: float, conn: sqlite3.Connection | None = None) -> None:
         if amount < 0:
             raise ValueError("现金余额不能为负")
-        with db.transaction(self.path) as conn:
-            conn.execute(
-                "INSERT INTO account(id,cash,updated_at) VALUES(1,?,?) "
-                "ON CONFLICT(id) DO UPDATE SET cash=excluded.cash, updated_at=excluded.updated_at",
-                (float(amount), now_str()),
-            )
+        if conn is None:
+            with db.transaction(self.path) as own_conn:
+                self.set_cash(amount, conn=own_conn)
+            return
+        conn.execute(
+            "INSERT INTO account(id,cash,updated_at) VALUES(1,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET cash=excluded.cash, updated_at=excluded.updated_at",
+            (float(amount), now_str()),
+        )
+
+    def delete_by_id(self, conn: sqlite3.Connection, tx_id: str) -> int:
+        """按 id 删除单条交易，返回 rowcount；不自行开事务也不提交。"""
+        cursor = conn.execute("DELETE FROM transactions WHERE id=?", (tx_id,))
+        return int(cursor.rowcount or 0)
 
     def quotes(self) -> dict[str, Quote]:
         with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
