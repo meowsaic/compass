@@ -146,3 +146,34 @@ def test_erp_invalid_inputs() -> None:
 
     with pytest.raises(ValueError):
         erp_value(None, 2.0)
+
+
+def test_tls_certificate_verification_is_on_by_default() -> None:
+    from compass.sources import http as http_mod
+
+    http_mod.configure_tls_policy({})
+    assert http_mod.tls_verify("https://fundf10.eastmoney.com/zcpz_000001.html") is True
+
+
+def test_tls_insecure_hosts_requires_explicit_config_and_warns(tmp_path, caplog) -> None:
+    """例外必须来自配置，并且每次关闭校验都要留下警告，不能静默降级。"""
+    import json
+    import logging
+
+    from compass.config import load_config, save_config
+    from compass.paths import CONFIG
+    from compass.sources import http as http_mod
+
+    raw = json.loads(CONFIG.read_text(encoding="utf-8"))
+    raw["sources"] = {"tls": {"insecure_hosts": ["fundf10.eastmoney.com"]}}
+    path = tmp_path / "config.json"
+    save_config(raw, path)
+    try:
+        load_config(path)
+        with caplog.at_level(logging.WARNING, logger="compass.sources.http"):
+            assert http_mod.tls_verify("https://fundf10.eastmoney.com/zcpz_000001.html") is False
+        assert "fundf10.eastmoney.com" in caplog.text
+        # 未列入豁免的主机仍然校验证书。
+        assert http_mod.tls_verify("https://www.csindex.com.cn/") is True
+    finally:
+        http_mod.configure_tls_policy({})

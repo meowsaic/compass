@@ -19,6 +19,7 @@ def _seed_map(store):
 
 def test_refresh_aggregates_component_weights_by_industry(store, monkeypatch):
     """中证全指成分权重按申万行业汇总，并归一到 100%。"""
+    pytest.importorskip("akshare")
     _seed_map(store)
     fake = pd.DataFrame(
         {
@@ -41,6 +42,7 @@ def test_refresh_aggregates_component_weights_by_industry(store, monkeypatch):
 
 def test_refresh_skips_when_mapping_coverage_too_low(store, monkeypatch):
     """行业映射覆盖不足时不写入不可信基准。"""
+    pytest.importorskip("akshare")
     store.market.upsert_stock_industry(
         [{"stock": "600000", "name": "浦发银行", "industry": "801780", "industry_name": "银行"}]
     )

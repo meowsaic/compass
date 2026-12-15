@@ -16,16 +16,13 @@ from typing import Any
 
 import pandas as pd
 import requests
-from urllib3.exceptions import InsecureRequestWarning
 
 from compass.config import Config
 from compass.logging import log
-from compass.sources.http import http_get, page_headers
+from compass.sources.http import http_get, log_tls_failure, page_headers, tls_verify
 from compass.sources.http import session as _session
 from compass.sources.http import throttle as _throttle
 from compass.storage.repositories import Store
-
-requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 POSITION_URL = "https://fundf10.eastmoney.com/zcpz_{code}.html"
 DATASET = "fund_positions"
@@ -97,8 +94,10 @@ def _fetch_one(code: str, history: int | None, *, rate: float = DEFAULT_RATE) ->
     for attempt in range(2):
         _throttle(rate)
         try:
-            r = _session().get(url, headers=page_headers(), timeout=20, verify=False)
-        except requests.RequestException:
+            r = _session().get(url, headers=page_headers(), timeout=20, verify=tls_verify(url))
+        except requests.RequestException as exc:
+            if isinstance(exc, requests.exceptions.SSLError):
+                log_tls_failure(url, exc)
             r = None
         if r is not None and r.status_code == 200:
             r.encoding = r.apparent_encoding or "utf-8"

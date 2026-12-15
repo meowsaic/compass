@@ -127,6 +127,10 @@ def load_config(path: Path | None = None) -> Config:
     with open(p, encoding="utf-8") as f:
         raw = json.load(f)
     validate_config(raw)
+    # 证书豁免名单是进程级抓取策略：每次加载配置都刷新，未配置时恢复为全部校验。
+    from compass.sources.http import configure_tls_policy
+
+    configure_tls_policy(raw)
     return Config(raw=raw, path=p)
 
 
@@ -399,7 +403,36 @@ def validate_config(config: dict[str, Any]) -> None:
 
     _validate_research(config)
     _validate_flows(config)
+    _validate_sources(config)
     _validate_retention(config)
+
+
+def _validate_sources(config: dict[str, Any]) -> None:
+    """数据源选项：目前只有 TLS 证书豁免，缺省表示全部校验证书。"""
+    sources = config.get("sources")
+    if sources is None:
+        return
+    if not isinstance(sources, dict):
+        _fail("sources", "必须是 JSON 对象")
+    unknown = sorted(set(sources) - {"tls"})
+    if unknown:
+        _fail("sources", f"含未知配置项：{unknown}")
+    tls = sources.get("tls")
+    if tls is None:
+        return
+    if not isinstance(tls, dict):
+        _fail("sources.tls", "必须是 JSON 对象")
+    unknown = sorted(set(tls) - {"insecure_hosts"})
+    if unknown:
+        _fail("sources.tls", f"含未知配置项：{unknown}")
+    hosts = tls.get("insecure_hosts")
+    if hosts is None:
+        return
+    if not isinstance(hosts, list):
+        _fail("sources.tls.insecure_hosts", "必须是主机名列表")
+    for host in hosts:
+        if not isinstance(host, str) or not host.strip() or "/" in host or ":" in host:
+            _fail("sources.tls.insecure_hosts", f"只能填主机名（不含协议/端口/路径）：{host!r}")
 
 
 def _validate_retention(config: dict[str, Any]) -> None:
@@ -429,6 +462,18 @@ def _validate_research(config: dict[str, Any]) -> None:
         block = research.get(key) or {}
         if block and block.get("start") is not None:
             _date(f"research.{key}.start", block["start"])
+
+
+def _validate_probe_codes(where: str, block: dict[str, Any]) -> None:
+    """探测代码用于挑出仍在披露的基金；非法代码会被数据源静默跳过。"""
+    codes = block.get("probe_codes")
+    if codes is None:
+        return
+    if not isinstance(codes, list):
+        _fail(where, "必须是 6 位数字代码列表")
+    for code in codes:
+        if len(str(code)) != 6 or not str(code).isdigit():
+            _fail(where, f"探测代码必须是 6 位数字：{code!r}")
 
 
 def _validate_flows(config: dict[str, Any]) -> None:
@@ -469,6 +514,7 @@ def _validate_flows(config: dict[str, Any]) -> None:
         max_fetch = int(fp.get("max_fetch", 600))
         if max_fetch < 1:
             _fail("flows.fund_position.max_fetch", "必须大于 0；单次抓取上限用于规避东财风控")
+        _validate_probe_codes("flows.fund_position.probe_codes", fp)
     fi = flows.get("fund_industry") or {}
     if fi:
         workers = int(fi.get("workers", 8))
@@ -481,6 +527,4 @@ def _validate_flows(config: dict[str, Any]) -> None:
             _fail("flows.fund_industry.max_fetch", "必须大于 0")
         if int(fi.get("top_periods", 2)) < 1:
             _fail("flows.fund_industry.top_periods", "必须大于 0")
-        for code in fp.get("probe_codes") or []:
-            if len(str(code)) != 6 or not str(code).isdigit():
-                _fail("flows.fund_position.probe_codes", f"探测代码必须是 6 位数字：{code!r}")
+        _validate_probe_codes("flows.fund_industry.probe_codes", fi)

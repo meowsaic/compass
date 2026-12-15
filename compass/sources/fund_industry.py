@@ -16,18 +16,15 @@ from typing import Any
 
 import pandas as pd
 import requests
-from urllib3.exceptions import InsecureRequestWarning
 
 from compass import __version__
 from compass.config import Config
 from compass.logging import log
 from compass.sources import fund_nav
-from compass.sources.http import page_headers
+from compass.sources.http import log_tls_failure, page_headers, tls_verify
 from compass.sources.http import session as _session
 from compass.sources.http import throttle as _throttle
 from compass.storage.repositories import Store
-
-requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 HOLDINGS_URL = "https://fundf10.eastmoney.com/FundArchivesDatas.aspx"
 FULL_DATASET = "fund_holdings_full"
@@ -134,15 +131,20 @@ def holdings_param(today: pd.Timestamp | None = None) -> list[tuple[int, int]]:
 
 def _fetch_sections(code: str, year: int, month: int, rate: float) -> list[dict[str, Any]]:
     _throttle(rate)
-    r = _session().get(
-        HOLDINGS_URL,
-        params={"type": "jjcc", "code": code, "topline": "1000", "year": year, "month": month, "rt": "0.1"},
-        # 该接口不带 Referer 会返回空内容（不是 403），必须显式带头；AJAX 请求
-        # 再补 X-Requested-With，否则部分批次会被判成非预期来源。
-        headers=page_headers(ajax=True),
-        timeout=20,
-        verify=False,
-    )
+    try:
+        r = _session().get(
+            HOLDINGS_URL,
+            params={"type": "jjcc", "code": code, "topline": "1000", "year": year, "month": month, "rt": "0.1"},
+            # 该接口不带 Referer 会返回空内容（不是 403），必须显式带头；AJAX 请求
+            # 再补 X-Requested-With，否则部分批次会被判成非预期来源。
+            headers=page_headers(ajax=True),
+            timeout=20,
+            verify=tls_verify(HOLDINGS_URL),
+        )
+    except requests.RequestException as exc:
+        if isinstance(exc, requests.exceptions.SSLError):
+            log_tls_failure(HOLDINGS_URL, exc)
+        raise
     if r.status_code != 200:
         raise RuntimeError(f"HTTP {r.status_code}")
     r.encoding = r.apparent_encoding or "utf-8"

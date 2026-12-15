@@ -301,6 +301,23 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
             return {"count": count}
         return submit("quotes", job)
 
+    @app.api_route(
+        "/api",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+        include_in_schema=False,
+    )
+    @app.api_route(
+        "/api/{path:path}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+        include_in_schema=False,
+    )
+    def unknown_api(path: str = ""):
+        """未知 API 必须返回 JSON 404，不能落进 SPA 的 200 HTML。"""
+        return JSONResponse(
+            status_code=404,
+            content={"error": {"code": "not_found", "message": f"未知接口：/api/{path}"}},
+        )
+
     if DIST.exists():
         from fastapi.staticfiles import StaticFiles
 

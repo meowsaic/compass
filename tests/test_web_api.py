@@ -38,6 +38,22 @@ def test_health_and_empty_read_models(client) -> None:
     assert client.get("/api/data").status_code == 200
 
 
+def test_unknown_api_returns_json_404_without_hiding_spa(client) -> None:
+    """未知 API 不能落到 SPA 的 200 HTML，否则前端会把错误当空数据渲染。"""
+    response = client.get("/api/does-not-exist")
+    assert response.status_code == 404
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json()["error"]["code"] == "not_found"
+    assert client.get("/api").status_code == 404
+    write = client.post("/api/does-not-exist", headers={"X-Compass-Request": "1"})
+    assert write.status_code == 404
+    assert write.headers["content-type"].startswith("application/json")
+    # 正常 SPA 路由不受影响，仍返回构建后的入口页。
+    spa = client.get("/some/spa/route")
+    assert spa.status_code == 200
+    assert spa.headers["content-type"].startswith("text/html")
+
+
 def test_write_requires_custom_header_and_same_origin(client) -> None:
     payload = {"capital": 100000, "monthly": 500}
     assert client.put("/api/config/profile", json=payload).status_code == 403

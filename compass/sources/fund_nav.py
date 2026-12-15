@@ -13,16 +13,13 @@ from typing import Any
 
 import pandas as pd
 import requests
-from urllib3.exceptions import InsecureRequestWarning
 
 from compass.config import Config
 from compass.logging import log
-from compass.sources.http import page_headers
+from compass.sources.http import log_tls_failure, page_headers, tls_verify
 from compass.sources.http import session as _session
 from compass.sources.http import throttle as _throttle
 from compass.storage.repositories import Store
-
-requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 SCALE_URL = "https://fundf10.eastmoney.com/FundArchivesDatas.aspx"
 DATASET = "fund_nav"
@@ -68,13 +65,18 @@ def parse_scale(text: str) -> pd.DataFrame:
 
 def fetch_scale(code: str, rate: float = DEFAULT_RATE) -> pd.DataFrame:
     _throttle(rate)
-    response = _session().get(
-        SCALE_URL,
-        params={"type": "gmbd", "code": code, "rt": "0.1"},
-        headers=page_headers(ajax=True),
-        timeout=20,
-        verify=False,
-    )
+    try:
+        response = _session().get(
+            SCALE_URL,
+            params={"type": "gmbd", "code": code, "rt": "0.1"},
+            headers=page_headers(ajax=True),
+            timeout=20,
+            verify=tls_verify(SCALE_URL),
+        )
+    except requests.RequestException as exc:
+        if isinstance(exc, requests.exceptions.SSLError):
+            log_tls_failure(SCALE_URL, exc)
+        raise
     if response.status_code != 200:
         raise RuntimeError(f"HTTP {response.status_code}")
     response.encoding = response.apparent_encoding or "utf-8"

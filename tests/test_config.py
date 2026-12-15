@@ -78,3 +78,32 @@ def test_save_profile_atomic(tmp_path) -> None:
     reloaded = load_config(path)
     assert reloaded.profile["capital"] == 200000
     assert reloaded.profile["monthly"] == 8000
+
+
+def test_probe_codes_are_validated_in_their_own_flow_block() -> None:
+    """fund_industry.probe_codes 曾因校验写在 fund_position 分支而完全漏检。"""
+    raw = json.loads(CONFIG.read_text(encoding="utf-8"))
+    raw["flows"]["fund_industry"]["probe_codes"] = ["ABC123"]
+    with pytest.raises(ConfigError, match="flows.fund_industry.probe_codes"):
+        validate_config(raw)
+
+    raw = json.loads(CONFIG.read_text(encoding="utf-8"))
+    raw["flows"]["fund_position"]["probe_codes"] = ["12345"]
+    with pytest.raises(ConfigError, match="flows.fund_position.probe_codes"):
+        validate_config(raw)
+
+    raw = json.loads(CONFIG.read_text(encoding="utf-8"))
+    raw["flows"]["fund_industry"]["probe_codes"] = "000001"
+    with pytest.raises(ConfigError, match="flows.fund_industry.probe_codes"):
+        validate_config(raw)
+
+
+def test_sources_tls_insecure_hosts_rejects_non_host_entries() -> None:
+    """证书豁免只能写主机名；写成 URL 会静默失效，必须直接报错。"""
+    raw = json.loads(CONFIG.read_text(encoding="utf-8"))
+    raw["sources"] = {"tls": {"insecure_hosts": ["https://fundf10.eastmoney.com"]}}
+    with pytest.raises(ConfigError, match="fundf10.eastmoney.com"):
+        validate_config(raw)
+
+    raw["sources"] = {"tls": {"insecure_hosts": ["fundf10.eastmoney.com"]}}
+    validate_config(raw)
