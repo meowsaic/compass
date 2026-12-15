@@ -24,6 +24,27 @@ def test_parser_has_core_commands() -> None:
     assert {"web", "update", "all", "check", "backtest", "portfolio", "data", "validation", "docs"} <= commands
 
 
+def test_backtest_command_calls_publish_backtest_once(monkeypatch, tmp_path) -> None:
+    """CLI 只做接线：调用 services 一次，并把 payload 的 end/choice 原样透传。"""
+    import compass.services.backtest as backtest_service
+    from compass.cli import build_parser, cmd_backtest
+
+    calls = []
+
+    def fake_publish(store, config):
+        calls.append((store, config))
+        return {"end": "2026-01-31", "choice": "简版-季度"}
+
+    monkeypatch.setattr(backtest_service, "publish_backtest", fake_publish)
+
+    args = build_parser().parse_args(["--db", str(tmp_path / "cli-backtest.db"), "backtest"])
+    payload = cmd_backtest(args)
+
+    assert len(calls) == 1
+    assert payload["end"] == "2026-01-31"
+    assert payload["choice"] == "简版-季度"
+
+
 @pytest.mark.integration
 def test_flows_human_output_handles_stale_aggregate(store, tmp_path, capsys) -> None:
     import json

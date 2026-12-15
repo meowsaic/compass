@@ -574,3 +574,7 @@ def build_backtest_payload(store, config_obj) -> BacktestRun:
     if weekly:
         payload["weekly"] = weekly
     return BacktestRun(payload=payload, result=result, stats=stats)
+
+
+if __name__ == "__main__":
+    raise SystemExit("请改用 python -m compass backtest")

@@ -148,11 +148,11 @@ def cmd_check(args: argparse.Namespace) -> None:
             raise SystemExit(1)
 
 
-def cmd_backtest(args: argparse.Namespace) -> None:
+def cmd_backtest(args: argparse.Namespace) -> dict[str, Any]:
     from compass.services.backtest import publish_backtest
 
     config = _config(args)
-    publish_backtest(_store(args, keep_runs=config.artifact_runs_keep), config)
+    return publish_backtest(_store(args, keep_runs=config.artifact_runs_keep), config)
 
 
 def cmd_research(args: argparse.Namespace) -> None:
