@@ -705,17 +705,17 @@ class MarketStore:
                 result[dataset] = item
         return result
 
-    def log_fetch(self, dataset: str, ref: str, status: str, message: str = "") -> None:
+    def log_fetch(self, dataset: str, ref: str, status: str, message: str = "", run_id: str = "") -> None:
         with db.transaction(self.path) as conn:
             conn.execute(
-                "INSERT INTO fetch_log(dataset,ref,status,message,at) VALUES(?,?,?,?,?)",
-                (dataset, ref, status, message[:500], now_str()),
+                "INSERT INTO fetch_log(dataset,ref,status,message,at,run_id) VALUES(?,?,?,?,?,?)",
+                (dataset, ref, status, message[:500], now_str(), run_id),
             )
 
     def fetch_log(self, limit: int = 200) -> list[dict[str, Any]]:
         with db.connect(self.path, readonly=self.readonly) as conn:
             rows = conn.execute(
-                "SELECT dataset,ref,status,message,at FROM fetch_log ORDER BY id DESC LIMIT ?",
+                "SELECT dataset,ref,status,message,at,run_id FROM fetch_log ORDER BY id DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]

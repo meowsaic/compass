@@ -174,11 +174,11 @@ def run_update(
     log=print,
 ) -> dict[str, Any]:
     """默认先刷新核心数据，再做本地分析；fetch=False 时只重算。"""
-    refresh_report = {}
+    refresh = None
     if fetch:
-        from compass.sources.refresh import refresh_core
+        from compass.services.refresh import refresh_all
 
-        refresh_report = refresh_core(store, config, force=force)
+        refresh = refresh_all(store, config, force=force, log=log)
     raw = build_raw(store, config)
     quality = assess_data_quality(store, config)
     blocking = [issue for issue in quality["issues"] if issue["severity"] == "error"]
@@ -205,8 +205,9 @@ def run_update(
     analysis["data_snapshot"] = data_snapshot(store)
     analysis["erp_diagnostics"] = erp_diagnostics(store)
     analysis["refresh"] = {
-        "status": "partial" if any(str(v).startswith("failed") for v in refresh_report.values()) else ("ok" if refresh_report else "skipped"),
-        "sources": refresh_report,
+        "status": refresh.status if refresh else "skipped",
+        "sources": refresh.steps if refresh else {},
+        "run_id": refresh.run_id if refresh else "",
     }
     store.artifacts.put(
         "analysis",

@@ -174,78 +174,35 @@ def cmd_research(args: argparse.Namespace) -> None:
 
 def cmd_flows(args: argparse.Namespace) -> None:
     from compass.services.flows import fund_industry_view, fund_position_view, margin_view, national_team_view
-    from compass.sources import etf_universe as universe_src
-    from compass.sources import fund_industry as fund_industry_src
-    from compass.sources import fund_position as fund_position_src
-    from compass.sources import margin as margin_src
-    from compass.sources import national_team as nt_src
 
-    store = _store(
-        args,
-        initialize=bool(getattr(args, "refresh", False)) or bool(getattr(args, "backfill_shares", False)),
-    )
+    refresh_requested = bool(getattr(args, "refresh", False))
+    backfill_shares = bool(getattr(args, "backfill_shares", False))
+    backfill_history = bool(getattr(args, "backfill_history", False))
+    store = _store(args, initialize=refresh_requested or backfill_shares or backfill_history)
     config = _config(args)
     output_log = (lambda message: print(message, file=sys.stderr, flush=True)) if _json_output(args) else log
     refresh_failures: dict[str, str] = {}
-    if getattr(args, "refresh", False):
-        try:
-            margin_src.fetch_margin(store, force=bool(getattr(args, "force", False)))
-        except Exception as exc:  # noqa: BLE001
-            refresh_failures["margin"] = f"{type(exc).__name__} {str(exc)[:100]}"
-            output_log(f"[两融] 刷新失败：{refresh_failures['margin']}")
-        # refresh() 内部按源收集失败；不能只调用不读结果，否则 CLI 会假装全部成功。
-        outcome = nt_src.refresh(store, config, force=bool(getattr(args, "force", False)))
-        for source, detail in (outcome.get("failed") or {}).items():
-            refresh_failures[f"national_team.{source}"] = str(detail)
-            output_log(f"[国家队] {source} 刷新失败：{detail}")
-        universe = universe_src.refresh(store, config, force=bool(getattr(args, "force", False)))
-        for source, detail in (universe.get("failed") or {}).items():
-            refresh_failures[f"etf_universe.{source}"] = str(detail)
-            output_log(f"[全市场ETF] {source} 刷新失败：{detail}")
-        positions = fund_position_src.refresh(
-            store, config, force=bool(getattr(args, "force", False)), full=bool(getattr(args, "force", False))
+    refresh_run_id = ""
+    if refresh_requested or backfill_shares or backfill_history:
+        # CLI 与 Web 共用同一份刷新编排，force/backfill/sw_benchmark 只是显式参数。
+        from compass.services.refresh import refresh_flows
+
+        result = refresh_flows(
+            store,
+            config,
+            force=bool(getattr(args, "force", False)),
+            include_sw_benchmark=not bool(getattr(args, "no_sw_benchmark", False)),
+            include_refresh=refresh_requested,
+            # 回溯半年期只在显式 --refresh 时执行，与历史行为一致；
+            # 份额/长历史回补各自独立，不能被日常刷新顺带触发。
+            periods=int(getattr(args, "backfill", 0) or 0) if refresh_requested else 0,
+            shares=backfill_shares,
+            history=backfill_history,
+            history_sample=int(getattr(args, "history_sample", 0) or 0) or None,
+            log=output_log,
         )
-        for source, detail in (positions.get("failed") or {}).items():
-            refresh_failures[f"fund_position.{source}"] = str(detail)
-            output_log(f"[主动权益] {source} 刷新失败：{detail}")
-        industries = fund_industry_src.refresh(
-            store, config, force=bool(getattr(args, "force", False)), full=bool(getattr(args, "force", False))
-        )
-        for source, detail in (industries.get("failed") or {}).items():
-            refresh_failures[f"fund_industry.{source}"] = str(detail)
-            output_log(f"[行业配置] {source} 刷新失败：{detail}")
-        backfill_periods = int(getattr(args, "backfill", 0) or 0)
-        if backfill_periods > 0:
-            backfilled = fund_industry_src.backfill(
-                store,
-                config,
-                periods=backfill_periods,
-                max_fetch=int((config.flows.get("fund_industry") or {}).get("max_fetch", 600)),
-            )
-            for source, detail in (backfilled.get("failed") or {}).items():
-                refresh_failures[f"fund_industry.backfill.{source}"] = str(detail)
-                output_log(f"[行业配置] 回溯 {source} 失败：{detail}")
-    # 份额历史回补独立于 --refresh：新增配置代码后需一次性重放交易所日频请求，
-    # 不能被日常刷新顺带触发，也不能因某个代码长期失败而在每次刷新时重放。
-    if getattr(args, "backfill_shares", False):
-        try:
-            count, failures = nt_src.fetch_shares(store, config, force=True)
-            if failures:
-                refresh_failures["national_team.shares_backfill"] = (
-                    f"{len(failures)} 个局部失败：" + ", ".join(failures[:8])
-                )
-            output_log(f"[国家队] 份额历史回补 {count} 行")
-        except Exception as exc:  # noqa: BLE001
-            refresh_failures["national_team.shares_backfill"] = f"{type(exc).__name__}: {str(exc)[:160]}"
-            output_log(f"[国家队] 份额历史回补失败：{refresh_failures['national_team.shares_backfill']}")
-    # 长历史回溯独立于 --refresh：它要跑几千次请求，不能被日常刷新顺带触发。
-    if getattr(args, "backfill_history", False):
-        history = fund_industry_src.backfill_history(
-            store, config, size=int(getattr(args, "history_sample", 0) or 0) or None
-        )
-        for source, detail in (history.get("failed") or {}).items():
-            refresh_failures[f"fund_industry.history.{source}"] = str(detail)
-            output_log(f"[行业配置] 长历史 {source} 失败：{detail}")
+        refresh_failures = result.failures
+        refresh_run_id = result.run_id
     mv = margin_view(store)
     nv = national_team_view(store, config)
     fv = fund_position_view(store, config)
@@ -256,6 +213,8 @@ def cmd_flows(args: argparse.Namespace) -> None:
         }
         if refresh_failures:
             payload["refresh_failed"] = refresh_failures
+        if refresh_run_id:
+            payload["refresh_run_id"] = refresh_run_id
         _print_json(payload)
         return
     if mv:
@@ -581,8 +540,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_backtest)
 
     p = sub.add_parser("flows", help="查看/刷新两融与国家队")
-    p.add_argument("--refresh", action="store_true", help="在线刷新两融/国家队数据")
+    p.add_argument("--refresh", action="store_true", help="在线刷新资金面（默认含申万行业基准权重）")
     p.add_argument("--force", action="store_true", help="忽略增量，全量重抓")
+    p.add_argument("--no-sw-benchmark", action="store_true", help="资金面刷新时不更新申万行业基准权重")
     p.add_argument("--backfill", type=int, default=0, help="行业配置回溯的半年期数（如 2）")
     p.add_argument("--backfill-shares", action="store_true", help="按配置起点全量回补 ETF 份额历史（新增配置代码后使用）")
     p.add_argument("--backfill-history", action="store_true", help="长历史：按年回溯固定样本的半年报全量持仓")

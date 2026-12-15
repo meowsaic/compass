@@ -266,9 +266,9 @@ def _stub_core_sources(monkeypatch, refresh_mod) -> None:
         )
 
 
-def test_refresh_core_marks_failed_source_and_quality_alerts(store, monkeypatch) -> None:
+def test_refresh_all_marks_failed_source_and_quality_alerts(store, monkeypatch) -> None:
+    from compass.services import refresh as refresh_mod
     from compass.services.data_quality import assess_data_quality
-    from compass.sources import refresh as refresh_mod
 
     config = load_config()
     _stub_core_sources(monkeypatch, refresh_mod)
@@ -277,9 +277,9 @@ def test_refresh_core_marks_failed_source_and_quality_alerts(store, monkeypatch)
         raise RuntimeError("国债接口失败")
 
     monkeypatch.setattr(refresh_mod.treasury, "refresh", treasury_fails)
-    report = refresh_mod.refresh_core(store, config)
-    assert report["treasury"].startswith("failed")
-    assert report["sw_monthly"] == "ok"
+    report = refresh_mod.refresh_all(store, config)
+    assert report.steps["treasury"].startswith("failed")
+    assert report.steps["sw_monthly"] == "ok"
     assert store.market.latest_fetch_status()["treasury"]["status"] == "failed"
     # 不必等到 max_age 过期，同一轮质量检查就能看到抓取失败。
     quality = assess_data_quality(store, config)
@@ -289,9 +289,9 @@ def test_refresh_core_marks_failed_source_and_quality_alerts(store, monkeypatch)
     )
 
 
-def test_refresh_core_marks_sw_monthly_failed_when_months_missing(store, monkeypatch) -> None:
+def test_refresh_all_marks_sw_monthly_failed_when_months_missing(store, monkeypatch) -> None:
     """申万月度部分月份失败必须让整源记为 failed，不能因为写入了其他月份就算 ok。"""
-    from compass.sources import refresh as refresh_mod
+    from compass.services import refresh as refresh_mod
 
     config = load_config()
     _stub_core_sources(monkeypatch, refresh_mod)
@@ -300,8 +300,8 @@ def test_refresh_core_marks_sw_monthly_failed_when_months_missing(store, monkeyp
         raise RuntimeError("[申万月度] 2/6 个月无可用数据")
 
     monkeypatch.setattr(refresh_mod.sw, "refresh_monthly", sw_fails)
-    report = refresh_mod.refresh_core(store, config)
-    assert report["sw_monthly"].startswith("failed")
+    report = refresh_mod.refresh_all(store, config)
+    assert report.steps["sw_monthly"].startswith("failed")
     assert store.market.latest_fetch_status()["sw_monthly"]["status"] == "failed"
 
 
@@ -329,9 +329,9 @@ def test_refresh_long_uses_all_configured_cs_codes(store, monkeypatch) -> None:
     assert out["gold"] > 0
 
 
-def test_refresh_core_includes_long_history(store, monkeypatch) -> None:
+def test_refresh_all_includes_long_history(store, monkeypatch) -> None:
+    from compass.services import refresh as refresh_mod
     from compass.sources import long_history as lh
-    from compass.sources import refresh as refresh_mod
 
     config = load_config()
     _stub_core_sources(monkeypatch, refresh_mod)
@@ -340,10 +340,10 @@ def test_refresh_core_includes_long_history(store, monkeypatch) -> None:
     monkeypatch.setattr(refresh_mod.long_history, "refresh_cs_long", lambda s, c: cs_seen.append(c) or 0)
     monkeypatch.setattr(refresh_mod.long_history, "refresh_asset", lambda s, d: asset_seen.append(d) or 0)
 
-    report = refresh_mod.refresh_core(store, config)
+    report = refresh_mod.refresh_all(store, config)
     assert cs_seen == lh.configured_cs_codes(config)
     assert asset_seen == ["gold", "spx", "soybean"]
-    assert report["gold"] == "ok"
+    assert report.steps["gold"] == "ok"
 
 
 # ---------------------------------------------------------------------------

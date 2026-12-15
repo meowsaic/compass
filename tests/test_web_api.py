@@ -140,7 +140,8 @@ def test_flows_task_reports_partial_from_real_job(client, monkeypatch) -> None:
             break
         time.sleep(0.02)
     assert current["status"] == "partial", current
-    assert current["result"]["failed"]["shares"] == ["sh@2026-01-02"]
+    # 失败键统一为“步骤名.子源”，值统一为字符串，CLI 与 Web 一致。
+    assert "sh@2026-01-02" in current["result"]["failed"]["national_team.shares"]
 
 
 def test_flows_task_isolates_margin_failure(client, monkeypatch) -> None:

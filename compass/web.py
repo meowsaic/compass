@@ -277,58 +277,20 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
     @app.post("/api/tasks/flows")
     def refresh_flows():
         def job(log):
-            from compass.sources import etf_universe, fund_industry, fund_position, margin, national_team, sw_benchmark
+            from compass.services.refresh import refresh_flows as run_refresh
 
-            failed: dict[str, str] = {}
-
-            def record(dataset: str, failures: dict[str, str]) -> None:
-                """与 CLI 的 refresh_core 一致：每个源都写 fetch_log，source_health 才可信。"""
-                if failures:
-                    detail = "；".join(f"{k}: {v}" for k, v in failures.items())
-                    context.store.market.log_fetch(dataset, "", "failed", detail[:200])
-                else:
-                    context.store.market.log_fetch(dataset, "", "ok")
-
-            try:
-                margin.fetch_margin(context.store)
-            except Exception as exc:  # noqa: BLE001
-                # 两融失败不能拖垮国家队刷新：两个独立来源，一个失败仍是 partial。
-                failed["margin"] = f"{type(exc).__name__}: {str(exc)[:200]}"
-                record("margin", {"fetch": failed["margin"]})
-                log(f"[两融] 刷新失败：{failed['margin']}")
+            result = run_refresh(context.store, context.config, log=log)
+            payload = {
+                "status": "partial" if result.failures else "completed",
+                "failed": result.failures,
+                "counts": result.counts,
+                "run_id": result.run_id,
+            }
+            if result.failures:
+                payload["message"] = "部分资金数据刷新失败，缓存仍可使用"
             else:
-                record("margin", {})
-            # 国家队内部已按数据集写 fetch_log，这里按源再记一条与 CLI 对齐的汇总。
-            result = national_team.refresh(context.store, context.config)
-            nt_failed = result.get("failed") or {}
-            failed.update(nt_failed)
-            record("national_team", nt_failed)
-            counts = result.get("counts")
-            universe = etf_universe.refresh(context.store, context.config)
-            counts["universe"] = universe.get("counts")
-            universe_failed = universe.get("failed") or {}
-            failed.update({f"universe.{k}": v for k, v in universe_failed.items()})
-            record("etf_universe", universe_failed)
-            # 季度数据：无新报告期时仅补新基金，耗时约 1 秒；季报披露后触发一次全量。
-            positions = fund_position.refresh(context.store, context.config)
-            counts["fund_position"] = positions.get("counts")
-            position_failed = positions.get("failed") or {}
-            failed.update({f"fund_position.{k}": v for k, v in position_failed.items()})
-            record("fund_position", position_failed)
-            industries = fund_industry.refresh(context.store, context.config)
-            counts["fund_industry"] = industries.get("counts")
-            industry_failed = industries.get("failed") or {}
-            failed.update({f"fund_industry.{k}": v for k, v in industry_failed.items()})
-            record("fund_industry", industry_failed)
-            # 基准权重每月才变一次，20 天内直接跳过，不影响本次刷新耗时。
-            benchmark = sw_benchmark.refresh(context.store)
-            counts["sw_benchmark"] = benchmark.get("counts")
-            benchmark_failed = benchmark.get("failed") or {}
-            failed.update({f"sw_benchmark.{k}": v for k, v in benchmark_failed.items()})
-            record("sw_benchmark", benchmark_failed)
-            if failed:
-                return {"status": "partial", "failed": failed, "counts": counts, "message": "部分资金数据刷新失败，缓存仍可使用"}
-            return {"status": "completed", "counts": counts, "message": "资金面刷新完成"}
+                payload["message"] = "资金面刷新完成"
+            return payload
         return submit("flows", job)
 
     @app.post("/api/tasks/quotes")
