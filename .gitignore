@@ -8,6 +8,8 @@ logs/
 *.log
 .DS_Store
 .trae/
+# 会话附件缓存（原始 PDF 等外部资料，不随仓库分发）
+.attachments/
 
 # 运行时数据库与派生产物（数据库才是唯一事实来源）
 data/compass.db
