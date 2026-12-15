@@ -36,6 +36,22 @@ def test_profile_must_be_non_negative() -> None:
         validate_config(raw)
 
 
+def test_artifact_runs_retention_must_be_positive_integer() -> None:
+    raw = _raw()
+    raw["retention"] = {"artifact_runs_per_name": 0}
+    with pytest.raises(ConfigError, match="artifact_runs_per_name"):
+        validate_config(raw)
+    raw["retention"] = {"artifact_runs_per_name": True}
+    with pytest.raises(ConfigError, match="artifact_runs_per_name"):
+        validate_config(raw)
+    raw["retention"] = {"unknown": 1}
+    with pytest.raises(ConfigError, match="未知配置项"):
+        validate_config(raw)
+    # 省略该键时使用默认值，不影响策略指纹。
+    raw.pop("retention")
+    validate_config(raw)
+
+
 def test_active_instrument_requires_active_member() -> None:
     raw = _raw()
     raw["instruments"].append(

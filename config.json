@@ -1193,5 +1193,8 @@
       "gold": 0.005,
       "defensive": 0.002
     }
+  },
+  "retention": {
+    "artifact_runs_per_name": 40
   }
 }

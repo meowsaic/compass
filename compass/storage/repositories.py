@@ -4,14 +4,17 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+import threading
+from collections import OrderedDict
 from collections.abc import Iterable
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
-from compass import SCHEMA_VERSION, __version__
+from compass import DEFAULT_ARTIFACT_RUNS_KEEP, SCHEMA_VERSION, __version__
 from compass.domain.types import ArtifactInfo, DatasetInfo, Quote, Transaction
 from compass.paths import DB
 from compass.storage import db
@@ -19,6 +22,22 @@ from compass.storage import db
 
 def now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+@contextmanager
+def read_scope(path: Path, readonly: bool, *, concurrent: bool = False):
+    """读方法统一入口：只读库走只读连接，写库连接用后立即关闭。
+
+    concurrent=True（Web 读接口）按 WAL 快照读取，与后台写入并发安全；
+    False（CLI 只读命令）使用 immutable，连 -wal/-shm 旁文件都不触碰。
+    ``with sqlite3.Connection`` 只提交/回滚、不关闭连接；读路径必须显式 close，
+    否则高频 Web 读请求会把连接堆积到引用计数回收为止。
+    """
+    conn = db.connect(path, readonly=readonly, immutable=not concurrent)
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 def clean_json(value: Any) -> Any:
@@ -40,9 +59,16 @@ def clean_json(value: Any) -> Any:
 
 
 class MarketStore:
-    def __init__(self, path: Path | str | None = None, *, readonly: bool = False) -> None:
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        *,
+        readonly: bool = False,
+        concurrent_reads: bool = False,
+    ) -> None:
         self.path = Path(path or DB)
         self.readonly = readonly
+        self.concurrent_reads = concurrent_reads
 
     def init(self) -> None:
         db.init_db(self.path)
@@ -232,7 +258,7 @@ class MarketStore:
             sql += " AND date<=?"
             args.append(str(end)[:10])
         sql += " ORDER BY date, ref, field"
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             out = pd.read_sql_query(sql, conn, params=args)
         if out.empty:
             return pd.DataFrame(columns=["dataset", "ref", "date", "field", "value"])
@@ -266,7 +292,7 @@ class MarketStore:
         return long.pivot_table(index="date", columns="ref", values="value", aggfunc="last").sort_index()
 
     def series_names(self, dataset: str) -> dict[str, str]:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 "SELECT ref, MAX(name) AS name FROM series_meta WHERE dataset=? GROUP BY ref",
                 (dataset,),
@@ -293,7 +319,7 @@ class MarketStore:
         return len(rows)
 
     def load_nt_holders(self) -> pd.DataFrame:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 'SELECT code,period,holder,shares,pct,grp AS "group" FROM nt_holders ORDER BY period, code'
             ).fetchall()
@@ -301,7 +327,7 @@ class MarketStore:
 
     def nt_holders_summary(self) -> dict[str, Any]:
         """定期报告持仓的轻量统计；nt_holders 不在 observations 目录中，质量检查需单独读取。"""
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             row = conn.execute(
                 "SELECT COUNT(*), COUNT(DISTINCT code), MIN(period), MAX(period) FROM nt_holders"
             ).fetchone()
@@ -342,14 +368,14 @@ class MarketStore:
         return len(payload)
 
     def load_etf_catalog(self) -> pd.DataFrame:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 "SELECT code,name,market,tracking FROM etf_catalog ORDER BY code"
             ).fetchall()
         return pd.DataFrame([dict(r) for r in rows], columns=["code", "name", "market", "tracking"])
 
     def missing_tracking_codes(self, limit: int) -> list[str]:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 "SELECT code FROM etf_catalog WHERE tracking='' ORDER BY code LIMIT ?",
                 (int(limit),),
@@ -386,7 +412,7 @@ class MarketStore:
         return len(payload)
 
     def load_fund_catalog(self) -> pd.DataFrame:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 "SELECT code,name,type,base FROM fund_catalog ORDER BY code"
             ).fetchall()
@@ -415,13 +441,13 @@ class MarketStore:
             sql += " OR o.last < ?"
             args.append(str(target_period)[:10])
         sql += " ORDER BY CASE WHEN l.last_at IS NULL THEN 0 ELSE 1 END, l.last_at, f.code"
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(sql, args).fetchall()
         return [str(r["code"]) for r in rows]
 
     def latest_dates(self, dataset: str) -> dict[str, str]:
         """每个标的的最后观测日期；用于按标的检查缺口而不是只看数据集水位。"""
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 "SELECT ref, MAX(date) AS last FROM observations WHERE dataset=? GROUP BY ref",
                 (dataset,),
@@ -435,7 +461,7 @@ class MarketStore:
         就没有这一期，不属于可回补的缺口。
         """
         p = str(period)[:10]
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 """
                 SELECT DISTINCT a.ref FROM observations a
@@ -483,7 +509,7 @@ class MarketStore:
         return len(payload)
 
     def load_stock_industry(self) -> pd.DataFrame:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 "SELECT stock,name,industry,industry_name FROM stock_industry ORDER BY stock"
             ).fetchall()
@@ -493,7 +519,7 @@ class MarketStore:
 
     def fund_codes_missing_period(self, dataset: str, period: str) -> list[str]:
         """目录中在指定报告期没有记录的代码，用于历史回溯的幂等进度。"""
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 """
                 SELECT f.code FROM fund_catalog f
@@ -513,7 +539,7 @@ class MarketStore:
         一次请求覆盖一整年的报告期，所以进度不能按报告期记，必须按年判断
         “这批代码在该年是否已经抓过”。
         """
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 "SELECT DISTINCT ref FROM observations WHERE dataset=? AND date>=? AND date<=?",
                 (dataset, str(start)[:10], str(end)[:10]),
@@ -521,7 +547,7 @@ class MarketStore:
         return {str(r["ref"]) for r in rows}
 
     def available_dates(self, dataset: str) -> list[str]:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 "SELECT DISTINCT date FROM observations WHERE dataset=? ORDER BY date", (dataset,)
             ).fetchall()
@@ -572,7 +598,7 @@ class MarketStore:
 
     def skipped_refs(self, dataset: str, period: str) -> set[str]:
         """已确认在某个报告期“没有全量数据”的基金，避免回溯每轮重复抓同一批。"""
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 "SELECT DISTINCT ref FROM fetch_log WHERE dataset=? AND status='skipped' AND message=?",
                 (dataset, str(period)[:10]),
@@ -585,7 +611,7 @@ class MarketStore:
         第一次空页仍写入 skipped 日志，但下一轮会重新尝试；只有同一标的、同一
         报告期累计出现 min_count 次 skipped 后才不再抓取。
         """
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 "SELECT ref FROM fetch_log WHERE dataset=? AND status='skipped' AND message=? "
                 "GROUP BY ref HAVING COUNT(*) >= ?",
@@ -594,7 +620,7 @@ class MarketStore:
         return {str(r["ref"]) for r in rows}
 
     def stock_industry_updated_at(self) -> str | None:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             row = conn.execute("SELECT MAX(updated_at) FROM stock_industry").fetchone()
         return str(row[0]) if row and row[0] else None
 
@@ -604,7 +630,7 @@ class MarketStore:
         if ref is not None:
             sql += " AND ref=?"
             args.append(ref)
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             row = conn.execute(sql, args).fetchone()
         return str(row[0]) if row and row[0] else None
 
@@ -619,7 +645,7 @@ class MarketStore:
         FROM datasets d LEFT JOIN series_meta s ON s.dataset=d.key
         GROUP BY d.key ORDER BY d.key
         """
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(sql).fetchall()
         out = []
         for r in rows:
@@ -636,7 +662,7 @@ class MarketStore:
         series_meta 维护每个系列的最后日期，按主键点查即可拿到最新值；
         一次查询覆盖全部数据集，避免逐标的 MAX(date) 子查询的 N+1 扫描。
         """
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 """
                 SELECT s.dataset,s.ref,s.field,s.last_date,o.value
@@ -653,7 +679,7 @@ class MarketStore:
 
     def coverage_map(self) -> dict[str, dict[str, dict[str, Any]]]:
         """按 dataset/ref 汇总系列覆盖：{dataset: {ref: {rows,first_date,last_date,fields}}}。"""
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 """
                 SELECT dataset,ref,SUM(row_count) AS rows,MIN(first_date) AS first_date,
@@ -673,7 +699,7 @@ class MarketStore:
 
     def latest_failed_refs(self, dataset: str) -> set[str]:
         """最近一次抓取仍为失败的标的；用于成功抓取后清除历史失败状态。"""
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 """
                 SELECT f.ref FROM fetch_log f JOIN (
@@ -686,7 +712,7 @@ class MarketStore:
         return {str(r["ref"]) for r in rows}
 
     def latest_fetch_status(self) -> dict[str, dict[str, Any]]:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 """
                 SELECT f.dataset,f.ref,f.status,f.message,f.at,f.run_id
@@ -713,7 +739,7 @@ class MarketStore:
             )
 
     def fetch_log(self, limit: int = 200) -> list[dict[str, Any]]:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 "SELECT dataset,ref,status,message,at,run_id FROM fetch_log ORDER BY id DESC LIMIT ?",
                 (limit,),
@@ -727,10 +753,53 @@ class MarketStore:
         return db.integrity_check(self.path)
 
 
+_PAYLOAD_CACHE: OrderedDict[tuple[str, str], tuple[str, dict[str, Any]]] = OrderedDict()
+_PAYLOAD_CACHE_LOCK = threading.Lock()
+_PAYLOAD_CACHE_LIMIT = 128
+
+
+def _load_payload(text: str) -> dict[str, Any]:
+    """JSON 解析入口；缓存命中时不会被调用（测试用它统计解析次数）。"""
+    return json.loads(text)
+
+
+def _cached_payload(path: Path, key: str, text: str) -> dict[str, Any]:
+    """进程内缓存 artifact payload 的解析结果，按原始 JSON 文本失效。
+
+    比 mtime 更可靠：同一秒内的同尺寸改写、WAL checkpoint 都不会造成陈旧命中；
+    artifact 一旦重写，文本必然不同，下一次读取自动重新解析。
+    """
+    cache_key = (str(path.resolve()), key)
+    with _PAYLOAD_CACHE_LOCK:
+        hit = _PAYLOAD_CACHE.get(cache_key)
+        if hit is not None and hit[0] == text:
+            _PAYLOAD_CACHE.move_to_end(cache_key)
+            return hit[1]
+        _PAYLOAD_CACHE.pop(cache_key, None)
+    value = _load_payload(text)
+    with _PAYLOAD_CACHE_LOCK:
+        _PAYLOAD_CACHE[cache_key] = (text, value)
+        _PAYLOAD_CACHE.move_to_end(cache_key)
+        while len(_PAYLOAD_CACHE) > _PAYLOAD_CACHE_LIMIT:
+            _PAYLOAD_CACHE.popitem(last=False)
+    return value
+
+
 class ArtifactStore:
-    def __init__(self, path: Path | str | None = None, *, readonly: bool = False) -> None:
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        *,
+        readonly: bool = False,
+        keep_runs: int = DEFAULT_ARTIFACT_RUNS_KEEP,
+        concurrent_reads: bool = False,
+    ) -> None:
+        if keep_runs < 1:
+            raise ValueError("artifact_runs 保留条数必须 ≥ 1，否则会删掉当前 latest 产物")
         self.path = Path(path or DB)
         self.readonly = readonly
+        self.keep_runs = int(keep_runs)
+        self.concurrent_reads = concurrent_reads
 
     def put(
         self,
@@ -768,9 +837,62 @@ class ArtifactStore:
                 """,
                 (name, SCHEMA_VERSION, config_version, config_hash, engine_version, data_as_of, generated_at, text),
             )
+            self._prune_locked(conn, name, self.keep_runs)
+
+    @staticmethod
+    def _prune_locked(conn: sqlite3.Connection, name: str, keep: int) -> int:
+        """在写入事务内裁剪某产物名的历史；永远保留最近 keep 条（含 latest）。"""
+        cursor = conn.execute(
+            """
+            DELETE FROM artifact_runs
+            WHERE name=? AND id NOT IN (
+              SELECT id FROM artifact_runs WHERE name=? ORDER BY id DESC LIMIT ?
+            )
+            """,
+            (name, name, keep),
+        )
+        return int(cursor.rowcount or 0)
+
+    def prune_runs(self, keep: int | None = None, *, dry_run: bool = False) -> dict[str, Any]:
+        """按产物名保留最近 keep 条 artifact_runs；返回每个名字的处理结果。
+
+        只删除历史行，不改 artifacts 表，因此任何情况下都不会删除当前 latest 产物。
+        """
+        limit = int(self.keep_runs if keep is None else keep)
+        if limit < 1:
+            raise ValueError("artifact_runs 保留条数必须 ≥ 1，否则会删掉当前 latest 产物")
+        if dry_run:
+            with read_scope(self.path, readonly=True) as conn:
+                names = [str(r[0]) for r in conn.execute("SELECT DISTINCT name FROM artifact_runs ORDER BY name")]
+                detail = {}
+                for name in names:
+                    total = int(
+                        conn.execute("SELECT COUNT(*) FROM artifact_runs WHERE name=?", (name,)).fetchone()[0]
+                    )
+                    detail[name] = {
+                        "before": total,
+                        "after": min(total, limit),
+                        "deleted": max(0, total - limit),
+                    }
+        else:
+            with db.transaction(self.path) as conn:
+                names = [str(r[0]) for r in conn.execute("SELECT DISTINCT name FROM artifact_runs ORDER BY name")]
+                detail = {}
+                for name in names:
+                    before = int(
+                        conn.execute("SELECT COUNT(*) FROM artifact_runs WHERE name=?", (name,)).fetchone()[0]
+                    )
+                    removed = self._prune_locked(conn, name, limit)
+                    detail[name] = {"before": before, "after": before - removed, "deleted": removed}
+        return {
+            "keep": limit,
+            "dry_run": dry_run,
+            "names": detail,
+            "deleted": sum(item["deleted"] for item in detail.values()),
+        }
 
     def history(self, name: str, limit: int = 20) -> list[dict[str, Any]]:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 """
                 SELECT id,name,schema_version,config_version,config_hash,engine_version,data_as_of,generated_at
@@ -780,20 +902,29 @@ class ArtifactStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def recent_runs(self, name: str, limit: int = 12) -> list[dict[str, Any]]:
-        """带 payload 的历史快照（新到旧），用于对比两次分析之间的决策变化。"""
-        with db.connect(self.path, readonly=self.readonly) as conn:
+    def recent_daily_runs(self, name: str, limit: int = 12) -> list[dict[str, Any]]:
+        """每个自然日只取最新一条历史（带 payload），最多 limit 天。
+
+        决策快照只需要“每天最后一份”，在 SQL 里先聚合可避免把 3 倍候选的
+        全量 payload 全部解析一遍。
+        """
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 """
-                SELECT id,config_version,data_as_of,generated_at,payload
-                FROM artifact_runs WHERE name=? ORDER BY id DESC LIMIT ?
+                SELECT r.id,r.config_version,r.data_as_of,r.generated_at,r.payload
+                FROM artifact_runs r
+                JOIN (
+                  SELECT MAX(id) AS id FROM artifact_runs
+                  WHERE name=? GROUP BY substr(generated_at,1,10)
+                ) latest ON latest.id=r.id
+                ORDER BY r.generated_at DESC, r.id DESC LIMIT ?
                 """,
-                (name, max(1, limit)),
+                (name, max(1, int(limit))),
             ).fetchall()
         out: list[dict[str, Any]] = []
         for row in rows:
             try:
-                payload = json.loads(row["payload"])
+                payload = _cached_payload(self.path, f"run:{row['id']}", row["payload"])
             except (TypeError, ValueError):
                 payload = {}
             out.append(
@@ -808,17 +939,18 @@ class ArtifactStore:
         return out
 
     def get_run(self, run_id: int) -> dict[str, Any] | None:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             row = conn.execute("SELECT payload FROM artifact_runs WHERE id=?", (run_id,)).fetchone()
-        return json.loads(row["payload"]) if row else None
+        return dict(_cached_payload(self.path, f"run:{run_id}", row["payload"])) if row else None
 
     def get(self, name: str) -> dict[str, Any] | None:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        """读取当前产物。返回的顶层键可改，嵌套结构视为只读共享（不要原地修改）。"""
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             row = conn.execute("SELECT payload FROM artifacts WHERE name=?", (name,)).fetchone()
-        return json.loads(row["payload"]) if row else None
+        return dict(_cached_payload(self.path, f"artifact:{name}", row["payload"])) if row else None
 
     def info(self, name: str) -> ArtifactInfo | None:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             row = conn.execute(
                 "SELECT name,schema_version,config_version,data_as_of,generated_at,config_hash,engine_version FROM artifacts WHERE name=?",
                 (name,),
@@ -826,7 +958,7 @@ class ArtifactStore:
         return ArtifactInfo(**dict(row)) if row else None
 
     def list(self) -> list[ArtifactInfo]:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 "SELECT name,schema_version,config_version,data_as_of,generated_at,config_hash,engine_version FROM artifacts ORDER BY name"
             ).fetchall()
@@ -834,12 +966,19 @@ class ArtifactStore:
 
 
 class PortfolioStore:
-    def __init__(self, path: Path | str | None = None, *, readonly: bool = False) -> None:
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        *,
+        readonly: bool = False,
+        concurrent_reads: bool = False,
+    ) -> None:
         self.path = Path(path or DB)
         self.readonly = readonly
+        self.concurrent_reads = concurrent_reads
 
     def transactions(self) -> list[Transaction]:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
                 "SELECT * FROM transactions ORDER BY COALESCE(seq, 9223372036854775807), date, created_at, id"
             ).fetchall()
@@ -880,7 +1019,7 @@ class PortfolioStore:
         return target
 
     def cash(self) -> float:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             row = conn.execute("SELECT cash FROM account WHERE id=1").fetchone()
         return float(row["cash"]) if row else 0.0
 
@@ -890,7 +1029,7 @@ class PortfolioStore:
         旧库迁移可能插入 ``cash=0, updated_at=NULL`` 的占位行，不能视为用户建账。
         显式保存现金（包括 0）会更新 updated_at；正数余额本身也视为有效账户。
         """
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             row = conn.execute(
                 "SELECT 1 FROM account WHERE id=1 AND (cash > 0 OR updated_at IS NOT NULL)"
             ).fetchone()
@@ -907,7 +1046,7 @@ class PortfolioStore:
             )
 
     def quotes(self) -> dict[str, Quote]:
-        with db.connect(self.path, readonly=self.readonly) as conn:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute("SELECT * FROM quotes").fetchall()
         return {r["key"]: Quote(**dict(r)) for r in rows}
 
@@ -935,12 +1074,22 @@ class PortfolioStore:
 class Store:
     """同一 DB 的三个门面。"""
 
-    def __init__(self, path: Path | str | None = None, *, readonly: bool = False) -> None:
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        *,
+        readonly: bool = False,
+        keep_runs: int = DEFAULT_ARTIFACT_RUNS_KEEP,
+        concurrent_reads: bool = False,
+    ) -> None:
         self.path = Path(path or DB)
         self.readonly = readonly
-        self.market = MarketStore(self.path, readonly=readonly)
-        self.artifacts = ArtifactStore(self.path, readonly=readonly)
-        self.portfolio = PortfolioStore(self.path, readonly=readonly)
+        self.concurrent_reads = concurrent_reads
+        self.market = MarketStore(self.path, readonly=readonly, concurrent_reads=concurrent_reads)
+        self.artifacts = ArtifactStore(
+            self.path, readonly=readonly, keep_runs=keep_runs, concurrent_reads=concurrent_reads
+        )
+        self.portfolio = PortfolioStore(self.path, readonly=readonly, concurrent_reads=concurrent_reads)
 
     def init(self) -> None:
         self.market.init()

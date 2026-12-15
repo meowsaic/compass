@@ -103,6 +103,123 @@ def test_readonly_store_never_modifies_database(tmp_path) -> None:
     assert not Path(f"{path}-shm").exists()
 
 
+def test_readonly_connections_are_read_only(tmp_path) -> None:
+    """Web/CLI 读路径必须用只读连接：两种只读模式都不允许写。"""
+    path = tmp_path / "readonly-conn.db"
+    Store(path).init()
+    for immutable in (True, False):
+        with db.connect(path, readonly=True, immutable=immutable) as conn:
+            assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM datasets").fetchone()[0] == 0
+            with pytest.raises(sqlite3.OperationalError):
+                conn.execute("INSERT INTO datasets(key,title,kind) VALUES('x','x','input')")
+    ro = Store(path, readonly=True)
+    assert ro.market.list_datasets() == []
+    assert ro.artifacts.get("missing") is None
+
+
+def test_artifact_payload_cache_invalidates_on_rewrite(store: Store, monkeypatch) -> None:
+    """同一份 payload 只解析一次；产物重写后按文本自动失效。"""
+    import compass.storage.repositories as repositories
+
+    calls = {"n": 0}
+    real = repositories._load_payload
+
+    def counting(text: str) -> dict:
+        calls["n"] += 1
+        return real(text)
+
+    monkeypatch.setattr(repositories, "_load_payload", counting)
+    store.artifacts.put("demo", {"value": 1}, config_version="1", data_as_of=None)
+    assert store.artifacts.get("demo")["value"] == 1
+    assert store.artifacts.get("demo")["value"] == 1
+    assert calls["n"] == 1
+    store.artifacts.put("demo", {"value": 2}, config_version="1", data_as_of=None)
+    assert store.artifacts.get("demo")["value"] == 2
+    assert calls["n"] == 2
+
+    run_id = store.artifacts.history("demo")[0]["id"]
+    assert store.artifacts.get_run(run_id)["value"] == 2
+    assert store.artifacts.get_run(run_id)["value"] == 2
+    assert calls["n"] == 3
+
+
+def test_artifact_runs_retention_keeps_latest(tmp_path) -> None:
+    path = tmp_path / "retention.db"
+    s = Store(path, keep_runs=3)
+    s.init()
+    for i in range(6):
+        s.artifacts.put("analysis", {"n": i}, config_version="1", data_as_of=None)
+    history = s.artifacts.history("analysis", 10)
+    assert [s.artifacts.get_run(row["id"])["n"] for row in history] == [5, 4, 3]
+    # 当前 latest 产物与最新历史必须是同一次运行。
+    assert s.artifacts.get("analysis")["n"] == 5
+    assert s.artifacts.get_run(history[0]["id"])["n"] == 5
+
+
+def test_prune_runs_is_per_name_and_dry_run_safe(store: Store) -> None:
+    for i in range(5):
+        store.artifacts.put("analysis", {"n": i}, config_version="1", data_as_of=None)
+    for i in range(4):
+        store.artifacts.put("backtest", {"n": i}, config_version="1", data_as_of=None)
+
+    preview = store.artifacts.prune_runs(2, dry_run=True)
+    assert preview["dry_run"] is True
+    assert preview["names"] == {
+        "analysis": {"before": 5, "after": 2, "deleted": 3},
+        "backtest": {"before": 4, "after": 2, "deleted": 2},
+    }
+    assert len(store.artifacts.history("analysis", 10)) == 5
+
+    result = store.artifacts.prune_runs(2)
+    assert result["deleted"] == 5
+    assert len(store.artifacts.history("analysis", 10)) == 2
+    assert len(store.artifacts.history("backtest", 10)) == 2
+    assert store.artifacts.get("analysis")["n"] == 4
+    assert store.artifacts.get("backtest")["n"] == 3
+    with pytest.raises(ValueError):
+        store.artifacts.prune_runs(0)
+
+
+def test_concurrent_reads_do_not_block_writes(tmp_path) -> None:
+    """只读快照读与写事务并发时互不阻塞；任何一侧都不应抛 database is locked。"""
+    import threading
+    import time
+
+    path = tmp_path / "concurrent.db"
+    Store(path).init()
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def writer() -> None:
+        try:
+            s = Store(path)
+            for i in range(30):
+                frame = pd.DataFrame({"date": [f"2026-02-{i % 28 + 1:02d}"], "close": [float(i)]})
+                s.market.upsert_series("demo", "X", frame, ["close"])
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            stop.set()
+
+    def reader() -> None:
+        try:
+            s = Store(path, readonly=True, concurrent_reads=True)
+            while not stop.is_set():
+                s.market.latest_date("demo", "X")
+                time.sleep(0.001)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer), threading.Thread(target=reader), threading.Thread(target=reader)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive(), "读写线程互相阻塞"
+    assert errors == []
+
+
 def test_artifact_roundtrip(store: Store) -> None:
     payload = {"a": 1.5, "b": [1, 2], "nan": float("nan")}
     store.artifacts.put("demo", payload, config_version="5.0.0", data_as_of="2024-01-31")

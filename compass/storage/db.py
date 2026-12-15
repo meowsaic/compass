@@ -14,11 +14,21 @@ from compass.paths import DB, SNAPSHOTS
 SCHEMA_FILE = Path(__file__).with_name("schema.sql")
 
 
-def connect(path: Path | str | None = None, *, readonly: bool = False) -> sqlite3.Connection:
-    """打开连接。readonly=True 用于查看类命令：不建库、不设 WAL、不写库头。"""
+def connect(
+    path: Path | str | None = None,
+    *,
+    readonly: bool = False,
+    immutable: bool = True,
+) -> sqlite3.Connection:
+    """打开连接。
+
+    readonly=True 供查看类命令与 Web 读接口使用：不建库、不设 WAL、不写库头。
+    immutable=True（默认）假设没有并发写，连 -wal/-shm 旁文件都不触碰；Web 读接口
+    必须传 immutable=False，按 WAL 快照读取后台任务已提交的数据，且不参与写锁。
+    """
     p = Path(path or DB)
     if readonly:
-        return _connect_ro(p)[0]
+        return _connect_ro(p)[0] if immutable else _connect_wal_ro(p)
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(p), timeout=10)
     conn.row_factory = sqlite3.Row
@@ -548,11 +558,44 @@ def _connect_ro(path: Path) -> tuple[sqlite3.Connection, str]:
     conn = sqlite3.connect(p.as_uri() + "?" + mode, uri=True, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA query_only=ON")
     return conn, ("wal_readonly" if has_wal else "immutable_no_wal")
 
 
-def verify_database(path: Path | str | None = None, *, quick: bool = False) -> dict:
-    """返回可定位问题的结构化校验结果；quick=True 用 quick_check 供页面首屏使用。"""
+def _connect_wal_ro(path: Path) -> sqlite3.Connection:
+    """WAL 快照只读连接：供 Web 读接口使用，与后台写入并发安全。
+
+    不能用 immutable：后台任务随时可能提交新版本，immutable 假设文件永不变化，
+    可能读到过期页。mode=ro 按 WAL 读取已提交快照，不获取写锁，也不改库头。
+    """
+    p = path.resolve()
+    wal = Path(f"{p}-wal")
+    has_wal = wal.exists() and wal.stat().st_size > 0
+    conn = sqlite3.connect(p.as_uri() + "?mode=ro", uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA query_only=ON")
+        # WAL 库首次读取需要建/映射 -shm；只读目录会在这里失败，必须在查询前探测。
+        conn.execute("PRAGMA schema_version").fetchone()
+    except sqlite3.OperationalError:
+        conn.close()
+        if has_wal:
+            # 存在未合并 WAL 时必须按 WAL 读取，退回 immutable 会返回过期数据。
+            raise
+        # 无 WAL 且目录不可写（只读备份库）：immutable 与当前内容等价。
+        conn = _connect_ro(p)[0]
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA query_only=ON")
+    return conn
+
+
+def verify_database(path: Path | str | None = None, *, quick: bool = False, immutable: bool = True) -> dict:
+    """返回可定位问题的结构化校验结果；quick=True 用 quick_check 供页面首屏使用。
+
+    immutable=False 时使用 WAL 只读快照，供 Web 在后台任务可能写入时校验；
+    CLI 与备份场景保持 immutable，确保连 -wal/-shm 旁文件也不触碰。
+    """
     p = Path(path or DB)
     if not p.exists():
         return {
@@ -562,7 +605,10 @@ def verify_database(path: Path | str | None = None, *, quick: bool = False) -> d
             "read_mode": "none",
             "error": f"数据库文件不存在：{p}",
         }
-    conn, read_mode = _connect_ro(p)
+    if immutable:
+        conn, read_mode = _connect_ro(p)
+    else:
+        conn, read_mode = _connect_wal_ro(p), "wal_readonly"
     try:
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "series_meta" not in tables or "observations" not in tables:

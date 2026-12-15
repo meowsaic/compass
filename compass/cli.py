@@ -15,11 +15,17 @@ from compass.paths import DB
 from compass.storage.repositories import Store
 
 
-def _store(args: argparse.Namespace, *, initialize: bool = True, require_current: bool = True) -> Store:
+def _store(
+    args: argparse.Namespace,
+    *,
+    initialize: bool = True,
+    require_current: bool = True,
+    keep_runs: int | None = None,
+) -> Store:
     """写命令负责建库/迁移；只读命令使用只读连接，绝不建库或写库头。"""
     path = Path(getattr(args, "db", None) or DB)
     if initialize:
-        store = Store(path)
+        store = Store(path, keep_runs=keep_runs) if keep_runs is not None else Store(path)
         store.init()
         return store
     from compass import SCHEMA_VERSION
@@ -72,8 +78,8 @@ def cmd_web(args: argparse.Namespace) -> None:
 def cmd_update(args: argparse.Namespace) -> None:
     from compass.services.update import run_update
 
-    store = _store(args)
     config = _config(args)
+    store = _store(args, keep_runs=config.artifact_runs_keep)
     if getattr(args, "refresh_quotes", False):
         from compass.sources.quotes import refresh_portfolio_quotes
 
@@ -145,7 +151,8 @@ def cmd_check(args: argparse.Namespace) -> None:
 def cmd_backtest(args: argparse.Namespace) -> None:
     from compass.engine.backtest import main as run_backtest
 
-    run_backtest(_store(args), _config(args))
+    config = _config(args)
+    run_backtest(_store(args, keep_runs=config.artifact_runs_keep), config)
 
 
 def cmd_research(args: argparse.Namespace) -> None:
@@ -405,6 +412,17 @@ def cmd_data(args: argparse.Namespace) -> None:
         initialize=action not in ("status", "backup", "export", "quality"),
         require_current=not readonly_any_version,
     )
+    if action == "prune-runs":
+        keep = args.keep if getattr(args, "keep", None) is not None else _config(args).artifact_runs_keep
+        result = store.artifacts.prune_runs(keep, dry_run=bool(getattr(args, "dry_run", False)))
+        if _json_output(args):
+            _print_json(result)
+        else:
+            verb = "将删除" if result["dry_run"] else "已删除"
+            print(f"{verb} {result['deleted']} 条历史产物（每个名称保留最近 {result['keep']} 条，当前 latest 不受影响）")
+            for name, item in result["names"].items():
+                print(f"- {name}: {item['before']} → {item['after']}")
+        return
     if action == "status":
         if _json_output(args):
             _print_json({"datasets": [d.__dict__ for d in store.market.list_datasets()]})
@@ -480,8 +498,8 @@ def cmd_validation(args: argparse.Namespace) -> None:
     """长周期 + 压力测试；结果直接写入 artifacts。"""
     from compass.research import long_window, stress
 
-    store = _store(args)
     config = _config(args)
+    store = _store(args, keep_runs=config.artifact_runs_keep)
     for name, module in (("long_backtest", long_window), ("stress_2007", stress)):
         payload = module.main(store, config.raw)
         store.artifacts.put(
@@ -601,6 +619,11 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--json", action="store_true")
     q.set_defaults(func=cmd_data)
     q = dsub.add_parser("repair-fund-agg", help="按当前持仓明细重算基金行业配置聚合层")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_data)
+    q = dsub.add_parser("prune-runs", help="清理 artifact_runs 历史，每个产物名保留最近 N 条")
+    q.add_argument("--keep", type=int, default=None, help="保留条数（默认取 config.retention）")
+    q.add_argument("--dry-run", action="store_true")
     q.add_argument("--json", action="store_true")
     q.set_defaults(func=cmd_data)
     q = dsub.add_parser("backup")

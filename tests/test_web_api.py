@@ -231,3 +231,132 @@ def test_background_task_serialization(client, monkeypatch) -> None:
         time.sleep(0.02)
     assert task["status"] == "completed", task
     assert client.get("/api/tasks").json()["tasks"][0]["id"] == task_id
+
+
+def _web_context(tmp_path):
+    import json
+
+    from compass.config import save_config
+    from compass.paths import CONFIG
+
+    raw = json.loads(CONFIG.read_text(encoding="utf-8"))
+    config_path = tmp_path / "config.json"
+    save_config(raw, config_path)
+    return AppContext.open(tmp_path / "web.db", config_path)
+
+
+def test_web_read_path_never_opens_writable_connections(tmp_path, monkeypatch) -> None:
+    """Web 读接口必须只读：后台刷新写连接由 db.transaction 单独建立。"""
+    from compass.storage import db as db_module
+
+    context = _web_context(tmp_path)
+    assert context.store.readonly is True
+    assert context.store.artifacts.keep_runs == context.config.artifact_runs_keep
+
+    calls: list[tuple[bool, bool]] = []
+    real = db_module.connect
+
+    def spy(path=None, *, readonly=False, immutable=True):
+        calls.append((bool(readonly), bool(immutable)))
+        return real(path, readonly=readonly, immutable=immutable)
+
+    monkeypatch.setattr(db_module, "connect", spy)
+    with TestClient(create_app(context)) as c:
+        for endpoint in (
+            "/api/overview",
+            "/api/industries",
+            "/api/portfolio",
+            "/api/backtest",
+            "/api/decision-snapshots",
+            "/api/source-health",
+            "/api/data",
+        ):
+            assert c.get(endpoint).status_code == 200, endpoint
+    assert calls, "读接口应至少打开一次连接"
+    assert all(readonly for readonly, _ in calls), f"Web 读接口出现可写连接：{calls}"
+    assert all(not immutable for _, immutable in calls), f"Web 读接口应使用 WAL 快照：{calls}"
+
+
+def test_web_writes_work_when_context_store_is_readonly(tmp_path) -> None:
+    """读路径只读不等于 Web 只读：写接口仍用独立短生命周期写事务。"""
+    context = _web_context(tmp_path)
+    headers = {"X-Compass-Request": "1"}
+    with TestClient(create_app(context)) as c:
+        tx = {"side": "buy", "code": "510300", "shares": 100, "price": 4.0, "fee": 1, "date": "2026-01-02"}
+        response = c.post("/api/portfolio/transactions", json=tx, headers=headers)
+        assert response.status_code == 200, response.text
+        assert c.put("/api/portfolio/cash", json={"amount": 1000}, headers=headers).json()["cash"] == 1000
+        profile = c.put("/api/config/profile", json={"capital": 120000, "monthly": 800}, headers=headers)
+        assert profile.status_code == 200
+        assert profile.json()["profile"]["capital"] == 120000
+        assert len(c.get("/api/portfolio").json()["transactions"]) == 1
+
+
+def test_web_reads_see_committed_snapshot_without_blocking_writer(tmp_path) -> None:
+    """只读连接按 WAL 快照读取：写事务未提交时读到旧值，提交后读到新值。"""
+    import pandas as pd
+
+    from compass.storage import db as db_module
+    from compass.storage.repositories import Store
+
+    path = tmp_path / "concurrent.db"
+    writer_store = Store(path)
+    writer_store.init()
+    writer_store.market.upsert_series(
+        "demo", "X", pd.DataFrame({"date": ["2026-01-01"], "close": [1.0]}), ["close"]
+    )
+    reader = Store(path, readonly=True, concurrent_reads=True)
+
+    conn = db_module.connect(path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO observations(dataset,ref,date,field,value) VALUES('demo','X','2026-01-02','close',2.0)"
+        )
+        # 读连接既不能被未提交写事务阻塞，也不能看到未提交数据。
+        started = time.perf_counter()
+        assert reader.market.latest_date("demo", "X") == "2026-01-01"
+        assert time.perf_counter() - started < 2.0
+        conn.commit()
+    finally:
+        conn.close()
+    assert reader.market.latest_date("demo", "X") == "2026-01-02"
+
+
+def test_decision_snapshots_parse_only_latest_run_per_day(store, monkeypatch) -> None:
+    """36 份历史只需解析每个自然日最新的一份（12 份），重复请求命中结果缓存。"""
+    import compass.storage.repositories as repositories
+    from compass.config import load_config
+    from compass.services.queries import Queries
+
+    for day in range(12):
+        for run in range(3):
+            store.artifacts.put(
+                "analysis",
+                {
+                    "generated_at": f"2026-12-{day + 1:02d} 0{run}:00",
+                    "erp": 4.0 + day * 0.1 + run * 0.01,
+                    "equity_target": 0.5,
+                    "buckets": [{"id": "broad", "name": "宽基", "target": 0.3}],
+                },
+                config_version="1",
+                data_as_of="2026-12-12",
+            )
+
+    calls = {"n": 0}
+    real = repositories._load_payload
+
+    def counting(text: str) -> dict:
+        calls["n"] += 1
+        return real(text)
+
+    monkeypatch.setattr(repositories, "_load_payload", counting)
+    queries = Queries(store, load_config())
+    result = queries.decision_snapshots(limit=12)
+    assert len(result["snapshots"]) == 12
+    assert calls["n"] == 12
+    # 同一天三次运行只保留最后一次。
+    assert result["latest"]["erp"] == 4.0 + 11 * 0.1 + 2 * 0.01
+
+    queries.decision_snapshots(limit=12)
+    assert calls["n"] == 12

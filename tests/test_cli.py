@@ -138,6 +138,27 @@ def test_data_migrate_repair_schema_recovers_missing_table(tmp_path, capsys) -> 
     assert "etf_catalog" in tables
 
 
+def test_data_prune_runs_keeps_latest_artifact(tmp_path, capsys) -> None:
+    import json
+
+    from compass.cli import main
+    from compass.storage.repositories import Store
+
+    path = tmp_path / "prune.db"
+    store = Store(path)
+    store.init()
+    for i in range(5):
+        store.artifacts.put("analysis", {"n": i}, config_version="1", data_as_of=None)
+
+    main(["--db", str(path), "data", "prune-runs", "--keep", "2", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["keep"] == 2
+    assert payload["deleted"] == 3
+    assert payload["names"]["analysis"] == {"before": 5, "after": 2, "deleted": 3}
+    assert store.artifacts.get("analysis")["n"] == 4
+    assert len(store.artifacts.history("analysis", 10)) == 2
+
+
 def test_cli_and_web_share_current_profile_amounts(store, tmp_path, capsys) -> None:
     import json
 

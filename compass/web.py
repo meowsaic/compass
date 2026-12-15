@@ -36,7 +36,8 @@ def _cached_verify(path) -> dict:
     hit = _VERIFY_CACHE.get(key)
     if hit and time.time() - hit[0] < _VERIFY_TTL_SECONDS:
         return {**hit[1], "cached": True}
-    result = db_module.verify_database(path, quick=True)
+    # 后台刷新可能正在写库：按 WAL 快照校验，而不是假设主库文件不变。
+    result = db_module.verify_database(path, quick=True, immutable=False)
     _VERIFY_CACHE.clear()
     _VERIFY_CACHE[key] = (time.time(), result)
     return {**result, "cached": False}
@@ -218,7 +219,7 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
 
     @app.post("/api/data/verify")
     def verify_database():
-        return db_module.verify_database(context.store.path)
+        return db_module.verify_database(context.store.path, immutable=False)
 
     @app.post("/api/data/backup")
     def create_backup():

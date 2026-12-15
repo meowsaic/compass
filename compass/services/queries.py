@@ -253,14 +253,15 @@ class Queries:
         """分析快照的相邻对比：ERP、权益目标与各桶目标的真实变化。
 
         同一天多次运行只保留最后一条——否则反复刷新会把“没有变化”淹没在噪声里。
+        日期去重下沉到 SQL，只解析最终展示的 <= limit 份 payload；结果按数据库
+        内容缓存，前端轮询不会重复解析。
         """
-        runs = self.store.artifacts.recent_runs("analysis", limit=max(limit * 3, 12))
-        by_day: dict[str, dict[str, Any]] = {}
-        for run in runs:
-            day = str(run["generated_at"])[:10]
-            if day not in by_day:
-                by_day[day] = run
-        ordered = sorted(by_day.values(), key=lambda r: str(r["generated_at"]), reverse=True)[:limit]
+        limit = max(1, int(limit))
+        return self._memo(f"decision_snapshots:{limit}", lambda: self._build_decision_snapshots(limit))
+
+    def _build_decision_snapshots(self, limit: int) -> dict[str, Any]:
+        runs = self.store.artifacts.recent_daily_runs("analysis", limit=limit)
+        ordered = sorted(runs, key=lambda r: str(r["generated_at"]), reverse=True)[:limit]
         if not ordered:
             return {"snapshots": [], "latest": {}, "prev": None, "changes": [], "bucket_changes": []}
         snapshots = []
