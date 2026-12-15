@@ -45,6 +45,9 @@ def test_unknown_api_returns_json_404_without_hiding_spa(client) -> None:
     assert response.headers["content-type"].startswith("application/json")
     assert response.json()["error"]["code"] == "not_found"
     assert client.get("/api").status_code == 404
+    wrong_method = client.post("/api/health", headers={"X-Compass-Request": "1"})
+    assert wrong_method.status_code == 404
+    assert wrong_method.headers["content-type"].startswith("application/json")
     write = client.post("/api/does-not-exist", headers={"X-Compass-Request": "1"})
     assert write.status_code == 404
     assert write.headers["content-type"].startswith("application/json")

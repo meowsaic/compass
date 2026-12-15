@@ -118,16 +118,16 @@ def http_get(
     timeout: int = 25,
     retries: int = 3,
     headers: dict | None = None,
-    verify: bool | None = None,
 ) -> requests.Response:
     """直连优先，失败后走系统代理；适配本机网络环境。
 
-    证书校验默认开启；只有显式配置的例外主机才关闭，并在关闭/失败时记录警告。
+    证书校验固定由 tls_verify 决定：调用方无法传入 verify=False，只有显式配置的
+    例外主机才关闭校验，并在关闭/失败时记录警告。
     """
     h = {"User-Agent": UA, "Accept": "*/*"}
     if headers:
         h.update(headers)
-    verify = tls_verify(url) if verify is None else verify
+    verify = tls_verify(url)
     last_err: Exception | None = None
     for i in range(retries):
         try:

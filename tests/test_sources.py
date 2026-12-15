@@ -177,3 +177,105 @@ def test_tls_insecure_hosts_requires_explicit_config_and_warns(tmp_path, caplog)
         assert http_mod.tls_verify("https://www.csindex.com.cn/") is True
     finally:
         http_mod.configure_tls_policy({})
+
+
+def _fake_session(seen: list, text: str):
+    """记录 verify 参数的假 Session；响应带可解析的最小 HTML。"""
+
+    class Response:
+        status_code = 200
+        apparent_encoding = "utf-8"
+        encoding = "utf-8"
+
+    Response.text = text
+
+    class Session:
+        def get(self, url, **kwargs):
+            seen.append(kwargs.get("verify"))
+            return Response()
+
+    return Session()
+
+
+def test_http_get_always_uses_tls_verify(monkeypatch) -> None:
+    from compass.sources import http as http_mod
+
+    http_mod.configure_tls_policy({})
+    seen: list = []
+
+    class Response:
+        status_code = 200
+
+    def fake_get(self, url, **kwargs):
+        seen.append(kwargs.get("verify"))
+        return Response()
+
+    monkeypatch.setattr(http_mod.requests.Session, "get", fake_get)
+    response = http_mod.http_get("https://fundf10.eastmoney.com/zcpz_000001.html", retries=1)
+    assert response.status_code == 200
+    assert seen == [True]
+
+
+def test_http_get_ssl_error_warns_and_fails_without_insecure_retry(monkeypatch, caplog) -> None:
+    """证书失败只能告警并最终失败，绝不能自动改用 verify=False 重试。"""
+    import logging
+
+    from compass.sources import http as http_mod
+
+    http_mod.configure_tls_policy({})
+    seen: list = []
+
+    def ssl_error(*args, **kwargs):
+        seen.append(kwargs.get("verify"))
+        raise http_mod.requests.exceptions.SSLError("certificate verify failed")
+
+    monkeypatch.setattr(http_mod.requests.Session, "get", ssl_error)
+    monkeypatch.setattr(http_mod.requests, "get", ssl_error)
+    with caplog.at_level(logging.WARNING, logger="compass.sources.http"):
+        with pytest.raises(RuntimeError):
+            http_mod.http_get("https://fundf10.eastmoney.com/zcpz_000001.html", retries=1)
+    assert seen == [True, True]
+    assert "TLS 证书校验失败" in caplog.text
+
+
+def test_fund_position_direct_request_verifies_certificate(monkeypatch) -> None:
+    from compass.sources import fund_position
+
+    seen: list = []
+    html = (
+        "<table><tr><th>报告期</th></tr>"
+        "<tr><td>2026-09-30</td><td>80</td><td>10</td><td>9</td><td>30.5</td></tr></table>"
+    )
+    monkeypatch.setattr(fund_position, "_session", lambda: _fake_session(seen, html))
+    monkeypatch.setattr(fund_position, "_throttle", lambda rate: None)
+    frame = fund_position._fetch_one("000001", 1, rate=5)
+    assert seen == [True]
+    assert frame["stock_pct"].iloc[-1] == pytest.approx(80.0)
+
+
+def test_fund_nav_direct_request_verifies_certificate(monkeypatch) -> None:
+    from compass.sources import fund_nav
+
+    seen: list = []
+    html = "<table><tr><td>2026-09-30</td><td>a</td><td>b</td><td>c</td><td>39.38</td></tr></table>"
+    monkeypatch.setattr(fund_nav, "_session", lambda: _fake_session(seen, html))
+    monkeypatch.setattr(fund_nav, "_throttle", lambda rate: None)
+    frame = fund_nav.fetch_scale("000001", rate=2.5)
+    assert seen == [True]
+    assert frame["nav_yi"].iloc[-1] == pytest.approx(39.38)
+
+
+def test_fund_industry_direct_request_verifies_certificate(monkeypatch) -> None:
+    from compass.sources import fund_industry
+
+    seen: list = []
+    rows = "".join(
+        f"<tr><td>{i}</td><td>60000{i}</td><td>股票{i}</td><td>1.5%</td><td>1</td><td>1</td><td>1</td></tr>"
+        for i in range(11)
+    )
+    html = f"<h4>2026-06-30</h4><table>{rows}</table>"
+    monkeypatch.setattr(fund_industry, "_session", lambda: _fake_session(seen, html))
+    monkeypatch.setattr(fund_industry, "_throttle", lambda rate: None)
+    sections = fund_industry._fetch_sections("000001", 2026, 6, 2.5)
+    assert seen == [True]
+    assert sections and sections[0]["scope"] == "full"
