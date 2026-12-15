@@ -732,41 +732,43 @@ class MarketStore:
             raise ValueError("fetch_log 保留条数必须 ≥ 1，否则会删掉最新抓取状态")
         where = " WHERE dataset=?" if dataset else ""
         args: tuple[Any, ...] = (dataset,) if dataset else ()
-        with read_scope(self.path, readonly=True) as conn:
+
+        def groups(conn: sqlite3.Connection) -> list[tuple[str, str, int]]:
             rows = conn.execute(
                 f"SELECT dataset,ref,COUNT(*) AS n FROM fetch_log{where} GROUP BY dataset,ref",
                 args,
             ).fetchall()
-        groups = [(str(r["dataset"]), str(r["ref"]), int(r["n"])) for r in rows]
+            return [(str(r["dataset"]), str(r["ref"]), int(r["n"])) for r in rows]
+
         before: dict[str, int] = {}
-        for name, _ref, count in groups:
-            before[name] = before.get(name, 0) + count
+        deleted_by_dataset: dict[str, int] = {}
         if dry_run:
-            deleted_by_dataset: dict[str, int] = {}
-            for name, _ref, count in groups:
+            with read_scope(self.path, readonly=True) as conn:
+                current = groups(conn)
+            for name, _ref, count in current:
+                before[name] = before.get(name, 0) + count
                 removed = max(0, count - limit)
                 if removed:
                     deleted_by_dataset[name] = deleted_by_dataset.get(name, 0) + removed
         else:
-            deleted_by_dataset = {}
-            if groups:
-                with db.transaction(self.path) as conn:
-                    for name, ref, count in groups:
-                        if count <= limit:
-                            continue
-                        cursor = conn.execute(
-                            """
-                            DELETE FROM fetch_log
-                            WHERE dataset=? AND ref=? AND id NOT IN (
-                              SELECT id FROM fetch_log
-                              WHERE dataset=? AND ref=? ORDER BY id DESC LIMIT ?
-                            )
-                            """,
-                            (name, ref, name, ref, limit),
+            with db.transaction(self.path) as conn:
+                for name, ref, count in groups(conn):
+                    before[name] = before.get(name, 0) + count
+                    if count <= limit:
+                        continue
+                    cursor = conn.execute(
+                        """
+                        DELETE FROM fetch_log
+                        WHERE dataset=? AND ref=? AND id NOT IN (
+                          SELECT id FROM fetch_log
+                          WHERE dataset=? AND ref=? ORDER BY id DESC LIMIT ?
                         )
-                        removed = int(cursor.rowcount or 0)
-                        if removed:
-                            deleted_by_dataset[name] = deleted_by_dataset.get(name, 0) + removed
+                        """,
+                        (name, ref, name, ref, limit),
+                    )
+                    removed = int(cursor.rowcount or 0)
+                    if removed:
+                        deleted_by_dataset[name] = deleted_by_dataset.get(name, 0) + removed
         detail = {
             name: {
                 "before": total,
