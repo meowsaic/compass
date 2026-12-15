@@ -5,6 +5,7 @@
 
 与 `odds.py` 的边界：
 - 本模块每条腿都带 `kind`（proxy/assumption），读数一律标 `caliber="proxy-experiment"`；
+- 分区阈值同样只用扩展分位（`pit_thresholds`），不产生全样本口径基线；
 - 缺维度时按可用维度归一化，并在产物里写明「已归一化，覆盖率 ≠ 100%」；
 - 产物写 `odds_proxy_research.md/.json`，与 strict 的 `odds_research.*` 分开存放。
 """
@@ -15,21 +16,19 @@ import json
 from datetime import datetime
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
 from compass.engine.panels import Panels
 from compass.paths import ROOT
 from compass.research.odds import (
     DIM_WEIGHT,
-    HORIZONS,
-    MIN_MONTHS,
+    PARAMS,
     _annualized_vol,
-    _expanding_ecdf,
     _monthly_last,
+    _pit_series,
     _rolling_detrend,
     _score,
-    _zone_stats,
+    pit_thresholds,
 )
 from compass.storage.repositories import Store
 
@@ -70,7 +69,7 @@ def build_proxy_scores(store: Store, panels: Panels) -> dict[str, Any]:
         frame["date"] = pd.to_datetime(frame["date"])
         pe_col = "pe_erp" if "pe_erp" in frame.columns else "pe"
         pe = _monthly_last(frame, pe_col).reindex(cal)
-        y10 = _monthly_last(treasury, "cn10y").reindex(cal)
+        y10 = _pit_series(_monthly_last(treasury, "cn10y"), cal, "cn10y")
         scores["valuation"] = _score(pe.where(pe > 0), -1).reindex(cal)
         erp = 100.0 / pe.where(pe > 0) - y10
         scores["equity_bond"] = _score(_rolling_detrend(erp), 1).reindex(cal)
@@ -85,8 +84,8 @@ def build_proxy_scores(store: Store, panels: Panels) -> dict[str, Any]:
     if not margin.empty:
         margin = margin.reset_index()
         margin["date"] = pd.to_datetime(margin["date"])
-        balance = _monthly_last(margin, "margin_balance").reindex(cal)
-        guarantee = _monthly_last(margin, "avg_guarantee_ratio").reindex(cal)
+        balance = _pit_series(_monthly_last(margin, "margin_balance"), cal, "margin_balance")
+        guarantee = _pit_series(_monthly_last(margin, "avg_guarantee_ratio"), cal, "guarantee_ratio")
         scores["leverage"] = pd.concat(
             [_score(balance.pct_change(12) * 100.0, -1), _score(guarantee, -1)], axis=1
         ).mean(axis=1, skipna=False)
@@ -109,19 +108,7 @@ def run_odds_proxy_research(config: dict[str, Any], panels: Panels, store: Store
     composite = built["composite"].dropna()
     ret = panels.ret["cs:000300"].dropna() if "cs:000300" in panels.ret else pd.Series(dtype=float)
 
-    baselines: dict[str, Any] = {"months": int(len(composite)), "zones": {}}
-    if len(composite) >= MIN_MONTHS:
-        p25, p75 = float(composite.quantile(0.25)), float(composite.quantile(0.75))
-        zone_is = pd.Series(np.nan, index=composite.index)
-        zone_is[composite >= p75] = 0.75
-        zone_is[composite <= p25] = 0.25
-        rank = _expanding_ecdf(composite)
-        baselines.update({"in_sample": {"p25": p25, "p75": p75}})
-        for horizon in HORIZONS:
-            baselines["zones"][f"{horizon}m"] = {
-                "in_sample_thresholds": _zone_stats(zone_is, ret, horizon),
-                "walk_forward_rank": _zone_stats(rank, ret, horizon),
-            }
+    baselines: dict[str, Any] = pit_thresholds(composite, ret, PARAMS["min_months"])
 
     payload = {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -167,24 +154,21 @@ def _render(payload: dict[str, Any]) -> str:
     for dim, value in payload["latest"].items():
         lines.append(f"- {dim}：{'—' if value is None else f'{value:.3f}'}")
     b = payload["baselines"]
-    lines += ["", "## 3. 阈值基线", ""]
+    lines += ["", "## 3. 阈值基线（扩展分位，时点可用）", ""]
     if not b.get("zones"):
-        lines.append(f"- 有效月份 {b.get('months', 0)} < {MIN_MONTHS}，未计算。")
+        lines.append(f"- {b.get('note', '无数据')}。")
     else:
-        lines.append(f"- 有效月份 {b['months']}；全样本 P25/P75 = {b['in_sample']['p25']:.4f} / {b['in_sample']['p75']:.4f}")
+        lines.append(f"- 有效月份 {b['months']}；最新扩展分位 {b['latest_rank']:.0%}")
         lines += [
             "",
-            "| 持有期 | 阈值口径 | 底部区样本 | 底部区均值 | 顶部区样本 | 顶部区均值 | 全样本均值 |",
-            "|---|---|---:|---:|---:|---:|---:|",
+            "| 持有期 | 底部区样本 | 底部区均值 | 顶部区样本 | 顶部区均值 | 全样本均值 |",
+            "|---|---:|---:|---:|---:|---:|",
         ]
-        for horizon, block in b["zones"].items():
-            for mode, title in (("in_sample_thresholds", "全样本 P25/P75"), ("walk_forward_rank", "走步分位")):
-                stats = block[mode]
-                lines.append(
-                    f"| {horizon} | {title} | {stats.get('bottom_count', 0)} | "
-                    f"{_fmt(stats.get('bottom_mean'))} | {stats.get('top_count', 0)} | "
-                    f"{_fmt(stats.get('top_mean'))} | {_fmt(stats.get('all_mean'))} |"
-                )
+        for horizon, stats in b["zones"].items():
+            lines.append(
+                f"| {horizon} | {stats.get('bottom_count', 0)} | {_fmt(stats.get('bottom_mean'))} | "
+                f"{stats.get('top_count', 0)} | {_fmt(stats.get('top_mean'))} | {_fmt(stats.get('all_mean'))} |"
+            )
     lines += ["", "本分支仅用于验证管线与观察形状；任何结论都必须在严格口径补齐数据后重做。", ""]
     return "\n".join(lines)
 

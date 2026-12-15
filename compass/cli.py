@@ -173,13 +173,16 @@ def cmd_research(args: argparse.Namespace) -> None:
         payload = run_bucket_research(config, panels)
         log(f"[研究] 已写入 文档/研究/bucket_research.md（{len(payload['variants'])} 个变体）")
     elif what == "odds":
-        from compass.research.odds import run_odds_research
+        from compass.research.odds import MODE_ARTICLE, run_odds_research
 
-        payload = run_odds_research(config.raw, panels, store)
+        mode = str(getattr(args, "mode", None) or "point_in_time")
+        payload = run_odds_research(config.raw, panels, store, mode=mode)
         cov = payload["coverage"]
+        if mode == MODE_ARTICLE:
+            log("[研究] 警告：article_replication 口径使用全样本 P25/P75，含前视偏差，仅作对照")
         log(
             "[研究] 已写入 文档/研究/odds_research.md"
-            f"（原文口径 {cov['exact']} 项、缺数据 {cov['missing']} 项，"
+            f"（口径 {mode}；原文口径 {cov['exact']} 项、缺数据 {cov['missing']} 项，"
             f"合成覆盖率 {cov['composite_latest']:.0%}）"
         )
     elif what == "odds-proxy":
@@ -668,6 +671,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("research", help="受控研究实验（不修改正式配置）")
     p.add_argument("--what", choices=["bvc", "erp", "buckets", "odds", "odds-proxy"], default="bvc")
+    # 默认只算时点可用口径；article_replication 必须显式指定，且只作对照
+    p.add_argument(
+        "--mode",
+        choices=["point_in_time", "article_replication"],
+        default="point_in_time",
+        help="odds 口径：point_in_time（默认，唯一可评估）/ article_replication（含前视偏差，仅对照）",
+    )
     p.set_defaults(func=cmd_research)
 
     p = sub.add_parser("snapshot", help="导出静态 Web 只读 JSON 快照")
