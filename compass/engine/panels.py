@@ -7,20 +7,9 @@ import hashlib
 import pandas as pd
 
 from compass.domain.types import Panels
+from compass.domain.universes import cs_codes_from_config
 from compass.storage.repositories import Store
 
-CS_CODES = ["000300", "000905", "000852", "930955", "H30269"]
-
-
-def cs_codes_from_config(config: dict | None) -> list[str]:
-    """配置中出现的中证代码与默认长历史代码的并集，避免新增标的被静默排除。"""
-    codes = set(CS_CODES)
-    for bucket in (config or {}).get("buckets", []):
-        for member in bucket.get("members", []):
-            ref = str(member.get("ref") or "")
-            if ref.startswith("cs:"):
-                codes.add(ref.split(":", 1)[1])
-    return sorted(codes)
 DY_CONST = {"000300": 2.5, "000905": 1.5, "000852": 1.2, "930955": 4.5, "H30269": 4.5}
 BUCKET_RET = {"overseas": "overseas", "gold": "gold", "commodity": "soybean", "defensive": "defensive"}
 

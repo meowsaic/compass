@@ -29,6 +29,23 @@ def test_domain_does_not_depend_on_adapters_or_frameworks() -> None:
     assert violations == []
 
 
+def test_sources_do_not_depend_on_engine() -> None:
+    # 抓取层只产出原始数据，不得反向依赖回测口径；配置派生的代码集合走 domain。
+    violations = []
+    for path in (ROOT / "compass" / "sources").glob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module]
+            for name in names:
+                if name == "compass.engine" or name.startswith("compass.engine."):
+                    violations.append(f"{path.name}:{node.lineno}: {name}")
+    assert violations == []
+
+
 def test_policy_fingerprint_is_stable_and_sensitive() -> None:
     config = load_config()
     assert policy_fingerprint(config.raw) == "bb52e983f96639b7dc650aaf0dcc7c1cde66650b8344173896ea74536fc477d3"

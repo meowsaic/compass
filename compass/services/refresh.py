@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from compass.config import Config
-from compass.engine.panels import cs_codes_from_config
+from compass.domain.universes import cs_codes_from_config
 from compass.logging import log as default_log
 from compass.sources import (
     csindex,

@@ -4,7 +4,7 @@ from __future__ import annotations
 import pandas as pd
 
 from compass.config import Config
-from compass.engine.panels import cs_codes_from_config
+from compass.domain.universes import cs_codes_from_config
 from compass.logging import log
 from compass.sources.csindex import REQUIRED_FIELDS, _extract_pe
 from compass.sources.http import http_get
