@@ -137,6 +137,16 @@ class MarketStore:
                 """,
                 (dataset, ref, field),
             ).fetchone()
+            count = int(stat[2] or 0)
+            if count == 0:
+                # 该字段没有任何观测（如中证 PE 不可用时只写 close）：不能留下
+                # row_count=0 的 series_meta 幽灵行，否则 verify_database 会把
+                # “字段不可用”误报为统计不一致。与 _rebuild_series_meta 的不变量一致。
+                conn.execute(
+                    "DELETE FROM series_meta WHERE dataset=? AND ref=? AND field=?",
+                    (dataset, ref, field),
+                )
+                continue
             conn.execute(
                 """
                 INSERT INTO series_meta(dataset,ref,field,name,unit,attrs,first_date,last_date,row_count,updated_at)
@@ -146,7 +156,7 @@ class MarketStore:
                   first_date=excluded.first_date, last_date=excluded.last_date,
                   row_count=excluded.row_count, updated_at=excluded.updated_at
                 """,
-                (dataset, ref, field, name, unit, attrs, stat[0], stat[1], stat[2], now_str()),
+                (dataset, ref, field, name, unit, attrs, stat[0], stat[1], count, now_str()),
             )
         conn.execute(
             "UPDATE datasets SET updated_at=? WHERE key=?",

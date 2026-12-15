@@ -26,6 +26,21 @@ def test_series_roundtrip(store: Store) -> None:
     assert store.market.latest_date("demo", "X") == "2024-03-31"
 
 
+def test_zero_row_field_does_not_create_series_meta(store: Store) -> None:
+    """整列不可用的字段（如 PE）只写其他字段，不能留下 row_count=0 的幽灵元数据。"""
+    df = pd.DataFrame({"date": ["2026-01-05"], "close": [4000.0], "pe": [None]})
+    store.market.upsert_series("cs_index", "930955", df, ["close", "pe"], name="930955")
+    conn = sqlite3.connect(str(store.path))
+    try:
+        rows = conn.execute(
+            "SELECT field FROM series_meta WHERE dataset='cs_index' AND ref='930955' ORDER BY field"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert [str(r[0]) for r in rows] == ["close"]
+    assert db.verify_database(store.path)["ok"] is True
+
+
 def test_replace_series_drops_old_rows_on_success(store: Store) -> None:
     store.market.upsert_series(
         "erp_history", "", pd.DataFrame({"date": ["2026-11-01", "2026-12-01"], "erp": [4.0, 5.0]}), ["erp"]

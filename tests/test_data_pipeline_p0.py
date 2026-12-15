@@ -220,6 +220,7 @@ def test_csindex_with_pe_column_is_written(store, monkeypatch) -> None:
 def test_csindex_missing_pe_is_allowed_for_non_erp_code(store, monkeypatch) -> None:
     """非 ERP 指数不返回 peg：只写收盘价并记录 PE 不可用，不能永久 failed。"""
     from compass.sources import csindex
+    from compass.storage import db
 
     payload = {"data": [{"tradeDate": "20260105", "close": 1200.0}]}
     monkeypatch.setattr(csindex, "http_get", lambda *args, **kwargs: _FakeResponse(payload))
@@ -228,10 +229,13 @@ def test_csindex_missing_pe_is_allowed_for_non_erp_code(store, monkeypatch) -> N
     assert float(frame["close"].iloc[-1]) == pytest.approx(1200.0)
     assert "pe" not in frame.columns or frame["pe"].isna().all()
     assert "930955" in set(store.market.load_series("cs_index")["ref"].astype(str))
+    # close-only 不能留下 row_count=0 的 series_meta，否则 data verify 会假失败。
+    assert db.verify_database(store.path)["ok"] is True
 
 
 def test_csindex_long_missing_pe_is_allowed_for_non_erp_code(store, monkeypatch) -> None:
     from compass.sources import long_history
+    from compass.storage import db
 
     payload = {"data": [{"tradeDate": "20260105", "close": 1200.0}]}
     monkeypatch.setattr(long_history, "http_get", lambda *args, **kwargs: _FakeResponse(payload))
@@ -239,6 +243,7 @@ def test_csindex_long_missing_pe_is_allowed_for_non_erp_code(store, monkeypatch)
     frame = store.market.load_frame("cs_index_long", ref="930955")
     assert float(frame["close"].iloc[-1]) == pytest.approx(1200.0)
     assert "pe" not in frame.columns or frame["pe"].isna().all()
+    assert db.verify_database(store.path)["ok"] is True
 
 
 
