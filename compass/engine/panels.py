@@ -76,6 +76,8 @@ def _patch_pe_with_lg(cs: dict[str, pd.DataFrame], lg: pd.DataFrame) -> tuple[di
     out = {k: v.copy() for k, v in cs.items()}
     x = out["000300"].copy()
     x["date"] = pd.to_datetime(x["date"])
+    if "pe" not in x.columns:
+        x["pe"] = float("nan")
     x = x.sort_values("date")
     x = pd.merge_asof(x, m, on="date", direction="backward")
     first_cs = x.loc[x["pe"].notna(), "date"].min()
@@ -94,11 +96,16 @@ def blend_pe_erp(cs: pd.DataFrame, lg: pd.DataFrame) -> pd.DataFrame:
     混合会把“上年年报”的滞后口径掺进当日滚动口径，再用月末台阶覆盖日频信息，
     等于主动丢弃已知信息；实测两源重叠期 ERP 中位仅差 0.16pp、2011-06 接缝
     跳变 0.06pp，平滑收益为零而引入的滞后最大 1.5pp。
+
+    乐咕只用于补中证首个有效 PE 之前的历史：2011-06 之后中证 PE 缺失就是缺失，
+    不得回退乐咕静态 PE，否则时效校验（assert_input_fresh）看不到缺口。
     """
     out = cs.copy()
     out["date"] = pd.to_datetime(out["date"])
     out = out.sort_values("date")
-    out["pe"] = pd.to_numeric(out["pe"], errors="coerce")
+    # 老库可能因为历史缺陷只有 close 而没有 pe 列：按“无有效 PE”处理，
+    # 由下游明确报错，而不是在这里 KeyError。
+    out["pe"] = pd.to_numeric(out["pe"], errors="coerce") if "pe" in out.columns else float("nan")
 
     m = lg[["date", "static_pe"]].rename(columns={"static_pe": "pe_lg"})
     m["date"] = pd.to_datetime(m["date"])
@@ -108,8 +115,13 @@ def blend_pe_erp(cs: pd.DataFrame, lg: pd.DataFrame) -> pd.DataFrame:
 
     cs_pe = out["pe"].where(out["pe"] > 0)
     lg_pe = out["pe_lg"].where(out["pe_lg"] > 0)
-    # 中证覆盖期内用日频滚动 PE；更早的历史只有乐咕月末静态 PE，前填到交易日。
-    out["pe_erp"] = cs_pe.where(cs_pe.notna(), lg_pe)
+    first_cs = out.loc[cs_pe.notna(), "date"].min()
+    if pd.isna(first_cs):
+        # 中证 PE 完全缺失：用乐咕静态 PE 覆盖整段等于伪造日频滚动 PE，
+        # 留给下游按“缺少有效 PE”明确报错。
+        out["pe_erp"] = pd.Series(float("nan"), index=out.index)
+    else:
+        out["pe_erp"] = cs_pe.where(out["date"] >= first_cs, lg_pe)
     out = out.drop(columns=["pe_lg"])
     if "name" not in out.columns:
         out["name"] = "沪深300"

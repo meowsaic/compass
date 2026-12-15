@@ -42,6 +42,31 @@ def test_blend_pe_erp_prefers_csindex_without_mixing():
     assert out.loc["2011-06-30", "pe_erp"] == pytest.approx(12.0)
 
 
+def test_blend_pe_erp_does_not_backfill_gaps_after_cs_start_with_legulegu():
+    """2011-06 之后中证 PE 缺失必须留空，否则时效检查看不到缺口。"""
+    days = pd.bdate_range("2011-06-01", "2011-09-30")
+    cs = pd.DataFrame({"date": days, "close": 3000.0, "pe": None})
+    cs.loc[(cs["date"] >= "2011-07-01") & (cs["date"] <= "2011-08-31"), "pe"] = 15.0
+    lg = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2011-06-30", "2011-07-29", "2011-08-31", "2011-09-30"]),
+            "static_pe": 12.0,
+        }
+    )
+    out = blend_pe_erp(cs, lg).set_index("date")
+    assert out.loc["2011-06-30", "pe_erp"] == pytest.approx(12.0)
+    assert out.loc["2011-07-01", "pe_erp"] == pytest.approx(15.0)
+    # 中证断档期：乐咕再“新鲜”也不能补成 ERP 输入。
+    assert pd.isna(out.loc["2011-09-30", "pe_erp"])
+
+
+def test_blend_pe_erp_without_any_cs_pe_does_not_fake_daily_pe():
+    cs = pd.DataFrame({"date": pd.to_datetime(["2011-06-30", "2011-07-01"]), "close": 3000.0, "pe": None})
+    lg = pd.DataFrame({"date": pd.to_datetime(["2011-06-30"]), "static_pe": 12.0})
+    out = blend_pe_erp(cs, lg)
+    assert out["pe_erp"].isna().all()
+
+
 def test_erp_history_uses_legulegu_monthly_before_cs_pe_and_csindex_daily_after(store):
     _cs_and_lg(store)
 

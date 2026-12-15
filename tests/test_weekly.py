@@ -47,3 +47,42 @@ def test_weekly_weights_are_compounded_weekly_returns():
     assert m["cagr"] == pytest.approx(1.01 ** 52 - 1)
     assert m["vol"] == 0
     assert m["months"] == 52
+
+
+def _seed_weekly(store) -> pd.DatetimeIndex:
+    weeks = ["2026-01-02", "2026-01-09", "2026-01-16", "2026-01-23"]
+    # 行业 B 每周都有报告，决定了周历；行业 A 在 01-16 那周缺报。
+    store.market.upsert_series(
+        "sw_weekly", "801020",
+        pd.DataFrame({"date": weeks, "close": [100.0, 101.0, 102.0, 103.0], "dy": [2.0] * 4}),
+        ["close", "dy"],
+    )
+    store.market.upsert_series(
+        "sw_weekly", "801050",
+        pd.DataFrame({"date": ["2026-01-02", "2026-01-09", "2026-01-23"], "close": [100.0, 110.0, 90.0], "dy": [2.0] * 3}),
+        ["close", "dy"],
+    )
+    return pd.DatetimeIndex([pd.Timestamp(x) for x in weeks])
+
+
+def test_weekly_returns_keep_missing_week_nan_instead_of_zero(store) -> None:
+    from compass.engine.weekly import build_weekly_returns
+
+    dates = _seed_weekly(store)
+    ret = build_weekly_returns(store, dates, [])
+    series = ret["sw:801050"]
+    assert series.loc[pd.Timestamp("2026-01-09")] == pytest.approx(0.10 + 2.0 / 100 / 52)
+    # ffill 会把缺报周算成 0 收益，系统性低估回撤；缺失周必须是 NaN。
+    assert pd.isna(series.loc[pd.Timestamp("2026-01-16")])
+    # 下一周从缺失值继续算出的收益同样是未知，不能当成 -18% 的真实亏损。
+    assert pd.isna(series.loc[pd.Timestamp("2026-01-23")])
+
+
+def test_weekly_backtest_refuses_to_treat_missing_week_as_zero_return(store) -> None:
+    from compass.engine.weekly import build_weekly_returns, run_weekly_weights
+
+    dates = _seed_weekly(store)
+    ret = build_weekly_returns(store, dates, [])
+    schedule = [{"date": dates[0], "weights": {"sw:801050": 1.0}}]
+    with pytest.raises(ValueError, match="缺少实际持仓资产"):
+        run_weekly_weights(schedule, ret, dates, fee=False)

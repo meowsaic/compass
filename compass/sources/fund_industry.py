@@ -18,6 +18,7 @@ import pandas as pd
 import requests
 from urllib3.exceptions import InsecureRequestWarning
 
+from compass import __version__
 from compass.config import Config
 from compass.logging import log
 from compass.sources import fund_nav
@@ -287,16 +288,20 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
         param = holdings_param()[0]
         out["failed"]["probe"] = "未能探测到含全量持仓的报告期，本次按首选参数抓取"
     stored_latest = store.market.latest_date(FULL_DATASET)
-    target = probed if probed and (stored_latest is None or probed > stored_latest) else None
+    new_period = bool(probed and (stored_latest is None or probed > stored_latest))
+    # 没有新报告期时也要以“库内最新报告期”为目标补缺：只补完全没有记录的
+    # 基金，会让上一期因限流/空页漏抓的基金永远停在旧报告期。
+    target = probed if new_period else stored_latest
     todo = [str(c) for c in pool["code"]] if force else store.market.pending_codes(FULL_DATASET, target)
     cap = None if full else max(1, int(cfg.get("max_fetch", 600)))
     batch = todo if cap is None else todo[:cap]
     out["counts"].update(
         {
-            "mode": "full" if target or force else "new",
+            "mode": "full" if new_period or force else "new",
             "param": f"{param[0]}-{param[1]:02d}",
             "stored_latest": stored_latest,
             "probed_latest": probed,
+            "refill_target": target,
             "pending": len(todo),
             "target": len(batch),
             "remaining": len(todo) - len(batch),
@@ -378,10 +383,16 @@ def refresh(store: Store, config: Config, *, force: bool = False, full: bool = F
     if batch and len(failed) / len(batch) > FAIL_RATIO_LIMIT:
         # 空页也算失败：整批空页时不能再以“都跳过了”为由报成功。
         out["failed"]["fetch"] = f"{len(failed)}/{len(batch)} 只抓取失败或空页，行业聚合不完整"
-    # 聚合层永久保留，历史分位不随明细裁剪而漂移。
-    aggregated = _write_aggregates(store, config)
-    if aggregated:
-        log(f"[行业配置] 聚合层更新 {aggregated} 个行业期")
+    if failed:
+        # 聚合层是永久层：用缺了一批基金的明细重算，会把“少抓的基金”当成 0 持仓，
+        # 永久污染历史分位。本轮一律不写聚合，等抓取补齐后由下一轮或
+        # `data repair-fund-agg` 重算。
+        out["counts"]["aggregate_skipped"] = len(failed)
+        log(f"[行业配置] 有 {len(failed)} 只抓取失败，本轮跳过聚合层更新，避免污染历史分位")
+    else:
+        aggregated = _write_aggregates(store, config)
+        if aggregated:
+            log(f"[行业配置] 聚合层更新 {aggregated} 个行业期")
     # 全量口径保留 12 期（6 年）、前十大口径保留 8 期（4 年）：明细是体积主力，
     # 但也要覆盖一轮完整牛熊，否则历史分位会随窗口滚动而漂移。
     pruned = store.market.prune_series(FULL_DATASET, int(cfg.get("retain_periods", 12)))
@@ -473,9 +484,33 @@ def _write_aggregates(store: Store, config: Config) -> int:
                 continue
             written += store.market.upsert_series(
                 AGG_DATASET, f"{code}|{scope}", pd.DataFrame(rows), AGG_FIELDS,
-                name=code, meta={"units": "weight=%, value=亿元", "scope": scope},
+                name=code,
+                meta={
+                    "units": "weight=%, value=亿元",
+                    "scope": scope,
+                    # 聚合值是可重算的派生层：带上来源与引擎版本，出问题时能判断
+                    # 是哪份明细、哪版代码算出来的，并可用 repair-fund-agg 重算。
+                    "source": dataset,
+                    "engine_version": __version__,
+                },
             )
     return written
+
+
+def rebuild_aggregates(store: Store, config: Config) -> dict[str, Any]:
+    """按当前明细重算永久聚合层；可重复执行，用于修正历史上在残缺明细上算出的值。
+
+    只覆盖当前明细里仍存在的报告期（明细裁剪过的老期数保持原值，无法再用
+    明细重算），因此不会因为重建而丢掉长期历史。
+    """
+    rows = _write_aggregates(store, config)
+    periods = store.market.available_dates(AGG_DATASET)
+    return {
+        "rows": rows,
+        "periods": len(periods),
+        "latest": periods[-1] if periods else None,
+        "hint": "聚合层已按当前明细重算；若最近一次抓取仍有失败，请先补齐明细再重跑",
+    }
 
 
 def _flush_backfill(pending: dict[str, pd.DataFrame], period: str, name_of: dict[str, str], store: Store

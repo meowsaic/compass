@@ -276,6 +276,31 @@ def build_analysis(
     if total_check > 1e-9 and abs(total_check - 1.0) > 1e-6:
         bucket_targets = {k: v / total_check for k, v in bucket_targets.items()}
 
+    # 有目标预算却没有任何启用标的：后续归一化会把这段预算静默摊到其他桶
+    # （历史上防御预算会被并入权益，摘要却仍写“防御 42%”）。这里明确阻断，
+    # 要求改配置，而不是悄悄改变配比。
+    if defensive_target > 1e-9 and "defensive" not in bucket_map:
+        # 防御桶被整个删掉时同样没有标的能承接这笔预算，会等价地并入权益。
+        raise ValueError(
+            f"配置缺少 defensive 桶，但 ERP 决定的防御预算为 {defensive_target * 100:.1f}%；"
+            "请补回 defensive 桶并至少启用一只防御标的，不能把防御预算静默并入权益。"
+        )
+    active_buckets = {str(i["bucket"]) for i in config["instruments"] if i.get("active", True)}
+    unfunded = [
+        (bid, target) for bid, target in bucket_targets.items()
+        if target > 1e-9 and bid not in active_buckets
+    ]
+    if unfunded:
+        detail = "、".join(
+            f"{bucket_map[bid]['name'] if bid in bucket_map else bid} {target * 100:.1f}%"
+            for bid, target in unfunded
+        )
+        raise ValueError(
+            f"以下桶有目标预算但没有启用任何标的：{detail}；"
+            "请在 config.json 的 instruments 中至少启用一只该桶的标的，"
+            "或把该桶的目标预算调为 0。为避免把预算静默改配到其他桶，本次不生成仓位。"
+        )
+
     # 桶内成员按配置权重固定分配；确定性只通过下面的单行业上限约束风险。
     member_targets: dict[str, dict[str, float]] = {}
     for bid in tactical_ids:
@@ -356,8 +381,11 @@ def build_analysis(
                     share = (float(i["target_weight"]) / s) if s > 0 else (1 / len(defs))
                     i["target_weight"] = round(float(i["target_weight"]) + (1 - total_instrument_w) * share, 6)
             else:
-                for i in instruments:
-                    i["target_weight"] = round(float(i["target_weight"]) / total_instrument_w, 6)
+                raise ValueError(
+                    f"标的权重合计仅 {total_instrument_w:.2%}，缺口 {(1 - total_instrument_w):.2%} 没有"
+                    "任何启用的防御标的可承接；请启用防御桶标的或调整各桶单行业上限，"
+                    "不能把缺口静默并入权益。"
+                )
         else:
             for i in instruments:
                 i["target_weight"] = round(float(i["target_weight"]) / total_instrument_w, 6)

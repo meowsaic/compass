@@ -294,6 +294,54 @@ def _repair_current_structure(conn: sqlite3.Connection) -> None:
         raise RuntimeError(f"数据库结构修复未完成：{remaining}；请从迁移备份人工恢复")
 
 
+def _expected_structure() -> dict[str, set[str]]:
+    """schema.sql 声明的全部表与列。
+
+    直接在内存库里执行 schema.sql 再读 PRAGMA，避免用正则解析 DDL（CHECK
+    子句里的逗号、复合主键、WITHOUT ROWID 都会让字符串解析出错）。
+    """
+    conn = sqlite3.connect(":memory:")
+    try:
+        for statement in _schema_statements():
+            conn.execute(statement)
+        tables = {
+            str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        return {table: _table_columns(conn, table) for table in tables if table != "sqlite_sequence"}
+    finally:
+        conn.close()
+
+
+def schema_drift_problems(conn: sqlite3.Connection) -> list[str]:
+    """实际库结构与 schema.sql 的差异（缺表/缺列）。
+
+    schema.sql 全部是 IF NOT EXISTS：新增表或列对已有库不会生效，也不会报错。
+    这里把差异显式暴露出来，由 init_db 阻断并要求补迁移，绝不静默改库。
+    """
+    expected = _expected_structure()
+    actual_tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    problems: list[str] = []
+    for table, columns in expected.items():
+        if table not in actual_tables:
+            problems.append(f"缺少表 {table}")
+            continue
+        missing = columns - _table_columns(conn, table)
+        if missing:
+            problems.append(f"{table} 缺少列 {sorted(missing)}")
+    return problems
+
+
+def _schema_drift_error(problems: list[str]) -> RuntimeError:
+    detail = "；".join(problems[:8])
+    more = f"（另 {len(problems) - 8} 项）" if len(problems) > 8 else ""
+    return RuntimeError(
+        f"数据库结构与 schema.sql 不一致：{detail}{more}。"
+        "这通常意味着 schema.sql 新增了表/列但没有对应迁移；"
+        "请先备份数据库，再新增迁移并提升 SCHEMA_VERSION 后重新执行 data migrate。"
+        "本次未修改数据库。"
+    )
+
+
 def _database_version(conn: sqlite3.Connection) -> int:
     return int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
 
@@ -343,6 +391,11 @@ def init_db(path: Path | str | None = None) -> Path | None:
         has_data = _has_core_tables(conn)
         structure_problems = _structure_problems(conn) if has_data else []
         if old_version == SCHEMA_VERSION and has_data and not structure_problems:
+            # 版本号一致不代表结构一致：schema.sql 新增的表/列对旧库不会生效。
+            # 发现漂移就直接失败并给出操作提示，不做“看起来成功”的静默补建。
+            drift = schema_drift_problems(conn)
+            if drift:
+                raise _schema_drift_error(drift)
             return None
         if old_version > 0 and old_version < SCHEMA_VERSION:
             backup_path = migration_backup(p, old_version)
@@ -389,6 +442,11 @@ def init_db(path: Path | str | None = None) -> Path | None:
             "INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version', ?)",
             (str(SCHEMA_VERSION),),
         )
+        # 迁移后自检：迁移写了自己以为的结构，也要与 schema.sql 对齐；否则回滚，
+        # 留一个结构不完整的库比直接报错更危险。
+        remaining_drift = schema_drift_problems(conn)
+        if remaining_drift:
+            raise _schema_drift_error(remaining_drift)
         conn.commit()
         return backup_path
     except Exception:

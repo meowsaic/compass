@@ -79,6 +79,107 @@ def test_sw_weekly_empty_result_raises(store, monkeypatch) -> None:
         sw.refresh_weekly(store)
 
 
+def _sw_monthly_frame(count: int) -> pd.DataFrame:
+    codes = [f"8010{i:02d}" for i in range(count)]
+    return pd.DataFrame(
+        {
+            "指数代码": codes,
+            "指数名称": [f"行业{c}" for c in codes],
+            "市盈率": [10.0] * count,
+            "市净率": [1.0] * count,
+            "股息率": [2.0] * count,
+            "收盘指数": [100.0] * count,
+        }
+    )
+
+
+def test_sw_monthly_failed_months_are_reported(store, monkeypatch) -> None:
+    """逐月 continue 不能让整个数据源记为成功。"""
+    from compass.sources import sw
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("blocked")
+
+    fake = types.SimpleNamespace(
+        index_analysis_week_month_sw=lambda symbol: pd.DataFrame({"date": ["2026-10-31", "2026-11-30"]}),
+        index_analysis_monthly_sw=boom,
+        index_analysis_daily_sw=boom,
+    )
+    monkeypatch.setitem(sys.modules, "akshare", fake)
+    with pytest.raises(RuntimeError, match="2/2 个月"):
+        sw.refresh_monthly(store, force=True)
+
+
+def test_sw_monthly_partial_industry_payload_is_failure(store, monkeypatch) -> None:
+    """月报只返回 3 个行业：既不能写入，也不能算成功。"""
+    from compass.sources import sw
+
+    fake = types.SimpleNamespace(
+        index_analysis_week_month_sw=lambda symbol: pd.DataFrame({"date": ["2026-11-30"]}),
+        index_analysis_monthly_sw=lambda symbol, date: _sw_monthly_frame(3),
+        index_analysis_daily_sw=lambda symbol, start_date, end_date: pd.DataFrame(),
+    )
+    monkeypatch.setitem(sys.modules, "akshare", fake)
+    with pytest.raises(RuntimeError, match="1/1 个月"):
+        sw.refresh_monthly(store, force=True)
+    assert store.market.load_series("sw_monthly").empty
+
+
+def test_sw_monthly_full_payload_is_written(store, monkeypatch) -> None:
+    from compass.sources import sw
+
+    fake = types.SimpleNamespace(
+        index_analysis_week_month_sw=lambda symbol: pd.DataFrame({"date": ["2026-11-30"]}),
+        index_analysis_monthly_sw=lambda symbol, date: _sw_monthly_frame(12),
+        index_analysis_daily_sw=lambda symbol, start_date, end_date: pd.DataFrame(),
+    )
+    monkeypatch.setitem(sys.modules, "akshare", fake)
+    written = sw.refresh_monthly(store, force=True)
+    assert written == 12 * 4  # 12 个行业 × close/pe/pb/dy
+    assert store.market.latest_date("sw_monthly") == "2026-11-30"
+
+
+class _FakeResponse:
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
+        self.encoding = None
+        self.apparent_encoding = "utf-8"
+
+    def json(self) -> dict:
+        return self._payload
+
+
+def test_csindex_missing_pe_column_raises(store, monkeypatch) -> None:
+    """中证接口缺 peg 列时不能静默写入 0 行 PE。"""
+    from compass.sources import csindex
+
+    payload = {"data": [{"tradeDate": "20260105", "close": 4000.0}]}
+    monkeypatch.setattr(csindex, "http_get", lambda *args, **kwargs: _FakeResponse(payload))
+    with pytest.raises(RuntimeError, match="peg"):
+        csindex.refresh_history(store, "000300")
+    assert store.market.load_series("cs_index").empty
+
+
+def test_csindex_long_missing_pe_column_raises(store, monkeypatch) -> None:
+    from compass.sources import long_history
+
+    payload = {"data": [{"tradeDate": "20260105", "close": 4000.0}]}
+    monkeypatch.setattr(long_history, "http_get", lambda *args, **kwargs: _FakeResponse(payload))
+    with pytest.raises(RuntimeError, match="peg"):
+        long_history.refresh_cs_long(store, "000300")
+    assert store.market.load_series("cs_index_long").empty
+
+
+def test_csindex_with_pe_column_is_written(store, monkeypatch) -> None:
+    from compass.sources import csindex
+
+    payload = {"data": [{"tradeDate": "20260105", "close": 4000.0, "peg": 12.0}]}
+    monkeypatch.setattr(csindex, "http_get", lambda *args, **kwargs: _FakeResponse(payload))
+    assert csindex.refresh_history(store, "000300") == 2
+    frame = store.market.load_frame("cs_index", ref="000300")
+    assert float(frame["pe"].iloc[-1]) == pytest.approx(12.0)
+
+
 def _stub_core_sources(monkeypatch, refresh_mod) -> None:
     for name in ("refresh_monthly", "refresh_weekly", "refresh_daily"):
         monkeypatch.setattr(refresh_mod.sw, name, lambda *a, **k: 0)
@@ -119,6 +220,22 @@ def test_refresh_core_marks_failed_source_and_quality_alerts(store, monkeypatch)
         issue["dataset"] == "treasury" and issue["code"] == "latest_fetch_failed"
         for issue in quality["issues"]
     )
+
+
+def test_refresh_core_marks_sw_monthly_failed_when_months_missing(store, monkeypatch) -> None:
+    """申万月度部分月份失败必须让整源记为 failed，不能因为写入了其他月份就算 ok。"""
+    from compass.sources import refresh as refresh_mod
+
+    config = load_config()
+    _stub_core_sources(monkeypatch, refresh_mod)
+
+    def sw_fails(*args, **kwargs):
+        raise RuntimeError("[申万月度] 2/6 个月无可用数据")
+
+    monkeypatch.setattr(refresh_mod.sw, "refresh_monthly", sw_fails)
+    report = refresh_mod.refresh_core(store, config)
+    assert report["sw_monthly"].startswith("failed")
+    assert store.market.latest_fetch_status()["sw_monthly"]["status"] == "failed"
 
 
 # ---------------------------------------------------------------------------
@@ -335,6 +452,55 @@ def test_build_raw_accepts_fresh_inputs(store) -> None:
     raw = build_raw(store, load_config())
     assert raw["treasury"]["date"] == recent
     assert "000300" in raw["cs_hist"]
+
+
+def test_build_raw_blocks_when_cs_pe_missing(store) -> None:
+    """中证 PE 全缺时不能用乐咕静态 PE 顶替出结论。"""
+    from compass.services.update import build_raw
+
+    today = pd.Timestamp.now().normalize()
+    recent = (today - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    store.market.upsert_series(
+        "sw_monthly", "801050",
+        pd.DataFrame({"date": [recent], "close": [100.0], "pe": [20.0], "pb": [2.0], "dy": [1.0]}),
+        ["close", "pe", "pb", "dy"],
+    )
+    store.market.upsert_series("treasury", "", pd.DataFrame({"date": [recent], "cn10y": [2.0]}), ["cn10y"])
+    store.market.upsert_series(
+        "legulegu_pe", "000300", pd.DataFrame({"date": [recent], "static_pe": [12.0]}), ["static_pe"]
+    )
+    store.market.upsert_series(
+        "cs_index", "000300", pd.DataFrame({"date": [recent], "close": [4000.0]}), ["close"]
+    )
+    with pytest.raises(ValueError, match="PE 全部缺失"):
+        build_raw(store, load_config())
+
+
+def test_build_raw_sees_stale_cs_pe_instead_of_fresh_legulegu_fallback(store) -> None:
+    """2011-06 之后中证 PE 缺失就是缺失：乐咕的新日期不能掩盖时效缺口。"""
+    from compass.services.update import build_raw
+
+    today = pd.Timestamp.now().normalize()
+    recent = (today - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    stale = (today - pd.Timedelta(days=120)).strftime("%Y-%m-%d")
+    store.market.upsert_series(
+        "sw_monthly", "801050",
+        pd.DataFrame({"date": [recent], "close": [100.0], "pe": [20.0], "pb": [2.0], "dy": [1.0]}),
+        ["close", "pe", "pb", "dy"],
+    )
+    store.market.upsert_series("treasury", "", pd.DataFrame({"date": [recent], "cn10y": [2.0]}), ["cn10y"])
+    # 乐咕每天都有“新鲜”的静态 PE。
+    store.market.upsert_series(
+        "legulegu_pe", "000300", pd.DataFrame({"date": [recent], "static_pe": [12.0]}), ["static_pe"]
+    )
+    # 中证只在很久以前有过 PE，尾部只剩价格。
+    store.market.upsert_series(
+        "cs_index", "000300",
+        pd.DataFrame({"date": ["2012-01-04", stale], "close": [2500.0, 4000.0], "pe": [14.0, None]}),
+        ["close", "pe"],
+    )
+    with pytest.raises(ValueError, match="沪深300 PE"):
+        build_raw(store, load_config())
 
 
 def _quality_payload(*, blocked: bool) -> dict:

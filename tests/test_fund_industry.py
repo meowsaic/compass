@@ -442,6 +442,103 @@ def test_refresh_all_empty_pages_is_failure(store, monkeypatch) -> None:
     assert fi.refresh(store, config)["counts"]["target"] == 1
 
 
+def _catalog(store, codes: list[str]) -> None:
+    store.market.upsert_fund_catalog(
+        [{"code": code, "name": f"基金{code}", "type": "股票型", "base": f"基金{code}"} for code in codes]
+    )
+    store.market.upsert_stock_industry(
+        [{"stock": "600519", "name": "茅台", "industry": "801120", "industry_name": "食品饮料"}]
+    )
+
+
+def _full_section(period: str = "2026-06-30", pct: float = 5.0) -> list[dict]:
+    return [{"period": period, "scope": "full", "holdings": [{"code": "600519", "name": "茅台", "pct": pct}]}]
+
+
+def test_refresh_refills_latest_period_when_no_new_disclosure(store, monkeypatch) -> None:
+    """没有新报告期时，缺最新一期的基金仍要重试，而不是只补“完全没记录”的基金。"""
+    config = load_config()
+    _catalog(store, ["000001", "000002"])
+    store.market.upsert_series(
+        "fund_holdings_full", "000001",
+        pd.DataFrame([
+            {"date": "2025-12-31", "801120": 4.0},
+            {"date": "2026-06-30", "801120": 5.0},
+        ]),
+        ["801120"],
+    )
+    store.market.upsert_series(
+        "fund_holdings_full", "000002",
+        pd.DataFrame([{"date": "2025-12-31", "801120": 4.0}]),
+        ["801120"],
+    )
+    calls: list[str] = []
+
+    def fake_fetch(code, year, month, rate):
+        calls.append(code)
+        return _full_section()
+
+    monkeypatch.setattr(fi, "_fetch_sections", fake_fetch)
+    # 探测到的最新报告期与库内一致：没有新期，但仍应以该期为缺口基准。
+    monkeypatch.setattr(fi, "_probe_param", lambda codes, rate: ((2026, 6), "2026-06-30"))
+
+    out = fi.refresh(store, config)
+    assert calls == ["000002"]
+    assert out["counts"]["pending"] == 1
+    assert out["counts"]["refill_target"] == "2026-06-30"
+    assert store.market.latest_dates("fund_holdings_full")["000002"] == "2026-06-30"
+
+
+def test_refresh_does_not_aggregate_when_any_fetch_failed(store, monkeypatch) -> None:
+    """明细有缺口时不得重算永久聚合层，否则历史分位被永久污染。"""
+    config = load_config()
+    _catalog(store, ["000001", "000002"])
+    store.market.upsert_series(
+        "fund_positions", "000001",
+        pd.DataFrame([{"date": "2026-06-30", "stock_pct": 88.0, "nav_yi": 100.0}]),
+        ["stock_pct", "nav_yi"],
+    )
+    tried: list[str] = []
+
+    def partly_failing(code, year, month, rate):
+        tried.append(code)
+        if code == "000002":
+            raise RuntimeError("HTTP 514")
+        return _full_section()
+
+    monkeypatch.setattr(fi, "_fetch_sections", partly_failing)
+    monkeypatch.setattr(fi, "_probe_param", lambda codes, rate: ((2026, 6), "2026-06-30"))
+
+    out = fi.refresh(store, config)
+    assert out["counts"]["failed_count"] == 1
+    assert out["counts"]["aggregate_skipped"] == 1
+    assert store.market.load_series(fi.AGG_DATASET).empty
+
+    # 补齐失败基金后再跑：无失败才写聚合层。
+    monkeypatch.setattr(fi, "_fetch_sections", lambda code, year, month, rate: _full_section())
+    fi.refresh(store, config)
+    assert not store.market.load_series(fi.AGG_DATASET).empty
+
+
+def test_rebuild_aggregates_recomputes_polluted_history(store) -> None:
+    """聚合层可重算：历史污染值能被当前明细覆盖回来。"""
+    _seed(store)
+    store.market.upsert_series(
+        fi.AGG_DATASET, "801120|full",
+        pd.DataFrame([{"date": "2026-06-30", "weight_pct": 99.0, "value_yi": 999.0, "fund_count": 1, "nav_yi": 400.0}]),
+        fi.AGG_FIELDS,
+    )
+    result = fi.rebuild_aggregates(store, load_config())
+    assert result["rows"] > 0
+    long = store.market.load_series(fi.AGG_DATASET)
+    row = long[
+        (long["ref"] == "801120|full")
+        & (long["date"] == pd.Timestamp("2026-06-30"))
+        & (long["field"] == "weight_pct")
+    ]
+    assert float(row["value"].iloc[0]) == pytest.approx(9.5)
+
+
 def test_parse_scale_keeps_quarter_ends_only() -> None:
     # 规模变动页第一行可能是成立日（如 2001-12-18），不是报告期，必须剔除。
     html = (

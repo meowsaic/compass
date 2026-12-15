@@ -9,6 +9,9 @@ from compass.logging import log
 from compass.storage.repositories import Store
 
 SW_COLUMNS = ["date", "code", "name", "close", "pe", "pb", "dy"]
+# 申万一级行业共 31 个；补月报/月报本身低于该下限说明接口字段或分页异常，
+# 不能把残缺月份当成“该月只有这些行业”写入。
+MIN_INDUSTRIES = 10
 
 
 def _normalize(df: pd.DataFrame) -> pd.DataFrame:
@@ -44,25 +47,28 @@ def _month_from_daily(ds: str) -> pd.DataFrame:
     daily = fetch_daily(start, end)
     daily = daily[(daily["date"] >= pd.Timestamp(ds).to_period("M").start_time) & (daily["date"] <= pd.Timestamp(ds))]
     snapshot = daily.sort_values(["date", "code"]).groupby("code", as_index=False).tail(1).copy()
-    if snapshot["code"].nunique() < 10:
+    if snapshot["code"].nunique() < MIN_INDUSTRIES:
         raise RuntimeError(f"[申万日度补月报] {ds} 仅 {snapshot['code'].nunique()} 个行业")
     snapshot["date"] = ds
     return snapshot[SW_COLUMNS]
 
 
 def refresh_monthly(store: Store, *, force: bool = False, months: int = 6) -> int:
-    """增量刷新最近 N 个月；月报失败时用日度月末值。"""
+    """增量刷新最近 N 个月；月报失败时用日度月末值，仍失败则整源报错。"""
     import akshare as ak
 
     latest = store.market.latest_date("sw_monthly")
     dates_df = ak.index_analysis_week_month_sw(symbol="month")
     all_dates = pd.to_datetime(dates_df["date"]).sort_values()
+    if all_dates.empty:
+        raise RuntimeError("[申万月度] 报告期日历为空，无法判断需要补哪些月份")
     if not force and latest:
         cutoff = pd.Timestamp(latest) - pd.offsets.MonthBegin(months)
         use_dates = [d for d in all_dates if d >= cutoff]
     else:
         use_dates = list(all_dates[-max(months, 12):])
     total = 0
+    failed: list[str] = []
     for d in use_dates:
         ds = d.strftime("%Y-%m-%d")
         try:
@@ -70,12 +76,15 @@ def refresh_monthly(store: Store, *, force: bool = False, months: int = 6) -> in
             if df is None or df.empty:
                 raise RuntimeError("月报接口返回空")
             frame = _normalize(df.assign(date=ds))
+            if frame["code"].nunique() < MIN_INDUSTRIES:
+                raise RuntimeError(f"仅 {frame['code'].nunique()} 个行业")
         except Exception as exc:  # noqa: BLE001
             try:
                 frame = _month_from_daily(ds)
                 log(f"[申万] {ds} 月报不可用，用日度月末值补齐")
             except Exception as daily_exc:  # noqa: BLE001
                 log(f"[申万] {ds} 失败：{type(exc).__name__} / {type(daily_exc).__name__}")
+                failed.append(ds)
                 continue
         for code, sub in frame.groupby("code"):
             total += store.market.upsert_series(
@@ -84,6 +93,14 @@ def refresh_monthly(store: Store, *, force: bool = False, months: int = 6) -> in
         time.sleep(0.05)
     if total:
         store.market.register_dataset("sw_monthly", "申万一级行业月度估值", "input", provider="申万宏源", frequency="monthly")
+    if failed:
+        # 逐月 continue 不能变成“整源成功”：否则刷新报告或许可链只看 total>0。
+        raise RuntimeError(
+            f"[申万月度] {len(failed)}/{len(use_dates)} 个月无可用数据（月报与日度补月报均失败）："
+            f"{', '.join(failed[:6])}{' 等' if len(failed) > 6 else ''}；已写入 {total} 行"
+        )
+    if use_dates and total == 0:
+        raise RuntimeError(f"[申万月度] {len(use_dates)} 个待补月份均未返回可用数据")
     return total
 
 

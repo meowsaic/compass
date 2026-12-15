@@ -87,6 +87,69 @@ def test_unknown_newer_schema_is_rejected(store: Store) -> None:
         db.init_db(store.path)
 
 
+def _tables(path) -> set[str]:
+    conn = sqlite3.connect(path)
+    try:
+        return {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        conn.close()
+
+
+def test_schema_drift_missing_table_fails_and_does_not_touch_database(tmp_path) -> None:
+    """schema.sql 有表、库里没有：v8 戳记相同也必须在改动数据库前明确失败。"""
+    path = tmp_path / "drift-table.db"
+    Store(path).init()
+    with db.transaction(path) as conn:
+        conn.execute("DROP TABLE etf_catalog")
+    with pytest.raises(RuntimeError, match="etf_catalog") as excinfo:
+        db.init_db(path)
+    assert "schema.sql" in str(excinfo.value)
+    # 报错而不是静默补建：库内结构保持原样，由用户决定补迁移。
+    assert "etf_catalog" not in _tables(path)
+
+
+def test_schema_drift_missing_column_fails_and_does_not_touch_database(tmp_path) -> None:
+    path = tmp_path / "drift-column.db"
+    Store(path).init()
+    with db.transaction(path) as conn:
+        conn.execute("ALTER TABLE quotes DROP COLUMN pb")
+    with pytest.raises(RuntimeError, match="quotes"):
+        db.init_db(path)
+    conn = sqlite3.connect(path)
+    try:
+        columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(quotes)")}
+    finally:
+        conn.close()
+    assert "pb" not in columns
+
+
+def test_schema_drift_new_schema_table_is_reported(tmp_path, monkeypatch) -> None:
+    """schema.sql 新增表但没提升 SCHEMA_VERSION：旧库必须报错，而不是当作已是最新。"""
+    path = tmp_path / "drift-new-schema.db"
+    Store(path).init()
+    schema = db.SCHEMA_FILE.read_text(encoding="utf-8")
+    schema += "\nCREATE TABLE IF NOT EXISTS future_feature (\n  id INTEGER PRIMARY KEY,\n  note TEXT NOT NULL DEFAULT ''\n);\n"
+    custom = tmp_path / "schema-future.sql"
+    custom.write_text(schema, encoding="utf-8")
+    monkeypatch.setattr(db, "SCHEMA_FILE", custom)
+    with pytest.raises(RuntimeError, match="future_feature"):
+        db.init_db(path)
+    assert "future_feature" not in _tables(path)
+
+
+def test_v5_stamp_without_new_tables_still_migrates_forward(tmp_path) -> None:
+    """漂移阻断不能误伤正常前向迁移：低版本库照常备份并补齐 v6-v8 的表。"""
+    path = tmp_path / "v5-forward.db"
+    Store(path).init()
+    with db.transaction(path) as conn:
+        for table in ("etf_catalog", "fund_catalog", "stock_industry"):
+            conn.execute(f"DROP TABLE {table}")
+        conn.execute("PRAGMA user_version=5")
+    backup_path = db.init_db(path)
+    assert backup_path is not None and backup_path.exists()
+    assert {"etf_catalog", "fund_catalog", "stock_industry"} <= _tables(path)
+
+
 def test_failed_migration_rolls_back_and_preserves_data(tmp_path, monkeypatch) -> None:
     path = tmp_path / "v3-fail.db"
     store = Store(path)

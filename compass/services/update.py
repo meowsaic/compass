@@ -65,10 +65,21 @@ def build_raw(store: Store, config: Config) -> dict[str, Any]:
     cs300 = cs_hist.get("000300")
     if cs300 is not None and not cs300.empty:
         pe_col = "pe_erp" if "pe_erp" in cs300.columns else "pe"
+        if pe_col not in cs300.columns:
+            raise ValueError(
+                "沪深300 历史缺少 PE 列（cs_index/cs_index_long 只有价格），无法计算 ERP；"
+                "请先运行 python -m compass data refresh-long 补齐 PE 后再更新"
+            )
         valid_pe = cs300.dropna(subset=[pe_col])
-        if not valid_pe.empty:
-            pe_date = str(pd.Timestamp(valid_pe["date"].max()).date())
-            assert_input_fresh("沪深300 PE", pe_date, decision_day, MAX_PE_INPUT_STALE_DAYS)
+        if valid_pe.empty:
+            # 中证 PE 缺失时不得回退乐咕静态 PE，也不能跳过时效校验：
+            # 没有有效 PE 就等于没有 ERP，宁可不产出结论。
+            raise ValueError(
+                "沪深300 PE 全部缺失（pe_erp/pe 均无有效值），无法计算 ERP；"
+                "请检查 cs_index / cs_index_long 抓取或 data repair-* 后再更新"
+            )
+        pe_date = str(pd.Timestamp(valid_pe["date"].max()).date())
+        assert_input_fresh("沪深300 PE", pe_date, decision_day, MAX_PE_INPUT_STALE_DAYS)
     treasury = {"value": float(tr.iloc[-1]["cn10y"]), "date": tr_date}
 
     quotes = {k: q.to_dict() for k, q in store.portfolio.quotes().items()}

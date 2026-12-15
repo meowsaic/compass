@@ -155,3 +155,24 @@ def test_all_tactical_buckets_missing_raises_actionable_error() -> None:
         validate_config(config)
     with pytest.raises(ValueError, match="缺少全部战术桶"):
         build_analysis(_raw(), config, write=False)
+
+
+def test_defensive_budget_without_active_instrument_blocks_instead_of_merging_into_equity() -> None:
+    """防御桶有目标预算但没有启用标的时必须报错，不能静默把预算并入权益。"""
+    config = _base_config()
+    for ins in config["instruments"]:
+        if ins["bucket"] == "defensive":
+            ins["active"] = False
+    with pytest.raises(ValueError, match="没有启用任何标的") as excinfo:
+        build_analysis(_raw(), config, write=False)
+    message = str(excinfo.value)
+    # 47.8% 就是原实现里被静默摊进权益的防御预算。
+    assert "47.8%" in message
+    assert "启用" in message
+
+
+def test_missing_defensive_bucket_blocks_instead_of_merging_into_equity() -> None:
+    config = _without_buckets(_base_config(), "defensive")
+    with pytest.raises(ValueError, match="缺少 defensive 桶") as excinfo:
+        build_analysis(_raw(), config, write=False)
+    assert "47.8%" in str(excinfo.value)

@@ -480,6 +480,12 @@ def cmd_data(args: argparse.Namespace) -> None:
         result = db_module.rebuild_series_meta(store.path)
         _print_json(result) if _json_output(args) else print(json.dumps(result, ensure_ascii=False, indent=2))
         return
+    if action == "repair-fund-agg":
+        from compass.sources.fund_industry import rebuild_aggregates
+
+        result = rebuild_aggregates(store, _config(args))
+        _print_json(result) if _json_output(args) else print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
     if action == "backup":
         path = export_mod.backup(store, Path(args.dest) if args.dest else None)
         print(f"备份已生成：{path}")
@@ -624,6 +630,9 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--json", action="store_true")
     q.set_defaults(func=cmd_data)
     q = dsub.add_parser("repair-meta", help="重建可派生的 series_meta 统计")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_data)
+    q = dsub.add_parser("repair-fund-agg", help="按当前持仓明细重算基金行业配置聚合层")
     q.add_argument("--json", action="store_true")
     q.set_defaults(func=cmd_data)
     q = dsub.add_parser("backup")

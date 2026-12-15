@@ -51,9 +51,10 @@ def build_weekly_returns(store: Store, dates: pd.DatetimeIndex, cs_codes: list[s
 
     close = store.market.load_wide("sw_weekly", "close")
     if not close.empty:
-        # 周报偶发缺少单个行业或股息率：只对已上市后的内部缺口沿用上周值，
-        # 上市前保持 NaN，避免把“尚未存在”伪装成 0 收益。
-        close = close.reindex(dates).ffill()
+        # 与月频口径一致：某周缺报时该周收益是“未知”，不是 0。ffill 价格会把
+        # 缺失周伪装成价格不变（0 收益），系统性低估回撤；这里保留 NaN，由
+        # 实际持仓检查阻断。股息率变化缓慢，仍沿用最近一次观测，不影响价格缺口判定。
+        close = close.reindex(dates)
         dy = store.market.load_wide("sw_weekly", "dy").reindex(dates).ffill()
         sw_ret = close.pct_change(fill_method=None) + dy.shift(1) / 100.0 / PERIODS_PER_YEAR
         for code in sw_ret.columns:
