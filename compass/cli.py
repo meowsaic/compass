@@ -172,6 +172,14 @@ def cmd_research(args: argparse.Namespace) -> None:
 
         payload = run_bucket_research(config, panels)
         log(f"[研究] 已写入 文档/研究/bucket_research.md（{len(payload['variants'])} 个变体）")
+    elif what == "odds":
+        from compass.research.odds import run_odds_research
+
+        payload = run_odds_research(config.raw, panels, store)
+        log(
+            "[研究] 已写入 文档/研究/odds_research.md"
+            f"（覆盖原文 5 维中的 {payload['coverage_latest']:.0%}）"
+        )
     else:
         from compass.research.bvc import run_bvc_research
 
@@ -649,7 +657,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_baseline_compare)
 
     p = sub.add_parser("research", help="受控研究实验（不修改正式配置）")
-    p.add_argument("--what", choices=["bvc", "erp", "buckets"], default="bvc")
+    p.add_argument("--what", choices=["bvc", "erp", "buckets", "odds"], default="bvc")
     p.set_defaults(func=cmd_research)
 
     p = sub.add_parser("snapshot", help="导出静态 Web 只读 JSON 快照")
