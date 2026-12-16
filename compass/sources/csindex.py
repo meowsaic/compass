@@ -49,10 +49,15 @@ def _reuse_long_history(store: Store, code: str, start: str) -> pd.DataFrame | N
     latest = pd.Timestamp(frame.index.max())
     if latest < pd.Timestamp.now().normalize() - pd.Timedelta(days=CSINDEX_REUSE_MAX_AGE_DAYS):
         return None
-    out = frame.reset_index()[["date", "close"]].copy()
+    reset = frame.reset_index()
+    out = reset[["date", "close"]].copy()
     out["date"] = pd.to_datetime(out["date"], errors="coerce")
-    out["pe"] = pd.to_numeric(frame["pe"], errors="coerce") if "pe" in frame.columns else float("nan")
-    out["amount"] = pd.to_numeric(frame["amount"], errors="coerce") if "amount" in frame.columns else float("nan")
+    # 必须从 reset_index 后的同索引对象取值；直接用原 frame（日期索引）赋值会因
+    # 索引不对齐整列变成 NaN。
+    out["pe"] = pd.to_numeric(reset["pe"], errors="coerce") if "pe" in reset.columns else float("nan")
+    out["amount"] = (
+        pd.to_numeric(reset["amount"], errors="coerce") if "amount" in reset.columns else float("nan")
+    )
     return out.dropna(subset=["date"]).sort_values("date")
 
 

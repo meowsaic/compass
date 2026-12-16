@@ -217,6 +217,117 @@ def test_csindex_with_pe_column_is_written(store, monkeypatch) -> None:
     assert float(frame["pe"].iloc[-1]) == pytest.approx(12.0)
 
 
+def test_csindex_reuse_long_history_keeps_pe_and_amount(store, monkeypatch) -> None:
+    """复用 cs_index_long 时 pe/amount 必须随新索引正确对齐，不能整列变 NaN。"""
+    from compass.sources import csindex
+
+    day = pd.Timestamp.now().normalize().strftime("%Y-%m-%d")
+    store.market.upsert_series(
+        "cs_index_long", "000300",
+        pd.DataFrame({"date": [day], "close": [4001.0], "pe": [11.5], "amount": [23.4]}),
+        ["close", "pe", "amount"],
+    )
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("已复用 cs_index_long，不应再请求官网")
+
+    monkeypatch.setattr(csindex, "http_get", no_network)
+    csindex.refresh_history(store, "000300")
+    frame = store.market.load_frame("cs_index", ref="000300")
+    assert float(frame["close"].iloc[-1]) == pytest.approx(4001.0)
+    assert float(frame["pe"].iloc[-1]) == pytest.approx(11.5)
+    assert float(frame["amount"].iloc[-1]) == pytest.approx(23.4)
+
+
+def test_csindex_reuse_matches_direct_path(store, tmp_path, monkeypatch) -> None:
+    """复用分支与官网直取路径写入的 close/pe/amount 必须一致。"""
+    from compass.sources import csindex
+    from compass.storage.repositories import Store
+
+    days = [
+        (pd.Timestamp.now().normalize() - pd.Timedelta(days=offset)).strftime("%Y%m%d")
+        for offset in (2, 1, 0)
+    ]
+    payload = {
+        "data": [
+            {"tradeDate": d, "close": 4000.0 + i, "peg": 12.0 + i, "tradingValue": 20.0 + i}
+            for i, d in enumerate(days)
+        ]
+    }
+    monkeypatch.setattr(csindex, "http_get", lambda *a, **k: _FakeResponse(payload))
+    csindex.refresh_history(store, "000300")
+    direct = store.market.load_frame("cs_index", ref="000300").sort_index()
+
+    reuse_store = Store(tmp_path / "reuse.db")
+    reuse_store.init()
+    long_df = pd.DataFrame(
+        {
+            "date": pd.to_datetime(days),
+            "close": [4000.0 + i for i in range(3)],
+            "pe": [12.0 + i for i in range(3)],
+            "amount": [20.0 + i for i in range(3)],
+        }
+    )
+    reuse_store.market.upsert_series(
+        "cs_index_long", "000300", long_df, ["close", "pe", "amount"]
+    )
+    monkeypatch.setattr(
+        csindex, "http_get", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应直取"))
+    )
+    csindex.refresh_history(reuse_store, "000300")
+    reused = reuse_store.market.load_frame("cs_index", ref="000300").sort_index()
+
+    assert set(reused.columns) == set(direct.columns)
+    pd.testing.assert_frame_equal(
+        reused[["close", "pe", "amount"]], direct[["close", "pe", "amount"]]
+    )
+
+
+def test_csindex_reuse_tolerates_missing_pe(store, monkeypatch) -> None:
+    """cs_index_long 没有可用 pe 时复用仍应写入 close/amount，不报错。"""
+    from compass.sources import csindex
+    from compass.storage import db
+
+    day = pd.Timestamp.now().normalize().strftime("%Y-%m-%d")
+    store.market.upsert_series(
+        "cs_index_long", "930955",
+        pd.DataFrame({"date": [day], "close": [1200.0], "amount": [5.0]}),
+        ["close", "amount"],
+    )
+    monkeypatch.setattr(
+        csindex, "http_get", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应直取"))
+    )
+    csindex.refresh_history(store, "930955")
+    frame = store.market.load_frame("cs_index", ref="930955")
+    assert float(frame["close"].iloc[-1]) == pytest.approx(1200.0)
+    assert float(frame["amount"].iloc[-1]) == pytest.approx(5.0)
+    assert "pe" not in frame.columns or frame["pe"].isna().all()
+    assert db.verify_database(store.path)["ok"] is True
+
+
+def test_csindex_reuse_long_history_coerces_blank_pe() -> None:
+    """pe 列存在但全为空值时，复用分支按 NaN 处理而不抛错。"""
+    from compass.sources import csindex
+
+    day = pd.Timestamp.now().normalize()
+
+    class FakeMarket:
+        def load_frame(self, dataset, ref="", start=None, **kwargs):
+            return pd.DataFrame(
+                {"close": [4000.0], "pe": [None], "amount": [""]},
+                index=pd.DatetimeIndex([day], name="date"),
+            )
+
+    class FakeStore:
+        market = FakeMarket()
+
+    out = csindex._reuse_long_history(FakeStore(), "000300", "20140101")
+    assert out is not None
+    assert out["close"].tolist() == [4000.0]
+    assert out["pe"].isna().all()
+    assert out["amount"].isna().all()
+
+
 def test_csindex_missing_pe_is_allowed_for_non_erp_code(store, monkeypatch) -> None:
     """非 ERP 指数不返回 peg：只写收盘价并记录 PE 不可用，不能永久 failed。"""
     from compass.sources import csindex
