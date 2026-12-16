@@ -95,6 +95,167 @@ def test_invalid_range_is_structured_422(client) -> None:
     assert response.json()["error"]["code"] == "validation_error"
 
 
+def _seed_quality_inputs(store) -> None:
+    """按真实“今天”构造完整决策/分析输入，仅留 gold 缺失用于契约测试。"""
+    import pandas as pd
+
+    from compass.config import load_config
+    from compass.domain.types import Quote
+
+    today = pd.Timestamp.now().normalize()
+    yesterday = today - pd.Timedelta(days=1)
+    month_end = (today.replace(day=1) - pd.Timedelta(days=1)).normalize()
+    months = pd.date_range(end=month_end, periods=48, freq="ME")
+    lg = pd.DataFrame({
+        "date": months, "broken_net_ratio": 1.0, "dy": 2.0, "pe_ttm_median": 15.0,
+    })
+    store.market.upsert_series(
+        "lg_valuation", "all_a", lg, ["broken_net_ratio", "dy", "pe_ttm_median"]
+    )
+    store.market.upsert_series(
+        "market_monthly", "",
+        pd.DataFrame({"date": months, "turnover_mcap": 0.2}), ["turnover_mcap"],
+    )
+    store.market.upsert_series(
+        "fund_issuance", "",
+        pd.DataFrame({"date": months, "shares_equity": 100.0}), ["shares_equity"],
+    )
+    store.market.upsert_series(
+        "margin", "",
+        pd.DataFrame({
+            "date": months, "margin_balance": 15000.0, "avg_guarantee_ratio": 260.0,
+        }),
+        ["margin_balance", "avg_guarantee_ratio"],
+    )
+    store.market.upsert_series(
+        "cs_index_long", "000300",
+        pd.DataFrame({"date": months, "pe": 12.0, "close": 4000.0}), ["pe", "close"],
+    )
+    y10_dates = months.append(pd.DatetimeIndex([yesterday]))
+    store.market.upsert_series(
+        "treasury_long", "",
+        pd.DataFrame({"date": y10_dates, "cn10y": 2.5}), ["cn10y"],
+    )
+    daily = pd.bdate_range(end=yesterday, periods=300)
+    store.market.upsert_series(
+        "cs_index_long", "000985",
+        pd.DataFrame({"date": daily, "close": 3800.0}), ["close"],
+    )
+
+    cfg = load_config().raw
+    cs_refs = sorted({
+        str(m.get("ref", "")).split(":", 1)[1]
+        for b in cfg.get("buckets", [])
+        for m in b.get("members", [])
+        if m.get("active", True) and str(m.get("ref", "")).startswith("cs:")
+    })
+    sw_refs = sorted({
+        str(m.get("ref", "")).split(":", 1)[1]
+        for b in cfg.get("buckets", [])
+        for m in b.get("members", [])
+        if m.get("active", True) and str(m.get("ref", "")).startswith("sw:")
+    })
+    for code in cs_refs:
+        store.market.upsert_series(
+            "cs_index", code,
+            pd.DataFrame({"date": [yesterday], "close": [4000.0], "pe": [12.0]}),
+            ["close", "pe"],
+        )
+    for code in sw_refs:
+        store.market.upsert_series(
+            "sw_monthly", code,
+            pd.DataFrame({
+                "date": [yesterday], "close": [100.0], "pe": [10.0],
+                "pb": [1.0], "dy": [2.0],
+            }),
+            ["close", "pe", "pb", "dy"],
+        )
+    store.market.upsert_series(
+        "treasury", "",
+        pd.DataFrame({"date": [yesterday], "cn10y": [2.5]}), ["cn10y"],
+    )
+    store.market.upsert_series(
+        "legulegu_pe", "000300",
+        pd.DataFrame({"date": [yesterday], "static_pe": [12.0]}), ["static_pe"],
+    )
+    updated = yesterday.strftime("%Y%m%d150000")
+    store.portfolio.save_quotes([
+        Quote(
+            key=f"sh{code}", code=code, market="sh", name=code,
+            price=1.0, updated_at=updated,
+        )
+        for code in ("510300", "563360", "510500", "512100", "513500", "513100", "518880")
+    ])
+
+
+def _positive_gold_policy() -> dict:
+    from compass.domain.decision.policy import load_decision_policy
+
+    policy = load_decision_policy()
+    policy["core"]["gold_commodity"]["target_weight"] = 0.05
+    return policy
+
+
+def test_api_data_and_overview_decision_gold_blocker_contract(store, tmp_path, monkeypatch) -> None:
+    import json
+
+    from compass.config import load_config, save_config
+    from compass.paths import CONFIG
+    from compass.services import data_quality
+
+    _seed_quality_inputs(store)
+    policy = _positive_gold_policy()
+    monkeypatch.setattr(data_quality, "_decision_policy", lambda policy=None: _positive_policy_copy())
+    raw = json.loads(CONFIG.read_text(encoding="utf-8"))
+    config_path = tmp_path / "config.json"
+    save_config(raw, config_path)
+    context = AppContext(store, load_config(config_path))
+    with TestClient(create_app(context)) as c:
+        data = c.get("/api/data").json()
+        assert data["analysis_ready"] is True
+        assert data["decision_ready"] is False
+        assert data["blocking_issue_count"] == 1
+        assert data["decision_blocker_count"] == 1
+        assert data["decision_issues"]
+        reasons = [i for i in data["issues"] if i.get("consumer") == "decision" and i["severity"] == "error"]
+        assert len(reasons) == 1
+        assert reasons[0]["code"] == "gold_missing"
+        assert reasons[0]["dataset"] == "gold"
+        assert "gold 缺失，禁止回测/建议" in reasons[0]["message"]
+        assert data["decision_ready"] is False
+
+        overview_quality = c.get("/api/overview").json()["quality"]
+        assert overview_quality["analysis_ready"] is True
+        assert overview_quality["decision_ready"] is False
+        assert overview_quality["blocking_issue_count"] == 1
+        assert overview_quality["decision_blocker_count"] == 1
+        assert any(
+            i["code"] == "gold_missing" and i["severity"] == "error"
+            for i in overview_quality["issues"]
+        )
+
+        # 静态快照与实时 API 的 quality 字段保持同一契约。
+        from compass.services.snapshot import QUALITY_KEYS, export_snapshot
+
+        snapshot_dir = tmp_path / "snapshot"
+        export_snapshot(snapshot_dir, db_path=store.path, config_path=config_path)
+        snap_quality = json.loads((snapshot_dir / "overview.json").read_text(encoding="utf-8"))["quality"]
+        for key in (
+            "analysis_ready", "decision_ready", "decision_blocker_count",
+            "decision_warning_count", "blockers", "warnings", "decision_issues",
+        ):
+            assert key in QUALITY_KEYS
+            assert key in snap_quality
+        assert snap_quality["decision_ready"] is False
+        assert snap_quality["blocking_issue_count"] == 1
+        assert snap_quality["decision_blocker_count"] == 1
+    assert policy["core"]["gold_commodity"]["target_weight"] == 0.05
+
+
+def _positive_policy_copy() -> dict:
+    return _positive_gold_policy()
+
+
 def test_overview_reports_failed_analysis_task(client) -> None:
     """分析任务失败后，页面必须能看到“仍是上一轮结论”，而不是静默展示旧产物。"""
     manager = client.app.state.tasks

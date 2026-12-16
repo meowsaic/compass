@@ -31,7 +31,65 @@ def _equity_mask(types: pd.Series) -> pd.Series:
     return text.str.contains("股票", na=False) | text.str.contains("混合", na=False)
 
 
-def parse_fund_issuance(raw: pd.DataFrame) -> pd.DataFrame:
+def _resolve_today(today: object = None) -> pd.Timestamp:
+    ts = pd.Timestamp.now() if today is None else pd.Timestamp(today)
+    return ts.normalize()
+
+
+def _release_on_or_before(release: pd.Timestamp, today: pd.Timestamp) -> pd.Timestamp:
+    """可用日不得晚于今天（否则 age_days 为负会掩盖陈旧输入）。"""
+    return min(pd.Timestamp(release).normalize(), today)
+
+
+def _cleanup_incomplete_months(store: Store, dataset: str, current: pd.Timestamp) -> int:
+    """清理当前未完成月及未来月份标签（period >= current_period）。"""
+    current_period = current.to_period("M")
+    stale: list[str] = []
+    for day in store.market.available_dates(dataset):
+        parsed = pd.to_datetime(day, errors="coerce")
+        if pd.isna(parsed):
+            continue
+        if pd.Timestamp(parsed).to_period("M") >= current_period:
+            stale.append(str(day))
+    if not stale:
+        return 0
+    removed = store.market.delete_periods(dataset, stale)
+    log(f"[基金发行] 清理 {dataset} 未完成月/未来月旧标签 {len(stale)} 个（{removed} 行）")
+    return removed
+
+
+def _cleanup_daily_future(store: Store, dataset: str, current: pd.Timestamp) -> int:
+    """清理成立日明细中当天及未来行（成立次日才可用，避免 release_date 不晚于 date）。"""
+    stale = [
+        str(day)
+        for day in store.market.available_dates(dataset)
+        if pd.notna(pd.to_datetime(day, errors="coerce"))
+        and pd.Timestamp(pd.to_datetime(day)).normalize() >= current
+    ]
+    if not stale:
+        return 0
+    removed = store.market.delete_periods(dataset, stale)
+    log(f"[基金发行] 清理 {dataset} 当天/未来成立日行 {len(stale)} 个日期（{removed} 行）")
+    return removed
+
+
+def _cleanup_local_stale(store: Store, current: pd.Timestamp) -> None:
+    """抓取前/失败时也必须清理本地未完成月、未来月与日度未来行。"""
+    _cleanup_incomplete_months(store, DATASET, current)
+    _cleanup_daily_future(store, DAILY_DATASET, current)
+
+
+def parse_fund_issuance(
+    raw: pd.DataFrame, *, today: object = None
+) -> pd.DataFrame:
+    """按成立日期汇总月度发行份额。
+
+    完整月使用月末标签；当前尚未结束的月份显式标 ``is_partial=True``，且
+    **不** 打月末标签（``date`` 取该月内最后一个实际成立日），由刷新层排除在
+    正式序列之外。``release_date`` 取该月数据全部可得后的日期（完整月为月末
+    次日），并保证不晚于今天。
+    """
+    current = _resolve_today(today)
     if raw is None or raw.empty:
         raise RuntimeError("[基金发行] 接口返回空")
     out = raw.rename(
@@ -40,31 +98,53 @@ def parse_fund_issuance(raw: pd.DataFrame) -> pd.DataFrame:
     out["date"] = pd.to_datetime(out["date"], errors="coerce")
     out["shares"] = pd.to_numeric(out["shares"], errors="coerce")
     out = out.dropna(subset=["date", "shares"])
+    # 成立次日可用：今天及未来成立记录不能当天入库（否则 release_date 只能等于 date）。
+    future = out["date"] >= current
+    if future.any():
+        log(f"[基金发行] 忽略今天及未来成立日期 {int(future.sum())} 条（今天 {current.date()}）")
+        out = out[~future]
     if out.empty:
         raise RuntimeError("[基金发行] 无有效成立记录")
     out["is_equity"] = _equity_mask(out["fund_type"])
-    out["month"] = out["date"].dt.to_period("M").dt.to_timestamp("M")
+    out["month"] = out["date"].dt.to_period("M")
+    current_period = current.to_period("M")
     grouped = out.groupby("month").apply(
         lambda g: pd.Series(
             {
                 "shares_all": float(g["shares"].sum()),
                 "shares_equity": float(g.loc[g["is_equity"], "shares"].sum()),
                 "count_equity": int(g["is_equity"].sum()),
+                "last_actual_date": g["date"].max(),
             }
         ),
         include_groups=False,
     )
-    grouped = grouped.reset_index().rename(columns={"month": "date"})
-    # 成立即发行完成，发行数据最迟在成立次日可观测；保守取 +1 天。
-    grouped["release_date"] = grouped["date"] + pd.Timedelta(days=1)
-    return grouped.sort_values("date")
+    grouped = grouped.reset_index()
+    grouped["is_partial"] = grouped["month"] >= current_period
+    # 完整月才生成月末标签；未完成月用最后一个实际成立日，避免把部分月当完整月。
+    month_end = grouped["month"].dt.to_timestamp("M")
+    grouped["date"] = month_end.where(~grouped["is_partial"], grouped["last_actual_date"])
+    # 成立即发行完成；完整月汇总到月末次日才全部可得，未完成月按今天可得。
+    grouped["release_date"] = (month_end + pd.Timedelta(days=1)).where(
+        ~grouped["is_partial"], current
+    )
+    grouped["release_date"] = grouped["release_date"].map(
+        lambda ts: _release_on_or_before(ts, current)
+    )
+    grouped = grouped.rename(columns={"month": "month_period"})
+    return grouped[
+        ["date", "shares_all", "shares_equity", "count_equity", "release_date", "is_partial"]
+    ].sort_values("date")
 
 
-def parse_fund_issuance_daily(raw: pd.DataFrame) -> pd.DataFrame:
+def parse_fund_issuance_daily(
+    raw: pd.DataFrame, *, today: object = None
+) -> pd.DataFrame:
     """近三年接口的成立日明细（按简称去重 A/C 份额后的基金口径）。
 
     只用于增量续写 `fund_issuance_daily`（已有 F10 全历史时只追加最新日期之后）。
     """
+    current = _resolve_today(today)
     if raw is None or raw.empty:
         return pd.DataFrame(columns=["date", "shares_equity", "count_equity", "release_date"])
     out = raw.rename(
@@ -73,6 +153,7 @@ def parse_fund_issuance_daily(raw: pd.DataFrame) -> pd.DataFrame:
     out["date"] = pd.to_datetime(out["date"], errors="coerce")
     out["shares"] = pd.to_numeric(out["shares"], errors="coerce")
     out = out.dropna(subset=["date", "shares"])
+    out = out[out["date"] < current]
     out = out[_equity_mask(out["fund_type"])]
     if out.empty:
         return pd.DataFrame(columns=["date", "shares_equity", "count_equity", "release_date"])
@@ -80,7 +161,9 @@ def parse_fund_issuance_daily(raw: pd.DataFrame) -> pd.DataFrame:
     out = out.sort_values(["date", "base"]).drop_duplicates(["base", "date"], keep="first")
     grouped = out.groupby("date").agg(shares_equity=("shares", "sum"), count_equity=("shares", "size"))
     grouped = grouped.reset_index().sort_values("date")
-    grouped["release_date"] = grouped["date"] + pd.Timedelta(days=1)
+    grouped["release_date"] = grouped["date"].map(
+        lambda ts: _release_on_or_before(ts + pd.Timedelta(days=1), current)
+    )
     return grouped
 
 
@@ -100,28 +183,41 @@ def _append_daily_recent(store: Store, raw: pd.DataFrame) -> int:
 
 
 def refresh(store: Store) -> int:
-    import akshare as ak
-
+    current = _resolve_today()
     try:
+        # 本地清理在 try 内、akshare import 之前：清理异常也被统一包装，且第三方不可用时仍先清理。
+        _cleanup_local_stale(store, current)
+        import akshare as ak
+
         raw = ak.fund_new_found_em()
-        out = parse_fund_issuance(raw)
+        out = parse_fund_issuance(raw, today=current)
+        partial = out[out["is_partial"]]
+        complete = out[~out["is_partial"]]
+        if not partial.empty:
+            log(
+                "[基金发行] 未完成月已标记 is_partial 并排除在正式序列外："
+                + "、".join(str(ts.date()) for ts in partial["date"])
+            )
         store.market.register_dataset(
             DATASET,
             "新成立基金发行份额",
             "input",
             provider="东方财富",
             frequency="monthly",
-            notes="按成立日期汇总募集份额（亿份）；接口仅保留近三年，历史起点以实际为准",
+            notes="按成立日期汇总募集份额（亿份）；仅完整月入库（月末标签），未完成月不进入正式序列；接口仅保留近三年，历史起点以实际为准",
         )
         count = store.market.upsert_series(
             DATASET,
             "",
-            out,
+            complete,
             ["shares_all", "shares_equity", "count_equity"],
             name="新发基金",
-            meta={"coverage": "近三年", "source_limit": True},
+            meta={"coverage": "近三年", "source_limit": True, "complete_months_only": True},
         )
-        log(f"[基金发行] 入库 {count} 行，最新 {out['date'].max().date()}")
+        if complete.empty:
+            log("[基金发行] 当前没有完整月份可入库")
+        else:
+            log(f"[基金发行] 入库 {count} 行，最新完整月 {complete['date'].max().date()}")
         appended = _append_daily_recent(store, raw)
         if appended:
             log(f"[基金发行] 成立日明细续写 {appended} 行")
@@ -275,17 +371,21 @@ def scrape_f10_equity(
     return frame.reset_index(drop=True)
 
 
-def aggregate_daily_issuance(frame: pd.DataFrame) -> pd.DataFrame:
+def aggregate_daily_issuance(frame: pd.DataFrame, *, today: object = None) -> pd.DataFrame:
     """基金级成立记录 → 按成立日的权益类发行份额（亿份）与只数。"""
+    current = _resolve_today(today)
     work = frame.copy()
     work["date"] = pd.to_datetime(work["date"])
     work["shares"] = pd.to_numeric(work["shares"], errors="coerce")
     work = work.dropna(subset=["date", "shares"])
+    work = work[work["date"] < current]
     grouped = work.groupby("date").agg(
         shares_equity=("shares", "sum"), count_equity=("shares", "size")
     )
     grouped = grouped.reset_index().sort_values("date")
-    grouped["release_date"] = grouped["date"] + pd.Timedelta(days=1)
+    grouped["release_date"] = grouped["date"].map(
+        lambda ts: _release_on_or_before(ts + pd.Timedelta(days=1), current)
+    )
     return grouped
 
 
@@ -298,6 +398,9 @@ def backfill_daily_history(
     limit: int | None = None,
 ) -> dict[str, object]:
     """抓取并写入 `fund_issuance_daily`（成立日口径，含 release_date）。"""
+    current = _resolve_today()
+    # 旧库可能残留当天/未来成立日行；在抓取前清理，即使 akshare 不可用也能完成。
+    _cleanup_daily_future(store, DAILY_DATASET, current)
     funds = scrape_f10_equity(cache_path=cache_path, workers=workers, rate=rate, limit=limit)
     daily = aggregate_daily_issuance(funds)
     if daily.empty:

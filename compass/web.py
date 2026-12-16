@@ -132,7 +132,17 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
             "analysis": analysis,
             "portfolio": context.queries.portfolio_view(analysis),
             "freshness": context.queries.freshness(),
-            "quality": {k: quality[k] for k in ("checked_at", "decision_ready", "status", "issue_count", "blocking_issue_count", "issues")},
+            "quality": {
+                k: quality.get(k)
+                for k in (
+                    "checked_at", "analysis_ready", "decision_ready",
+                    "blockers", "warnings", "decision_issues", "status",
+                    "analysis_status", "decision_status",
+                    "issue_count", "blocking_issue_count", "decision_blocker_count",
+                    "decision_warning_count", "issues", "readiness_note",
+                )
+                if k in quality
+            },
             "config_hash": policy_fingerprint(context.config.raw),
             # 任务失败不会改动 artifact：页面必须显式看到“这是上一轮结论”，
             # 否则重算失败后仪表盘仍像刚更新过一样展示旧数字。

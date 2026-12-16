@@ -182,6 +182,10 @@ def generate_report(result: dict, stats: dict) -> Path:
             f"<td>{_pct(vm.get('max_drawdown'))}</td></tr>"
         )
 
+    benchmark_notes = "；".join(str(item) for item in (result.get("benchmark_notes") or []))
+    benchmark_note_html = (
+        f'<p class="note">{esc(benchmark_notes)}</p>' if benchmark_notes else ""
+    )
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>回测报告 · 个人投资罗盘</title>
 <style>{CSS}</style></head><body>
@@ -197,7 +201,7 @@ def generate_report(result: dict, stats: dict) -> Path:
 <div class="kpi"><span>验证期年化</span><b>{_pct(valid.get('cagr'))}</b><em>最大回撤 {_pct(valid.get('max_drawdown'))}</em></div>
 <div class="kpi"><span>验证期 Sharpe</span><b>{float(valid.get('sharpe', 0)):.2f}</b><em>Calmar {float(valid.get('calmar', 0)):.2f}</em></div>
 </div>
-<div class="panel"><h2>指标对照</h2>{_metrics_table(stats)}</div>
+<div class="panel"><h2>指标对照</h2>{_metrics_table(stats)}{benchmark_note_html}</div>
 <div class="panel"><h2>净值曲线</h2>{svg_lines(nav)}</div>
 <div class="panel"><h2>回撤</h2>{svg_drawdown(df[choice], choice)}</div>
 <div class="panel"><h2>调仓频率</h2>

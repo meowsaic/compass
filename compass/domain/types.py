@@ -1,7 +1,7 @@
 """领域类型：存储、服务与 Web/CLI 之间的稳定契约。"""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 
@@ -82,3 +82,4 @@ class Panels:
     ret: Any
     all_dates: Any
     pe_source: str = "csindex"
+    warnings: list[str] = field(default_factory=list)

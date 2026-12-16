@@ -1,6 +1,8 @@
 """回测引擎：权重序列、调仓频率、费用与组合运行。"""
 from __future__ import annotations
 
+import ast
+import re
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -357,18 +359,70 @@ def run_backtest(config: dict, panels: Panels) -> dict[str, Any]:
     def _static(w: dict, benchmark_start: str | None = None):
         return run_static(w, panels, start=benchmark_start or start, cost_rate=cost_rate, fee_overrides=fees)
 
-    returns = pd.DataFrame(
-        {
-            "简版-季度": main_ret,
-            "简版-年度": annual_ret,
-            "60/40": _static({"cs:000300": 0.60, "defensive": 0.40}),
+    gold_start = pd.Timestamp("2017-03-31")
+    gold_note = ""
+    gold_series = (
+        pd.to_numeric(panels.ret["gold"], errors="coerce")
+        if "gold" in panels.ret.columns
+        else None
+    )
+    if gold_series is None or gold_series.dropna().empty:
+        gold_note = "黄金基准因 gold 缺失未纳入"
+    else:
+        q_dates = [
+            day for day in panels.all_dates
+            if day >= gold_start and day.month in (3, 6, 9, 12)
+        ]
+        required_months = (
+            panels.all_dates[panels.all_dates > q_dates[0]]
+            if q_dates else panels.all_dates[:0]
+        )
+        if required_months.empty:
+            gold_note = "黄金基准因 gold 覆盖不足未纳入（基准起始日后无可用月份）"
+        else:
+            missing_months = required_months[gold_series.reindex(required_months).isna()]
+            if not missing_months.empty:
+                gold_note = (
+                    "黄金基准因 gold 覆盖不足未纳入"
+                    f"（{missing_months.min().date()} 起存在缺失）"
+                )
+    benchmark_series: dict[str, pd.Series] = {
+        "简版-季度": main_ret,
+        "简版-年度": annual_ret,
+        "60/40": _static({"cs:000300": 0.60, "defensive": 0.40}),
+        "沪深300": _static({"cs:000300": 1.0}),
+    }
+    excluded_benchmarks: list[dict[str, str]] = []
+    benchmark_notes: list[str] = []
+    def _gold_only_missing_error(exc: ValueError) -> bool:
+        text = str(exc)
+        if "缺少收益" not in text:
+            return False
+        match = re.search(r"缺少收益[:：]\s*(\[[^\]]*\])", text)
+        if not match:
+            return False
+        try:
+            missing = ast.literal_eval(match.group(1))
+        except (ValueError, SyntaxError):
+            return False
+        return isinstance(missing, (list, tuple, set)) and set(missing) == {"gold"}
+
+    if not gold_note:
+        try:
             # 黄金长历史自 2016-12 才可用；不得把此前缺失当成 0 收益。
-            "60/35/5(黄金可得后)": _static(
+            benchmark_series["60/35/5(黄金可得后)"] = _static(
                 {"cs:000300": 0.60, "defensive": 0.35, "gold": 0.05}, "2017-03-31"
-            ),
-            "沪深300": _static({"cs:000300": 1.0}),
-        }
-    ).sort_index()
+            )
+        except ValueError as exc:
+            # 只有缺失集合明确仅为 gold 时才归因为黄金基准覆盖不足；
+            # cs:000300/defensive 等其他资产缺失必须继续抛出，不能吞掉或误归因。
+            if not _gold_only_missing_error(exc):
+                raise
+            gold_note = f"黄金基准因 gold 覆盖不足未纳入：{str(exc)[:160]}"
+    if gold_note:
+        benchmark_notes.append(gold_note)
+        excluded_benchmarks.append({"name": "60/35/5(黄金可得后)", "reason": gold_note})
+    returns = pd.DataFrame(benchmark_series).sort_index()
 
     years = max((panels.all_dates.max() - pd.Timestamp(start)).days / 365.25, 1.0)
     freq = {}
@@ -401,9 +455,11 @@ def run_backtest(config: dict, panels: Panels) -> dict[str, Any]:
             "简版-年度": (1.0, 1.0),
         },
         "years": years,
+        "benchmark_notes": benchmark_notes,
+        "excluded_benchmarks": excluded_benchmarks,
     }
 
-def build_backtest_payload(store, config_obj) -> BacktestRun:
+def build_backtest_payload(store, config_obj, *, policy: dict | None = None) -> BacktestRun:
     """只计算回测 payload 与报告数据；落盘与 HTML 渲染由 services 负责。"""
     cfg = config_obj or load_config()
     config = cfg.raw
@@ -415,7 +471,7 @@ def build_backtest_payload(store, config_obj) -> BacktestRun:
 
     _log("=" * 64)
     _log("准备长周期数据")
-    panels = build_panels(store, config)
+    panels = build_panels(store, config) if policy is None else build_panels(store, config, policy=policy)
     _log(f"数据区间：{panels.all_dates.min().date()} → {panels.all_dates.max().date()}")
     _log("开始回测（净费后 + 样本外验证）")
     result = run_backtest(config, panels)
@@ -510,11 +566,20 @@ def build_backtest_payload(store, config_obj) -> BacktestRun:
         "data_fingerprint": panels_fingerprint(panels),
         "generated_at": now_str(),
         "data_as_of": str(panels.all_dates.max().date()),
+        "benchmark_notes": result.get("benchmark_notes", []),
+        "excluded_benchmarks": result.get("excluded_benchmarks", []),
         "params": {
             "config_start": start,
             "effective_start": str(df.index.min().date()),
             "cost_rate": cost_rate,
-            "benchmark": "60/40（全期完整）；60/35/5 仅从 2017-03 黄金可得后另列",
+            "benchmark": (
+                "60/40（全期完整）；60/35/5 仅从 2017-03 黄金可得后另列"
+                + (
+                    "；" + "；".join(str(n) for n in (result.get("benchmark_notes") or []))
+                    if result.get("benchmark_notes")
+                    else ""
+                )
+            ),
             "missing_return_policy": "实际正权重持有月份缺少收益即报错；未使用资产缺失保留 NaN，不填 0",
             "input_freshness_policy": (
                 f"沪深300 PE 距调仓日最多 {MAX_PE_INPUT_STALE_DAYS} 天、"

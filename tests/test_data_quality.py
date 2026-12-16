@@ -16,6 +16,7 @@ def put(store: Store, dataset: str, ref: str, date: str, field: str = "close", v
 def test_missing_and_stale_core_data_are_located(store: Store) -> None:
     put(store, "treasury", "", "2026-01-01", "cn10y", 2.0)
     quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    assert quality["analysis_ready"] is False
     assert quality["decision_ready"] is False
     treasury = next(d for d in quality["datasets"] if d["key"] == "treasury")
     assert treasury["status"] == "error"
@@ -27,10 +28,10 @@ def test_current_core_data_is_ready_and_failed_fetch_is_warning(store: Store) ->
     for dataset, field in (("sw_monthly", "close"), ("cs_index", "close"), ("treasury", "cn10y"), ("legulegu_pe", "static_pe")):
         put(store, dataset, "000300" if dataset in ("cs_index", "legulegu_pe") else "", "2026-12-08", field)
     quality = assess_data_quality(store, {"buckets": []}, now=NOW)
-    assert quality["decision_ready"] is True, quality["issues"]
+    assert quality["analysis_ready"] is True, quality["issues"]
     store.market.log_fetch("treasury", "", "failed", "network down")
     quality = assess_data_quality(store, {"buckets": []}, now=NOW)
-    assert quality["decision_ready"] is True
+    assert quality["analysis_ready"] is True
     treasury = next(d for d in quality["datasets"] if d["key"] == "treasury")
     assert treasury["status"] == "warning"
     assert treasury["issues"][-1]["code"] == "latest_fetch_failed"
@@ -117,7 +118,7 @@ def test_missing_core_fields_block_even_when_dates_are_fresh(store: Store) -> No
     ):
         put(store, dataset, ref, "2026-12-08", field)
     quality = assess_data_quality(store, config, now=NOW)
-    assert quality["decision_ready"] is False
+    assert quality["analysis_ready"] is False
     codes = {(i["dataset"], i["code"], i.get("field")) for i in quality["issues"]}
     assert ("treasury", "missing_required_field", "cn10y") not in codes  # 已提供
     assert any(i["code"] == "missing_required_field" and i.get("field") == "pe" for i in quality["issues"])
@@ -191,8 +192,299 @@ def test_freshness_status_and_decision_impact_are_explicit(store: Store) -> None
     treasury = next(d for d in quality["datasets"] if d["key"] == "treasury")
     assert treasury["status"] == "error"
     assert treasury["freshness_status"] == "stale"
-    assert treasury["affects_decision_ready"] is True
-    # 非阻断的缺失/警告数据不标记为影响 decision_ready。
+    # affects_decision_ready 由新决策门禁计算：treasury 陈旧属于 analysis critical error，
+    # 但决策 ERP 使用 treasury_long，因此不直接标记 treasury 影响 decision_ready。
+    assert treasury["affects_decision_ready"] is False
+    # 非阻断的缺失/警告数据不标记为影响 readiness。
     gold = next(d for d in quality["datasets"] if d["key"] == "gold")
     assert gold["affects_decision_ready"] is False
     assert gold["status"] == "warning"
+
+
+# ---------------------------------------------------------------------------
+# 决策输入门禁：与 analysis 旧门禁分离，按决策实际输入给出 blockers/warnings
+
+
+def _upsert(store: Store, dataset: str, ref: str, frame: pd.DataFrame, fields: list[str]) -> None:
+    store.market.upsert_series(dataset, ref, frame, fields)
+
+
+def _seed_decision_inputs(
+    store: Store,
+    *,
+    include_pb_median: bool = False,
+    fund_months: int = 48,
+    fund_end: str = "2026-11-30",
+    sw_date: str = "2026-12-08",
+    y10_end: str = "2026-11-30",
+) -> None:
+    """构造足以覆盖决策输入与 analysis 旧门禁的最小库。"""
+    from compass.domain.types import Quote
+
+    months = pd.date_range(end="2026-11-30", periods=48, freq="ME")
+    fields = ["broken_net_ratio", "dy", "pe_ttm_median"] + (["pb_median"] if include_pb_median else [])
+    lg = pd.DataFrame({"date": months, **{f: 1.0 for f in fields}})
+    _upsert(store, "lg_valuation", "all_a", lg, fields)
+    _upsert(
+        store, "market_monthly", "",
+        pd.DataFrame({"date": months, "turnover_mcap": 0.2}), ["turnover_mcap"],
+    )
+    fund_dates = pd.date_range(end=fund_end, periods=max(1, fund_months), freq="ME")
+    _upsert(
+        store, "fund_issuance", "",
+        pd.DataFrame({"date": fund_dates, "shares_equity": 100.0}), ["shares_equity"],
+    )
+    margin = pd.DataFrame({
+        "date": months, "margin_balance": 15000.0, "avg_guarantee_ratio": 260.0,
+    })
+    _upsert(store, "margin", "", margin, ["margin_balance", "avg_guarantee_ratio"])
+    y10_dates = pd.date_range(end=y10_end, periods=48, freq="ME")
+    _upsert(
+        store, "cs_index_long", "000300",
+        pd.DataFrame({"date": months, "pe": 12.0, "close": 4000.0}), ["pe", "close"],
+    )
+    _upsert(
+        store, "treasury_long", "",
+        pd.DataFrame({"date": y10_dates, "cn10y": 2.5}), ["cn10y"],
+    )
+    daily = pd.bdate_range(end="2026-12-08", periods=300)
+    _upsert(
+        store, "cs_index_long", "000985",
+        pd.DataFrame({"date": daily, "close": 3800.0}), ["close"],
+    )
+    # analysis 旧门禁 critical 数据
+    _upsert(
+        store, "sw_monthly", "",
+        pd.DataFrame({"date": [sw_date], "close": [100.0], "pe": [10.0], "pb": [1.0], "dy": [2.0]}),
+        ["close", "pe", "pb", "dy"],
+    )
+    _upsert(
+        store, "cs_index", "000300",
+        pd.DataFrame({"date": ["2026-12-08"], "close": [4000.0], "pe": [12.0]}),
+        ["close", "pe"],
+    )
+    _upsert(
+        store, "treasury", "",
+        pd.DataFrame({"date": ["2026-12-08"], "cn10y": [2.5]}), ["cn10y"],
+    )
+    _upsert(
+        store, "legulegu_pe", "000300",
+        pd.DataFrame({"date": ["2026-12-08"], "static_pe": [12.0]}), ["static_pe"],
+    )
+    quotes = [
+        Quote(
+            key=f"sh{code}", code=code, market="sh", name=code,
+            price=1.0, updated_at="20261208150000",
+        )
+        for code in ("510300", "563360", "510500", "512100", "513500", "513100", "518880")
+    ]
+    store.portfolio.save_quotes(quotes)
+
+
+def test_pb_median_missing_is_warning_with_conservative_note(store: Store) -> None:
+    _seed_decision_inputs(store)
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    assert quality["decision_ready"] is True, quality["blockers"]
+    pb_warnings = [w for w in quality["warnings"] if w["input"] == "pb_median"]
+    assert pb_warnings
+    assert pb_warnings[0]["severity"] == "warning"
+    assert "赔率分按 6 项权重保守计算" in pb_warnings[0]["message"]
+    assert not any(b["input"] == "pb_median" for b in quality["blockers"])
+
+
+def test_fund_issuance_short_history_and_future_date_are_warnings(store: Store, tmp_path) -> None:
+    _seed_decision_inputs(store, fund_months=12)
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    assert any(
+        w["input"] == "fund_issuance" and w["code"] == "insufficient_history"
+        for w in quality["warnings"]
+    )
+    assert quality["decision_ready"] is True
+
+    # 未来日期：dataset issue 与决策 warning 都要显式暴露。
+    future_store = Store(tmp_path / "future.db")
+    future_store.init()
+    _seed_decision_inputs(future_store, fund_months=40, fund_end="2026-12-31")
+    quality = assess_data_quality(future_store, {"buckets": []}, now=NOW)
+    dataset = next(d for d in quality["datasets"] if d["key"] == "fund_issuance")
+    assert any(i["code"] == "future_date" and i["severity"] == "warning" for i in dataset["issues"])
+    # 顶层 issues 去重后保留 decision 条目并合并 dataset future_date 说明。
+    merged = [
+        i for i in quality["issues"]
+        if i["dataset"] == "fund_issuance" and i["severity"] == "warning"
+    ]
+    assert any(
+        i["consumer"] == "decision"
+        and i["code"] == "partial_month"
+        and "晚于今天" in i["message"]
+        for i in merged
+    )
+    assert not any(
+        i["consumer"] == "dataset" and i["code"] == "future_date"
+        for i in quality["issues"]
+    )
+
+
+def test_gold_missing_is_warning_when_weight_zero_and_blocker_when_positive(store: Store) -> None:
+    _seed_decision_inputs(store)
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    gold_warnings = [w for w in quality["warnings"] if w["input"] == "gold"]
+    assert gold_warnings and gold_warnings[0]["code"] == "gold_missing_weight_zero"
+    assert quality["decision_ready"] is True
+    assert not any(b["input"] == "gold" for b in quality["blockers"])
+
+    from compass.domain.decision.policy import load_decision_policy
+
+    policy = load_decision_policy()
+    policy["core"]["gold_commodity"]["target_weight"] = 0.05
+    blocked = assess_data_quality(store, {"buckets": []}, now=NOW, policy=policy)
+    assert any(
+        b["input"] == "gold" and b["code"] == "gold_missing" and b["severity"] == "error"
+        for b in blocked["blockers"]
+    )
+    assert blocked["decision_ready"] is False
+    # 旧前端兼容：decision blocker 写入顶层 issues，blocking_issue_count 统计总阻断数。
+    assert blocked["blocking_issue_count"] == 1
+    assert blocked["decision_blocker_count"] == 1
+    assert any(
+        i.get("consumer") == "decision"
+        and i["code"] == "gold_missing"
+        and i["dataset"] == "gold"
+        and i["severity"] == "error"
+        for i in blocked["issues"]
+    )
+    assert blocked["decision_issues"]
+    assert blocked["status"] != "error"  # status 保持旧 analysis 语义
+    assert blocked["analysis_ready"] is True  # policy-only 阻断不影响 analysis
+    gold = next(d for d in blocked["datasets"] if d["key"] == "gold")
+    assert gold["affects_decision_ready"] is True
+
+    # config.json gold 桶 base=0.1 只阻断 analysis/旧回测，不把 decision_ready 判 false。
+    config_positive = {
+        "buckets": [
+            {"id": "gold", "base": 0.1, "min": 0.0, "max": 0.1, "members": []},
+            {"id": "commodity", "base": 0.2, "min": 0.0, "max": 0.2, "members": []},
+        ]
+    }
+    blocked_config = assess_data_quality(store, config_positive, now=NOW)
+    assert blocked_config["analysis_ready"] is False
+    assert blocked_config["decision_ready"] is True
+    assert not blocked_config["blockers"]
+    assert blocked_config["blocking_issue_count"] == 1
+    assert any(
+        i.get("consumer") == "dataset"
+        and i["dataset"] == "gold"
+        and i["code"] == "gold_missing_config"
+        and i["severity"] == "error"
+        for i in blocked_config["issues"]
+    )
+    assert blocked_config["status"] == "error"
+
+    # 两边都为 0：均不阻断。
+    zero_config = {
+        "buckets": [
+            {"id": "gold", "base": 0.0, "min": 0.0, "max": 0.0, "members": []},
+            {"id": "commodity", "base": 0.2, "min": 0.0, "max": 0.2, "members": []},
+        ]
+    }
+    zero_policy = load_decision_policy()
+    zero_policy["core"]["gold_commodity"]["target_weight"] = 0.0
+    both_zero = assess_data_quality(store, zero_config, now=NOW, policy=zero_policy)
+    assert both_zero["analysis_ready"] is True
+    assert both_zero["decision_ready"] is True
+
+
+def test_decision_issues_are_tagged_with_consumer_and_analysis_ignores_them(store: Store) -> None:
+    _seed_decision_inputs(store)
+    from compass.domain.decision.policy import load_decision_policy
+
+    policy = load_decision_policy()
+    policy["core"]["gold_commodity"]["target_weight"] = 0.05
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW, policy=policy)
+    # 决策阻断进入顶层 issues / blocking_issue_count，但不影响 analysis_ready / run_update。
+    assert quality["decision_ready"] is False
+    assert quality["analysis_ready"] is True
+    assert quality["blocking_issue_count"] == 1
+    decision_issues = [i for i in quality["issues"] if i.get("consumer") == "decision"]
+    assert decision_issues and all(i["consumer"] == "decision" for i in decision_issues)
+    assert quality["decision_issues"] == decision_issues
+    assert all(i.get("consumer") == "dataset" for i in quality["issues"] if i not in decision_issues)
+
+
+def test_analysis_ready_and_decision_ready_are_separated(store: Store, tmp_path) -> None:
+    # 决策输入齐全但旧 analysis critical 数据（sw_monthly）陈旧：分析不可用，决策可用。
+    _seed_decision_inputs(store, sw_date="2026-01-01")
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    assert quality["analysis_ready"] is False
+    assert any(i["dataset"] == "sw_monthly" and i["code"] == "stale" for i in quality["issues"])
+    assert quality["decision_ready"] is True, quality["blockers"]
+
+    # 旧 analysis critical 数据齐全但决策输入 10Y 国债陈旧：分析可重算，决策不可用。
+    stale_y10 = Store(tmp_path / "stale-y10.db")
+    stale_y10.init()
+    _seed_decision_inputs(stale_y10, y10_end="2025-12-31")
+    quality = assess_data_quality(stale_y10, {"buckets": []}, now=NOW)
+    assert quality["analysis_ready"] is True
+    assert quality["decision_ready"] is False
+    assert any(b["input"] == "erp.y10" and b["code"] == "erp_y10_stale" for b in quality["blockers"])
+    # dataset stale/stale_field 与 decision stale 去重后保留 decision 条目。
+    y10_issues = [i for i in quality["issues"] if i.get("dataset") == "treasury_long"]
+    assert any(i.get("consumer") == "decision" and i["code"] == "erp_y10_stale" for i in y10_issues)
+    assert not any(
+        i.get("consumer") == "dataset" and i["code"] in ("stale", "stale_field")
+        for i in y10_issues
+    )
+
+
+def test_dedup_field_match_requires_same_ref(tmp_path) -> None:
+    store = Store(tmp_path / "dedup-ref.db")
+    store.init()
+    frame = pd.DataFrame({"date": ["2025-01-01"], "close": [100.0], "pe": [10.0]})
+    store.market.upsert_series("cs_index_long", "000300", frame, ["close", "pe"])
+    store.market.upsert_series("cs_index_long", "000985", frame, ["close", "pe"])
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    cl = [i for i in quality["issues"] if i.get("dataset") == "cs_index_long"]
+    # 000985 的 dataset stale_field(close) 与 decision stale 同 ref -> 合并为 decision；
+    # 000300 的同类 dataset field 问题 ref 不同，必须保留，不能误合并。
+    assert any(
+        i.get("consumer") == "decision" and i.get("ref") == "000985"
+        for i in cl
+    )
+    assert any(
+        i.get("consumer") == "dataset"
+        and i.get("ref") == "000300"
+        and i.get("field") == "close"
+        for i in cl
+    )
+    assert not any(
+        i.get("consumer") == "dataset"
+        and i.get("ref") == "000985"
+        and i.get("field") == "close"
+        for i in cl
+    )
+
+
+def test_duplicate_dataset_and_decision_issue_is_deduped(store: Store) -> None:
+    _seed_decision_inputs(store)
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    pb_issues = [
+        i for i in quality["issues"]
+        if i.get("dataset") == "lg_valuation"
+        and (i.get("field") == "pb_median" or i.get("input") == "pb_median")
+    ]
+    assert len(pb_issues) == 1
+    assert pb_issues[0]["consumer"] == "decision"
+    assert "赔率分按 6 项权重保守计算" in pb_issues[0]["message"]
+    # 去重后 issue_count 不再把同一问题计两次。
+    assert quality["issue_count"] == len(quality["issues"])
+    assert quality["status"] != "error"
+
+
+def test_future_date_issue_is_listed_separately(store: Store) -> None:
+    put(store, "fund_issuance", "", "2026-12-31", "shares_equity", 100.0)
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    future = [i for i in quality["issues"] if i["dataset"] == "fund_issuance" and i["code"] == "future_date"]
+    assert future
+    assert future[0]["severity"] == "warning"
+    dataset = next(d for d in quality["datasets"] if d["key"] == "fund_issuance")
+    assert any(i["code"] == "future_date" for i in dataset["issues"])

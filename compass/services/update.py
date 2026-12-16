@@ -185,14 +185,17 @@ def run_update(
         refresh = refresh_all(store, config, force=force, backfill=backfill, log=log)
     raw = build_raw(store, config)
     quality = assess_data_quality(store, config)
-    blocking = [issue for issue in quality["issues"] if issue["severity"] == "error"]
-    if blocking:
+    # run_update 只负责分析产物：使用旧 analysis 门禁（analysis_ready），
+    # 决策输入门禁（decision_ready）的 warnings/blockers 不阻断分析重算。
+    analysis_ready = bool(quality.get("analysis_ready", quality.get("decision_ready", True)))
+    blocking = [issue for issue in quality.get("issues", []) if issue["severity"] == "error"]
+    if not analysis_ready:
         # 数据被阻断时不写分析产物：否则前端会继续展示上一轮“看起来正常”的结论，
         # 而数据链路的失败只留在日志里。
         detail = "；".join(
-            f"{issue['dataset']}/{issue.get('ref') or '-'} {issue['code']}: {issue['message']}"
-            for issue in blocking[:6]
-        )
+            f"{issue.get('dataset') or '-'}/{issue.get('ref') or '-'} {issue['code']}: {issue['message']}"
+            for issue in (blocking or quality.get("blockers") or [])[:6]
+        ) or "analysis_ready=false"
         log(f"[分析] 数据质量阻断，未写入分析产物：{detail}")
         raise RuntimeError(f"数据质量阻断，分析未更新：{detail}")
     analysis = build_analysis(raw, config.raw)
@@ -200,10 +203,17 @@ def run_update(
     analysis["data_as_of"] = str((analysis.get("as_of") or {}).get("sw") or "")
     analysis["data_quality"] = {
         "checked_at": quality["checked_at"],
+        "analysis_ready": quality.get("analysis_ready", quality["decision_ready"]),
         "decision_ready": quality["decision_ready"],
+        "blockers": quality.get("blockers", []),
+        "warnings": quality.get("warnings", []),
+        "decision_issues": quality.get("decision_issues", []),
         "status": quality["status"],
+        "decision_status": quality.get("decision_status"),
         "issue_count": quality["issue_count"],
         "blocking_issue_count": quality["blocking_issue_count"],
+        "decision_blocker_count": quality.get("decision_blocker_count", len(quality.get("blockers", []))),
+        "decision_warning_count": quality.get("decision_warning_count", len(quality.get("warnings", []))),
         "issues": quality["issues"],
     }
     analysis["data_snapshot"] = data_snapshot(store)

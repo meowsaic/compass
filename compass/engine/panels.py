@@ -128,13 +128,66 @@ def blend_pe_erp(cs: pd.DataFrame, lg: pd.DataFrame) -> pd.DataFrame:
     return out[["date", "close", "pe", "pe_erp", "name"]]
 
 
+def config_gold_target_weight(config: dict | None) -> float:
+    """config.json 的黄金桶 base 权重：只服务旧 analysis/回测。
+
+    只认桶 id == gold；commodity（豆粕）是独立桶，不计入黄金。
+    """
+    if not isinstance(config, dict):
+        return 0.0
+    for bucket in config.get("buckets") or []:
+        bucket_id = str(bucket.get("id") or bucket.get("key") or bucket.get("bucket") or "")
+        if bucket_id != "gold":
+            continue
+        raw = bucket.get("base")
+        if raw is None:
+            raw = bucket.get("target_weight", 0.0)
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            return 0.0
+    return 0.0
+
+
+def gold_commodity_target_weight(
+    config: dict | None = None, policy: dict | None = None
+) -> float:
+    """决策 policy 的 gold_commodity 目标权重（只服务新决策）。
+
+    与 allocate_core_weights 共用 enabled / target_weight 优先于 default_weight /
+    max_weight 上限口径。config.json gold 桶由 ``config_gold_target_weight`` 单独
+    判断，不在这里取大；commodity（豆粕）与 gold 分开。
+    """
+    from compass.domain.decision.allocation import (
+        gold_commodity_target_weight as policy_gold_weight,
+    )
+
+    if isinstance(policy, dict):
+        return policy_gold_weight(policy)
+    if isinstance(config, dict) and "buckets" not in config and (
+        "core" in config or "core_equity" in config
+    ):
+        return policy_gold_weight(config)
+    if policy is None and isinstance(config, dict):
+        # 兼容旧的单参调用：传 policy 时在上一分支处理；这里仅返回 policy 默认值。
+        try:
+            from compass.domain.decision.policy import load_decision_policy
+
+            return policy_gold_weight(load_decision_policy())
+        except Exception:  # noqa: BLE001
+            return 0.0
+    return policy_gold_weight(policy or {})
+
+
 def build_panels(
     store: Store,
     config: dict | None = None,
     sw_monthly: pd.DataFrame | None = None,
     patch_pe: bool = True,
+    policy: dict | None = None,
 ) -> Panels:
-    """构建回测面板；sw_monthly 可显式传入（测试/研究）。"""
+    """构建回测面板；sw_monthly 可显式传入（测试/研究），policy 可传入决策 policy。"""
+    warnings: list[str] = []
     sw = sw_monthly if sw_monthly is not None else sw_frame(store)
     if sw is None or sw.empty:
         raise RuntimeError("[面板] 申万月度数据为空，无法构建回测面板")
@@ -189,7 +242,28 @@ def build_panels(
     # 显式 fill_method=None：pandas 默认 pad 会把内部缺失月伪装成 0 收益。
     spx_ret = to_monthly(spx, "close").pct_change(fill_method=None)
     ov_ret = spx_ret
-    gold_ret = to_monthly(gold, "close").pct_change(fill_method=None)
+    gold_missing = (
+        gold.empty
+        or "close" not in gold.columns
+        or pd.to_numeric(gold["close"], errors="coerce").dropna().empty
+    )
+    if gold_missing:
+        gold_weight = config_gold_target_weight(config)
+        if gold_weight > 0:
+            raise ValueError(
+                "gold 缺失，禁止回测/建议：config 黄金桶目标权重 > 0，"
+                "但 gold 长历史为 0 行；请补齐上金所/黄金数据，或把 config 黄金桶 base 设为 0。"
+                "禁止用其他品种冒充上金所数据。"
+            )
+        warning = (
+            "gold 缺失，config 黄金桶目标权重为 0：返回全 NaN 的 gold 收益列，"
+            "不参与回测/建议（禁止用其他品种冒充上金所）"
+        )
+        warnings.append(warning)
+        log(f"[面板] WARNING: {warning}")
+        gold_ret = pd.Series(float("nan"), index=sw_close.index, dtype=float)
+    else:
+        gold_ret = to_monthly(gold, "close").pct_change(fill_method=None)
     soy = store.market.load_frame("soybean", ref="").reset_index()
     soy_ret = to_monthly(soy, "close").pct_change(fill_method=None) if not soy.empty else None
 
@@ -219,6 +293,7 @@ def build_panels(
         ret=ret,
         all_dates=all_dates,
         pe_source=pe_source,
+        warnings=warnings,
     )
 
 

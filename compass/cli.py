@@ -705,9 +705,19 @@ def cmd_data(args: argparse.Namespace) -> None:
         if _json_output(args):
             _print_json(result)
         else:
-            print(f"决策数据可用：{result['decision_ready']}；问题 {result['issue_count']}（阻断 {result['blocking_issue_count']}）")
+            print(
+                f"分析数据可用(analysis_ready)：{result.get('analysis_ready')}；"
+                f"决策输入可用(decision_ready)：{result.get('decision_ready')}；"
+                f"问题 {result['issue_count']}（总阻断 {result['blocking_issue_count']}），"
+                f"决策阻断 {result.get('decision_blocker_count', len(result.get('blockers', [])))}，"
+                f"决策警告 {result.get('decision_warning_count', len(result.get('warnings', [])))}"
+            )
             for issue in result["issues"]:
-                print(f"- [{issue['severity']}] {issue['dataset']}/{issue.get('ref') or '-'} {issue['code']}: {issue['message']}")
+                scope = "决策" if issue.get("consumer") == "decision" else "数据"
+                print(
+                    f"- [{issue['severity']}/{scope}] {issue['dataset']}/{issue.get('ref') or '-'} "
+                    f"{issue['code']}: {issue['message']}"
+                )
         return
     if action == "repair-sw":
         from compass.services.data_repair import repair_sw_from_daily, sw_missing_months
