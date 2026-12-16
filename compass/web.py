@@ -235,6 +235,25 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
     def decision_snapshots(limit: int = 12):
         return context.queries.decision_snapshots(limit=max(1, min(60, limit)))
 
+    @app.get("/api/advisory")
+    def advisory(as_of: str | None = None):
+        # 建议层独立只读链路：只给研究建议，不生成订单、不占核心权重、不进核心回测。
+        from compass.services.advisory import cached_advisory_snapshot, parse_as_of
+
+        if as_of is not None:
+            try:
+                parse_as_of(as_of)
+            except ValueError as exc:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": {"code": "invalid_input", "message": str(exc)}},
+                )
+        return cached_advisory_snapshot(
+            context.store,
+            as_of=as_of,
+            config=context.config.raw,
+        )
+
     @app.get("/api/source-health")
     def source_health():
         return context.queries.source_health()
