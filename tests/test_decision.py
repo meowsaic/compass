@@ -1854,13 +1854,16 @@ def test_p1_non_core_missing_disables_sells_but_allows_buys_with_core_holdings()
     assert alloc["non_core_valuation_incomplete"] is True
     assert alloc["non_core_missing_prices"] == ["512890"]
     orders = result["orders"]
-    assert not any(order["side"] == "sell" for order in orders), "非核心缺价必须停用目标差额卖出，避免超卖"
+    assert not any(order["side"] == "sell" for order in orders), "非核心缺价必须停用正常目标差额卖出，避免超卖"
     assert any(order["side"] == "buy" for order in orders), "非核心缺价允许按已知资产目标差额买入"
     assert any(
-        "非核心" in item["reason"] and "停用目标差额卖出" in item["reason"]
+        "非核心" in item["reason"] and "停用正常目标差额卖出" in item["reason"]
         for item in result["rebalance"]["skipped"]
     )
     assert all(order["code"] != "512890" for order in orders)
+    # 买入受剩余核心预算封顶：目标 40% × 已知总资产 50000 = 20000，当前核心已知 10000 → 最多再买 10000
+    buy_notional = sum(order["notional"] for order in orders if order["side"] == "buy")
+    assert buy_notional <= 10000.0 + 1e-6
 
 
 def test_p1_gradual_twenty_percent_drawdown_with_core_missing_price_sells_only_to_target(tmp_path) -> None:
@@ -1924,3 +1927,187 @@ def test_p2_same_day_buy_then_sell_not_misjudged_as_intraday_negative(tmp_path) 
     assert snap["cash_basis"]["reconstructable"] is True
     assert snap["cash_basis"]["cash"] == pytest.approx(1500.0)
     assert "穿负" not in (snap["cash_basis"].get("reason") or "")
+
+
+def test_p0_non_core_missing_does_not_block_hard_constraint_or_level1_sells(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    policy = _policy()
+    # 直接核验：非核心缺价 + guardrail_triggered，execution_target=0 全额卖出已定价核心
+    holdings = [
+        _core_holding("510300", 10000, 4.0, name="沪深300ETF华泰柏瑞"),
+        {**_core_holding("512890", 999999, 0.0, bucket="dividend"), "price": None, "value": 0.0},
+    ]
+    zero = build_core_rebalance(
+        0.0,
+        policy,
+        "2025-12-31",
+        holdings=holdings,
+        cash=0.0,
+        prices={"510300": 4.0},
+        guardrail_triggered=True,
+    )
+    assert zero["core_allocations"]["non_core_valuation_incomplete"] is True
+    assert [(o["code"], o["side"], o["shares"]) for o in zero["orders"]] == [("510300", "sell", 10000)]
+
+    # 一级护栏（13% 回撤）+ 非核心缺价：按执行目标的风险递减卖出放行
+    store = _seed_decision_store(tmp_path)
+    _add_transaction(store, tx_id="t1", date="2025-01-02", side="buy", code="510300", shares=10000, price=4.0)
+    _add_transaction(store, tx_id="t2", date="2025-01-02", side="buy", code="512890", shares=999999, price=1.0, bucket="dividend")
+    store.portfolio.set_cash(5000.0)
+    _add_quote(store, "510300", 4.0, "2025-12-31 15:00:00")
+    store.market.upsert_series(
+        "portfolio_nav",
+        "",
+        pd.DataFrame({"date": pd.to_datetime(["2025-06-30", "2025-12-31"]), "nav": [1.0, 0.87]}),
+        ["nav"],
+        name="组合净值",
+    )
+    snap = build_decision_snapshot(
+        store,
+        as_of="2025-12-31",
+        current_equity=0.5,
+        opening_cash=1000000.0,
+    )
+    assert snap["guardrail"]["status"] == "triggered"
+    assert snap["guardrail"]["level"] == 1
+    assert snap["execution_target"] > 0.0
+    sells = [order for order in snap["orders"] if order["side"] == "sell"]
+    assert any(order["code"] == "510300" and order["shares"] > 0 for order in sells), "一级护栏风险递减卖出不得被非核心缺价阻断"
+    assert all(order["code"] != "512890" for order in snap["orders"])
+
+    # 20% 硬约束 zero 模式 + 非核心缺价：全额清算已定价核心，不被阻断
+    store2 = _seed_decision_store(tmp_path / "hard_zero")
+    _add_transaction(store2, tx_id="t1", date="2025-01-02", side="buy", code="510300", shares=10000, price=4.0)
+    _add_transaction(store2, tx_id="t2", date="2025-01-02", side="buy", code="512890", shares=999999, price=1.0, bucket="dividend")
+    store2.portfolio.set_cash(5000.0)
+    _add_quote(store2, "510300", 4.0, "2025-12-31 15:00:00")
+    store2.market.upsert_series(
+        "portfolio_nav",
+        "",
+        pd.DataFrame({"date": pd.to_datetime(["2025-06-30", "2025-12-31"]), "nav": [1.0, 0.80]}),
+        ["nav"],
+        name="组合净值",
+    )
+    hard = build_decision_snapshot(
+        store2,
+        as_of="2025-12-31",
+        opening_cash=1000000.0,
+    )
+    assert hard["guardrail"]["level"] == 3
+    assert hard["guardrail"]["executed_action"] == "hard_zero"
+    assert hard["execution_target"] == 0.0
+    assert [(o["code"], o["side"], o["shares"]) for o in hard["orders"]] == [("510300", "sell", 10000)]
+
+
+def test_p1_non_core_missing_buy_budget_caps_core_equity_at_target() -> None:
+    policy = _policy()
+    # 场景 1：510300 10000@1 + 512890 缺价 + 现金 40000，目标 40%
+    result = build_core_rebalance(
+        0.4,
+        policy,
+        "2025-12-31",
+        holdings=[
+            _core_holding("510300", 10000, 1.0),
+            {**_core_holding("512890", 1000, 0.0, bucket="dividend"), "price": None, "value": 0.0},
+        ],
+        cash=40000.0,
+        prices={"510300": 1.0, "563360": 1.0, "510500": 1.0, "512100": 1.0},
+    )
+    buys = [order for order in result["orders"] if order["side"] == "buy"]
+    assert buys
+    buy_notional = sum(order["notional"] for order in buys)
+    assert buy_notional <= 10000.0 + 1e-6, "剩余核心预算 = 0.4×50000 - 10000 = 10000"
+    post_core = 10000.0 + buy_notional
+    assert post_core / 50000.0 <= 0.4 + 1e-6
+
+    # 场景 2：510300 40000@1 + 现金 10000，目标 40% → 剩余预算 0，不买（不得冲到 99.8%）
+    result2 = build_core_rebalance(
+        0.4,
+        policy,
+        "2025-12-31",
+        holdings=[
+            _core_holding("510300", 40000, 1.0),
+            {**_core_holding("512890", 1000, 0.0, bucket="dividend"), "price": None, "value": 0.0},
+        ],
+        cash=10000.0,
+        prices={"510300": 1.0, "563360": 1.0, "510500": 1.0, "512100": 1.0},
+    )
+    assert result2["orders"] == []
+    assert any("剩余核心权益预算不足" in item["reason"] for item in result2["rebalance"]["skipped"])
+    assert 40000.0 / 50000.0 <= 0.8 + 1e-6
+
+
+def test_p1_gradual_core_missing_without_current_equity_blocks_orders(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    policy = _policy()
+    policy["budget"]["hard_constraint_mode"] = "gradual"
+    store = _seed_decision_store(tmp_path)
+    _add_transaction(store, tx_id="t1", date="2025-01-02", side="buy", code="510300", shares=10000, price=4.0)
+    _add_transaction(store, tx_id="t2", date="2025-01-02", side="buy", code="518880", shares=10000, price=1.0, bucket="gold")
+    store.portfolio.set_cash(7536.0)
+    _add_quote(store, "510300", 4.0, "2025-12-31 15:00:00")
+    store.market.upsert_series(
+        "portfolio_nav",
+        "",
+        pd.DataFrame({"date": pd.to_datetime(["2025-06-30", "2025-12-31"]), "nav": [1.0, 0.80]}),
+        ["nav"],
+        name="组合净值",
+    )
+    # 核心缺价（518880）导致 current_equity 不可推导；未显式传 current_equity
+    snap = build_decision_snapshot(
+        store,
+        as_of="2025-12-31",
+        opening_cash=57536.0,
+        policy=policy,
+    )
+    assert snap["current_equity"] is None
+    assert snap["guardrail"]["level"] == 3
+    assert snap["guardrail"]["requires_current_equity"] is True
+    assert snap["guardrail_control"]["requires_current_equity"] is True
+    assert snap["guardrail"]["executed_action"] == "blocked_gradual_missing_current_equity"
+    assert snap["orders"] == [], "gradual + 当前仓位不可推导不得静默全额清仓"
+    assert snap["rebalance"]["orders_blocked_reason"]
+    assert "--current-equity" in snap["rebalance"]["orders_blocked_reason"]
+    assert any("--current-equity" in reason for reason in snap["reasons"])
+
+
+def test_p2_defensive_missing_price_wording_and_upper_bound_note(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    _add_transaction(store, tx_id="t1", date="2025-01-02", side="buy", code="510300", shares=8500, price=1.0)
+    _add_transaction(store, tx_id="t2", date="2025-01-02", side="buy", code="511360", shares=1000, price=100.0, bucket="defensive")
+    store.portfolio.set_cash(1500.0)
+    _add_quote(store, "510300", 1.0, "2025-12-31 15:00:00")
+    config = {"instruments": [{"code": "511360", "market": "sh", "name": "短融ETF", "bucket": "defensive", "ref": None}]}
+    # 防御 ETF 511360 缺价 → core_valuation_incomplete 文案写“核心/防御”
+    snap = build_decision_snapshot(
+        store,
+        as_of="2025-12-31",
+        opening_cash=110000.0,
+        config=config,
+        portfolio_nav=[{"date": "2025-06-30", "nav": 1.0}, {"date": "2025-12-31", "nav": 1.0}],
+    )
+    assert snap["core_allocations"]["core_valuation_incomplete"] is True
+    assert snap["core_allocations"]["core_valuation_label"] == "核心/防御"
+    assert any("核心/防御" in w for w in snap["core_allocations"]["valuation_warnings"])
+    assert any("核心/防御估值不完整" in reason for reason in snap["reasons"])
+    assert snap["current_equity"] is None
+
+
+def test_p2_config_load_failure_reported_in_reasons(tmp_path, monkeypatch) -> None:
+    import compass.config as config_module
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+
+    def boom(*args, **kwargs):
+        raise FileNotFoundError("config.json missing")
+
+    monkeypatch.setattr(config_module, "load_config", boom)
+    snap = build_decision_snapshot(store, as_of="2025-12-31")
+    assert snap["config_loaded"] is False
+    assert "config.json missing" in (snap["config_load_error"] or "")
+    assert any("[config]" in reason and "config.json missing" in reason for reason in snap["reasons"])

@@ -724,14 +724,16 @@ def build_decision_snapshot(
 ) -> dict[str, Any]:
     """生成 DecisionSnapshot；只读存储层，不写库、不联网。"""
     policy_obj = load_decision_policy(policy)
+    config_load_error: str | None = None
     if config is None:
         # 未显式传入 config 时加载正式 config.json，确保防御工具（如 511360/511990）可识别
         try:
             from compass.config import load_config
 
             config = load_config().raw
-        except Exception:  # noqa: BLE001 - 配置不可用时按空配置降级
+        except Exception as exc:  # noqa: BLE001 - 配置不可用时按空配置降级
             config = {}
+            config_load_error = str(exc)
     if as_of is None:
         ts = _default_as_of(store)
     else:
@@ -792,6 +794,7 @@ def build_decision_snapshot(
         opening_cash=opening_cash,
     )
     portfolio = _load_portfolio_drawdown(store, policy_obj, ts, portfolio_nav=portfolio_nav)
+    config_loaded = config is not None and bool((config or {}).get("instruments"))
     portfolio_dd = float(portfolio["drawdown"]) if portfolio.get("status") == "ok" and portfolio.get("drawdown") is not None else None
     market_dd = risk_state.get("market_drawdown")
     budget = evaluate_budget(risk_score_value if risk_score is not None else None, portfolio_dd, policy_obj)
@@ -830,6 +833,7 @@ def build_decision_snapshot(
         "new_buys_allowed": control.get("new_buys_allowed"),
         "applied": control.get("applied"),
         "forced_zero": control.get("forced_zero"),
+        "requires_current_equity": control.get("requires_current_equity"),
         "control_reason": control.get("reason"),
         "execution_target": control.get("execution_target"),
     }
@@ -857,6 +861,11 @@ def build_decision_snapshot(
     }
 
     reasons: list[str] = []
+    if config_load_error:
+        reasons.append(
+            f"[config] 未传入 config 且正式 config.json 加载失败：{config_load_error}；"
+            "已按空配置降级，防御工具（如 511360/511990）可能无法识别，请显式传入 config"
+        )
     for key in ("odds", "erp", "trend", "risk_state"):
         for reason in signals[key].get("reasons") or []:
             reasons.append(f"[{key}] {reason}")
@@ -886,6 +895,16 @@ def build_decision_snapshot(
             f"核心持仓缺少有效价格（报价超龄/无价格历史）：{'、'.join(context['core_price_missing_holdings'])}；"
             "阻断买入，已知价格持仓的风险递减卖出继续"
         )
+    orders_blocked_reason: str | None = None
+    if control.get("requires_current_equity"):
+        orders_blocked_reason = (
+            "hard_constraint_mode=gradual 需要当前仓位计算逐月降仓步长，但 current_equity 不可推导："
+            "已阻断订单，请显式传入 --current-equity（zero 模式仍按硬约束全额清算）"
+        )
+    guardrail_triggered = bool(
+        int(budget["guardrail"].get("level") or 0) > 0
+        or str(control.get("action") or "none") not in ("none", "restrict_new_buys")
+    )
     rebalance_result = build_core_rebalance(
         execution_target,
         policy_obj,
@@ -897,6 +916,8 @@ def build_decision_snapshot(
         allow_buys=bool(control.get("new_buys_allowed", True)),
         trading_dates=context["trading_dates"],
         block_reason=block_reason,
+        guardrail_triggered=guardrail_triggered,
+        orders_blocked_reason=orders_blocked_reason,
     )
     core_allocations = rebalance_result["core_allocations"]
     core_allocations["decision_equity_target"] = round(target, 6)
@@ -927,8 +948,9 @@ def build_decision_snapshot(
     if block_reason:
         reasons.append(f"[orders] 买入阻断：{block_reason}")
     if core_allocations.get("core_valuation_incomplete"):
+        label = str(core_allocations.get("core_valuation_label") or "核心")
         reasons.append(
-            "[valuation] 核心估值不完整（缺价："
+            f"[valuation] {label}估值不完整（缺价："
             + "、".join(core_allocations.get("core_missing_prices") or [])
             + "）：买入/目标差额单停用；仅当执行目标为 0 时对已定价核心全额卖出，"
             "执行目标 > 0 时按执行目标比例减仓已定价核心持仓"
@@ -937,13 +959,19 @@ def build_decision_snapshot(
         reasons.append(
             "[valuation] 非核心缺价仅告警（缺价："
             + "、".join(core_allocations.get("non_core_missing_prices") or [])
-            + "）：允许按已知资产的目标差额买入，停用目标差额卖出以避免超卖"
+            + "）：允许按已知资产的目标差额买入（受剩余核心预算封顶），停用正常目标差额卖出以避免超卖；"
+            "护栏触发或执行目标为 0 的风险递减卖出仍放行"
         )
+    if orders_blocked_reason:
+        reasons.append(f"[orders] 订单阻断：{orders_blocked_reason}")
+    current_equity_valuation_note = ""
     if current_equity_valuation == "upper_bound":
-        reasons.append(
-            "[equity] 非核心持仓缺价按 0 计入总资产，current_equity 为 upper_bound（偏高）；"
-            "目标差额卖出已停用，不造成超卖"
+        current_equity_valuation_note = (
+            "非核心持仓缺价按 0 计入总资产，current_equity 为 upper_bound（上限估计）："
+            "偏差 = 缺失非核心市值 / (已知总资产 + 缺失非核心市值)，真实仓位 = "
+            "核心市值 / (已知总资产 + 缺失非核心市值) ≤ 当前值；目标差额卖出已停用，不会超卖"
         )
+        reasons.append(f"[equity] {current_equity_valuation_note}")
     if context.get("non_core_price_missing_holdings"):
         reasons.append(
             f"[prices] 非核心持仓缺少有效价格（不阻断核心订单）：{'、'.join(context['non_core_price_missing_holdings'])}"
@@ -975,6 +1003,7 @@ def build_decision_snapshot(
         "confidence": combined["confidence"],
         "current_equity": round(current_eq, 6) if current_eq is not None else None,
         "current_equity_valuation": current_equity_valuation,
+        "current_equity_valuation_note": current_equity_valuation_note,
         "current_equity_source": current_eq_source,
         "valuation_incomplete": {
             "any": bool(core_allocations.get("valuation_incomplete")),
@@ -1002,7 +1031,8 @@ def build_decision_snapshot(
         "budget": budget,
         "reentry": reentry,
         "core_allocations": core_allocations,
-        "config_loaded": config is not None and bool((config or {}).get("instruments")),
+        "config_loaded": config_loaded,
+        "config_load_error": config_load_error,
         "orders": orders,
         "rebalance": rebalance,
         "data_ages": data_ages,

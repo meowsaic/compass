@@ -230,6 +230,8 @@ def cmd_decide(args: argparse.Namespace) -> None:
     )
     if rebalance.get("blocked_reason"):
         print(f"买入阻断：{rebalance['blocked_reason']}")
+    if rebalance.get("orders_blocked_reason"):
+        print(f"订单阻断：{rebalance['orders_blocked_reason']}")
     for order in orders[:12]:
         print(
             f"  · {order['side']} {order['code']} {order['name']} {order['shares']} 份 @ {order['price']:.3f}"

@@ -348,27 +348,54 @@ def apply_guardrail_control(
     if hard:
         # 20% 硬约束：目标始终封顶 0；gradual 只影响执行步长，不能抬高目标
         policy_target = 0.0
-        if hard_mode == "zero" or current is None:
+        if hard_mode == "zero":
             execution_target = 0.0
-            action = "hard_zero" if hard_mode == "zero" else "stop_new_buys_and_gradual_reduce"
+            action = "hard_zero"
             reason = (
                 f"{name}触发：组合回撤达到 20% 硬约束，目标封顶 0；"
                 "已有持仓的实际卖出执行不在本块生成调仓单"
             )
-        else:
-            execution_target = _clamp(max(0.0, current - max_decrease), min_equity, max_equity)
-            action = "stop_new_buys_and_gradual_reduce"
-            reason = (
-                f"{name}触发：组合回撤达到 20% 硬约束，目标封顶 0；"
-                f"gradual 仅逐步执行（当前 {current:.1%} → 本月执行 {execution_target:.1%}，每月最多降 {max_decrease:.0%}）"
-            )
-        changed = abs(desired) > EPS or (current is not None and current > EPS)
+            return {
+                **base,
+                "action": action,
+                "new_buys_allowed": False,
+                "applied": abs(desired) > EPS or (current is not None and current > EPS),
+                "forced_zero": True,
+                "target": policy_target,
+                "execution_target": 0.0,
+                "requires_current_equity": False,
+                "reason": reason,
+            }
+        if current is None:
+            # gradual 必须知道当前仓位才能按月降仓；不可推导时阻断订单，不得静默全额清仓
+            return {
+                **base,
+                "action": "blocked_gradual_missing_current_equity",
+                "new_buys_allowed": False,
+                "applied": False,
+                "forced_zero": True,
+                "requires_current_equity": True,
+                "target": policy_target,
+                "execution_target": 0.0,
+                "reason": (
+                    f"{name}触发：组合回撤达到 20% 硬约束，目标封顶 0；"
+                    "hard_constraint_mode=gradual 需要当前仓位才能计算逐月降仓步长，"
+                    "但当前仓位不可推导：已阻断订单，请显式传入 --current-equity"
+                ),
+            }
+        execution_target = _clamp(max(0.0, current - max_decrease), min_equity, max_equity)
+        action = "stop_new_buys_and_gradual_reduce"
+        reason = (
+            f"{name}触发：组合回撤达到 20% 硬约束，目标封顶 0；"
+            f"gradual 仅逐步执行（当前 {current:.1%} → 本月执行 {execution_target:.1%}，每月最多降 {max_decrease:.0%}）"
+        )
         return {
             **base,
             "action": action,
             "new_buys_allowed": False,
-            "applied": changed,
+            "applied": current > EPS,
             "forced_zero": True,
+            "requires_current_equity": False,
             "target": policy_target,
             "execution_target": round(execution_target, 6),
             "reason": reason,

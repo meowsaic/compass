@@ -247,6 +247,8 @@ def build_core_rebalance(
     allow_buys: bool = True,
     trading_dates: list[Any] | tuple[Any, ...] | pd.DatetimeIndex | None = None,
     block_reason: str | None = None,
+    guardrail_triggered: bool = False,
+    orders_blocked_reason: str | None = None,
 ) -> dict[str, Any]:
     """生成 core_allocations 与持仓感知的调仓单。"""
     ts = pd.Timestamp(as_of).normalize()
@@ -463,21 +465,31 @@ def build_core_rebalance(
     intents: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     valuation_warnings: list[str] = []
+    defensive_codes = {str(item["code"]) for item in defensive_holdings}
+    has_defensive_missing = any(code in defensive_codes for code in core_missing_price_codes)
+    core_valuation_label = "核心/防御" if has_defensive_missing else "核心"
     if core_valuation_incomplete:
         valuation_warnings.extend(
-            f"核心持仓 {code} 缺少有效价格（核心估值不完整，买入/目标差额单停用）"
+            f"{core_valuation_label}持仓 {code} 缺少有效价格（{core_valuation_label}估值不完整，买入/目标差额单停用）"
             for code in core_missing_price_codes
         )
     if non_core_valuation_incomplete:
         valuation_warnings.extend(
-            f"非核心持仓 {code} 缺少有效价格（非核心缺价仅告警：允许目标差额买入，停用目标差额卖出）"
+            f"非核心持仓 {code} 缺少有效价格（非核心缺价仅告警：允许目标差额买入，停用正常目标差额卖出）"
             for code in non_core_missing_price_codes
         )
     if block_reason:
         skipped.append({"code": "*", "side": "buy", "reason": str(block_reason)})
         allow_buys = False
+    if orders_blocked_reason:
+        skipped.append({"code": "*", "side": "*", "reason": str(orders_blocked_reason)})
+        orders_blocked = True
+    else:
+        orders_blocked = False
     # 清算语义以执行目标（本函数 equity_target）为准，而不是决策目标
     execution_target = float(equity_target)
+    # 非核心缺价：正常目标差额卖出停用；执行目标为 0 的全额清算或护栏触发的风险递减减仓仍放行
+    allow_risk_reduction_sells = bool(execution_target <= EPS or guardrail_triggered)
     exposures: list[str] = []
     seen_exp: set[str] = set()
     for item in core_etfs:
@@ -485,7 +497,7 @@ def build_core_rebalance(
         if exp not in seen_exp:
             seen_exp.add(exp)
             exposures.append(exp)
-    if core_valuation_incomplete:
+    if core_valuation_incomplete and not orders_blocked:
         core_defs_by_code = {str(item["code"]): item for item in core_etfs}
         # 已定价核心持仓：主力 + 替代；缺价持仓跳过并保留警告
         priced_core: list[tuple[dict[str, Any], dict[str, Any], float, str]] = []
@@ -596,7 +608,7 @@ def build_core_rebalance(
                     "is_core_incomplete_reduce": target_mode == "reduce_to_execution_target",
                 }
             )
-    for exposure in ([] if core_valuation_incomplete else exposures):
+    for exposure in ([] if (core_valuation_incomplete or orders_blocked) else exposures):
         group = [item for item in core_etfs if str(item["exposure"]) == exposure]
         group_target = sum(total_assets * float(target_by_code[str(item["code"])]) for item in group)
         sub_items = substitutes_by_exposure.get(exposure, [])
@@ -673,16 +685,20 @@ def build_core_rebalance(
                     }
                 )
             else:
-                if non_core_valuation_incomplete:
+                if non_core_valuation_incomplete and not allow_risk_reduction_sells:
                     skipped.append(
                         {
                             "code": code,
                             "side": "sell",
-                            "reason": "非核心持仓缺有效价格（仅告警）：停用目标差额卖出，避免按低估总资产超卖",
+                            "reason": "非核心持仓缺有效价格（仅告警）：停用正常目标差额卖出，避免按低估总资产超卖",
                         }
                     )
                     continue
-                sell_amount = min(-delta_i, listed_value)
+                if non_core_valuation_incomplete and allow_risk_reduction_sells and execution_target <= EPS:
+                    # 目标为 0 的全额清算按实际份额放行
+                    sell_amount = listed_value
+                else:
+                    sell_amount = min(-delta_i, listed_value)
                 if sell_amount <= EPS:
                     continue
                 price = prices_map.get(code) or (float(listed["price"]) if listed and listed["price"] > 0 else None)
@@ -716,12 +732,12 @@ def build_core_rebalance(
         remaining = sub_excess
         if remaining <= EPS:
             continue
-        if non_core_valuation_incomplete:
+        if non_core_valuation_incomplete and not allow_risk_reduction_sells:
             skipped.append(
                 {
                     "code": "*",
                     "side": "sell",
-                    "reason": "非核心持仓缺有效价格（仅告警）：停用目标差额卖出（含替代减仓），避免按低估总资产超卖",
+                    "reason": "非核心持仓缺有效价格（仅告警）：停用正常目标差额卖出（含替代减仓），避免按低估总资产超卖",
                 }
             )
             continue
@@ -766,6 +782,19 @@ def build_core_rebalance(
     sell_notional_total = 0.0
     buy_notional_total = 0.0
     total_fees = 0.0
+    # 非核心缺价时：买入受剩余核心权益预算封顶（跨 exposure 共用），避免低估总资产导致破 80% 上限
+    if non_core_valuation_incomplete:
+        core_target_value = sum(
+            total_assets * float(target_by_code[str(item["code"])]) for item in core_etfs
+        )
+        current_core_known = sum(
+            float(item["value"])
+            for item in holdings_list
+            if holding_bucket(item) in ("a_share_broad", "overseas_broad", "gold_commodity")
+        )
+        remaining_buy_budget = max(0.0, core_target_value - current_core_known)
+    else:
+        remaining_buy_budget = float("inf")
 
     def make_order(intent: dict[str, Any], qty: int, price: float, notional: float, fee: float, reason: str) -> dict[str, Any]:
         item = intent["public_item"]
@@ -833,7 +862,17 @@ def build_core_rebalance(
 
     for intent in [i for i in intents if i["side"] == "buy"]:
         price = round(float(intent["price"]), 4)
-        qty = int(math.floor((intent["desired_notional"] + EPS) / price / lot)) * lot
+        allowed_notional = min(float(intent["desired_notional"]), remaining_buy_budget)
+        if allowed_notional <= EPS:
+            skipped.append(
+                {
+                    "code": intent["code"],
+                    "side": "buy",
+                    "reason": "剩余核心权益预算不足（非核心缺价下按执行目标封顶），跳过买入",
+                }
+            )
+            continue
+        qty = int(math.floor((allowed_notional + EPS) / price / lot)) * lot
         if qty <= 0:
             skipped.append({"code": intent["code"], "side": "buy", "reason": f"不足一手（{lot} 份），跳过"})
             continue
@@ -868,6 +907,7 @@ def build_core_rebalance(
         notional = round(qty * price, 2)
         fee = round(max(notional * fee_rate, min_fee), 2)
         cash = round(cash - notional - fee, 2)
+        remaining_buy_budget = max(0.0, remaining_buy_budget - notional)
         buy_notional_total += notional
         total_fees += fee
         orders.append(
@@ -891,6 +931,7 @@ def build_core_rebalance(
         "valuation_incomplete": bool(valuation_incomplete),
         "core_valuation_incomplete": bool(core_valuation_incomplete),
         "non_core_valuation_incomplete": bool(non_core_valuation_incomplete),
+        "core_valuation_label": core_valuation_label,
         "core_missing_prices": core_missing_price_codes,
         "non_core_missing_prices": non_core_missing_price_codes,
         "valuation_missing_prices": core_missing_price_codes + non_core_missing_price_codes,
@@ -936,6 +977,7 @@ def build_core_rebalance(
         "buys_allowed": bool(allow_buys),
         "blocked_reason": block_reason,
         "buys_blocked_reason": block_reason,
+        "orders_blocked_reason": orders_blocked_reason,
         "valuation_incomplete": bool(valuation_incomplete),
         "core_valuation_incomplete": bool(core_valuation_incomplete),
         "non_core_valuation_incomplete": bool(non_core_valuation_incomplete),
