@@ -249,6 +249,7 @@ def build_core_rebalance(
     block_reason: str | None = None,
     guardrail_triggered: bool = False,
     orders_blocked_reason: str | None = None,
+    reserve_buy_fee_buffer: bool = False,
 ) -> dict[str, Any]:
     """生成 core_allocations 与持仓感知的调仓单。"""
     ts = pd.Timestamp(as_of).normalize()
@@ -664,6 +665,20 @@ def build_core_rebalance(
                 if price is None or price <= 0:
                     skipped.append({"code": code, "side": "buy", "reason": "缺少有效价格（报价超龄或缺失），跳过订单"})
                     continue
+                desired_notional = delta_i
+                if reserve_buy_fee_buffer:
+                    # 预留买入费用，确保成交后权益占比（按成交后扣费总资产）不超过目标上限
+                    fee_rate_buf = max(0.0, float(fee_rate))
+                    notional_cap = (
+                        desired_notional / (1.0 + fee_rate_buf) if fee_rate_buf > 0 else desired_notional
+                    )
+                    notional_cap = min(notional_cap, max(0.0, desired_notional - max(0.0, float(min_fee))))
+                    desired_notional = max(0.0, notional_cap)
+                    if desired_notional <= EPS:
+                        skipped.append(
+                            {"code": code, "side": "buy", "reason": "预留交易费用后买入额度不足，跳过订单"}
+                        )
+                        continue
                 intents.append(
                     {
                         "public_item": {
@@ -675,7 +690,7 @@ def build_core_rebalance(
                         },
                         "code": code,
                         "side": "buy",
-                        "desired_notional": delta_i,
+                        "desired_notional": desired_notional,
                         "price": round(float(price), 4),
                         "target_weight": float(target_by_code[code]),
                         "target_amount": target_i,

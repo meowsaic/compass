@@ -108,12 +108,19 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
     if int(portfolio.get("min_history_points", 2)) < 2:
         raise PolicyError("portfolio.min_history_points: 至少为 2")
     initial_buildup = policy.get("initial_buildup")
-    if initial_buildup is not None:
-        if not isinstance(initial_buildup, dict):
-            raise PolicyError("initial_buildup: 必须是对象")
-        cap = float(initial_buildup.get("cap", 0.40))
-        if not (0.0 < cap <= 0.8 + 1e-12):
-            raise PolicyError("initial_buildup.cap: 需满足 0 < cap <= 0.8")
+    if initial_buildup is None:
+        initial_buildup = {}
+    if not isinstance(initial_buildup, dict):
+        raise PolicyError("initial_buildup: 必须是对象")
+    raw_cap = initial_buildup.get("cap", 0.40)
+    try:
+        buildup_cap = float(raw_cap)
+    except (TypeError, ValueError) as exc:
+        raise PolicyError("initial_buildup.cap: 必须是数字") from exc
+    if not (0.0 < buildup_cap <= 0.8 + 1e-12):
+        raise PolicyError("initial_buildup.cap: 需满足 0 < cap <= 0.8")
+    if buildup_cap < lo - 1e-12:
+        raise PolicyError("initial_buildup.cap: 不能小于 core_equity.min（否则首次建仓上限会被抬高）")
     prices = policy.get("prices") or {}
     if int(prices.get("max_age_days", 5)) < 0:
         raise PolicyError("prices.max_age_days: 不能为负")
