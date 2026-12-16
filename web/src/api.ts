@@ -156,13 +156,22 @@ export interface DatasetItem {
 
 export interface DataQualityPayload {
   checked_at?: string
+  analysis_ready?: boolean
   decision_ready?: boolean
+  blockers?: DatasetIssue[]
+  warnings?: DatasetIssue[]
+  decision_issues?: DatasetIssue[]
   status?: string
+  analysis_status?: string
+  decision_status?: string
   issue_count?: number
   blocking_issue_count?: number
+  decision_blocker_count?: number
+  decision_warning_count?: number
   issues?: DatasetIssue[]
   datasets?: DatasetItem[]
   definitions?: Record<string, any>
+  readiness_note?: Record<string, string>
   fetch_log?: Record<string, any>[]
   artifacts?: Record<string, any>[]
   verification?: Record<string, any>
@@ -176,6 +185,7 @@ const SNAPSHOT_FILES: Record<string, string> = {
   '/api/industries': 'industries',
   '/api/portfolio': 'portfolio',
   '/api/backtest': 'backtest',
+  '/api/decision': 'decision',
   '/api/decision-snapshots': 'decision-snapshots',
   '/api/industry-position': 'industry-position',
   '/api/source-health': 'source-health',
@@ -248,3 +258,5 @@ export const signed = (value: unknown, digits = 1) => {
   return `${n > 0 ? '+' : ''}${n.toFixed(digits)}`
 }
 export const shortDate = (value: unknown) => value ? String(value).slice(0, 10) : '—'
+export const readinessText = (value: unknown) => value === true ? '可用' : value === false ? '阻断' : '未知（旧快照未提供）'
+export const readinessTone = (value: unknown): 'good' | 'bad' | 'neutral' => value === true ? 'good' : value === false ? 'bad' : 'neutral'

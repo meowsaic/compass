@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { api, fmt, pct, shortDate, signed, SNAPSHOT } from '../api'
+import { api, fmt, pct, readinessText, readinessTone, shortDate, signed, SNAPSHOT } from '../api'
 import { DataTable, Empty, ErrorBox, JsonDetails, Loading, Metric, PageHeader, Panel, Status, usePolling } from '../components'
 
 export default function Overview({ navigate }: { navigate: (page: string) => void }) {
@@ -38,15 +38,41 @@ export default function Overview({ navigate }: { navigate: (page: string) => voi
     } catch (e) { setProfileMsg(e instanceof Error ? e.message : String(e)) } finally { setSaving(false) }
   }
 
-  const warningCount = Math.max(0, Number(quality.issue_count || 0) - Number(quality.blocking_issue_count || 0))
+  const analysisReadyLabel = readinessText(quality.analysis_ready)
+  const decisionReadyLabel = readinessText(quality.decision_ready)
+  const blockers = Array.isArray(quality.blockers) ? quality.blockers : []
+  const warnings = Array.isArray(quality.warnings) ? quality.warnings : []
+  const issueErrors = (quality.issues || []).filter((i: any) => i.severity === 'error')
+  const issueWarnings = (quality.issues || []).filter((i: any) => i.severity === 'warning')
+  const analysisBlockers = issueErrors.filter((i: any) => i.consumer !== 'decision')
+  const blockerItems = blockers.length ? blockers : issueErrors
+  const warningItems = issueWarnings.length ? issueWarnings : warnings
+  const decisionBlockerMessages = blockerItems.map((i: any) => i.message).filter(Boolean)
+  const decisionWarningMessages = warningItems.map((i: any) => i.message).filter(Boolean)
+  const analysisBlockerMessages = (analysisBlockers.length ? analysisBlockers : issueErrors).map((i: any) => i.message).filter(Boolean)
+  const warningCount = decisionWarningMessages.length
+  const decisionGateText = quality.decision_ready === false
+    ? `阻断 · ${quality.decision_blocker_count ?? blockerItems.length} 项`
+    : quality.decision_ready === true
+      ? (warningCount ? `可用 · ${warningCount} 项警告` : '可用')
+      : (warningCount ? `${decisionReadyLabel} · ${warningCount} 项警告` : decisionReadyLabel)
+  const warningGateText = quality.decision_ready === true ? '决策门禁可用' : `决策门禁${decisionReadyLabel}`
   if (loading && !data) return <Loading />
   if (error) return <ErrorBox error={error} onRetry={reload} />
   return <>
-    <PageHeader eyebrow="DECISION DESK / 决策台" description="ERP 决定权益总预算，固定桶比例决定内部结构。" actions={<Status tone={!quality.decision_ready ? 'bad' : warningCount ? 'warn' : 'good'}>{!quality.decision_ready ? `${quality.blocking_issue_count || 0} 项阻断` : warningCount ? `核心数据可用 · ${warningCount} 项警告` : '核心数据可用'}</Status>} />
+    <PageHeader
+      eyebrow="DECISION DESK / 决策台"
+      description="ERP 决定权益总预算，固定桶比例决定内部结构。"
+      actions={<>
+        <Status tone={readinessTone(quality.analysis_ready)}>分析门禁：{analysisReadyLabel}</Status>
+        <Status tone={quality.decision_ready === true ? (warningCount ? 'warn' : 'good') : readinessTone(quality.decision_ready)}>决策门禁：{decisionGateText}</Status>
+      </>}
+    />
     {fresh.stale && <div className="notice warn">分析产物可能过期：{fresh.reasons?.length ? fresh.reasons.join('；') : `数据截至 ${shortDate(fresh.as_of)}`}。</div>}
     {analysisTask?.status === 'failed' && <div className="notice bad">最近一次分析任务失败：{analysisTask.error?.message || analysisTask.message || '未知错误'}。下方仍是上一轮结论（生成于 {analysisStatus.artifact_generated_at || '—'}），请修复后重算。</div>}
-    {!quality.decision_ready && <div className="notice bad">当前数据质量检查未通过。{quality.issues?.slice(0, 3).map((i: any) => i.message).join('；')}</div>}
-    {quality.decision_ready && warningCount > 0 && <div className="notice warn">数据质量有 {warningCount} 项警告。{quality.issues?.filter((i: any) => i.severity === 'warning').slice(0, 3).map((i: any) => i.message).join('；')}</div>}
+    {quality.analysis_ready === false && <div className="notice bad">分析门禁未通过（analysis_ready=false，阻断 {quality.blocking_issue_count ?? analysisBlockerMessages.length} 项）。{analysisBlockerMessages.join('；')}</div>}
+    {quality.decision_ready === false && <div className="notice bad">决策门禁未通过（decision_ready=false，阻断 {quality.decision_blocker_count ?? blockerItems.length} 项）。{decisionBlockerMessages.slice(0, 10).join('；')}</div>}
+    {quality.decision_ready !== false && warningCount > 0 && <div className="notice warn">{warningGateText}，有 {warningCount} 项警告。{decisionWarningMessages.slice(0, 5).join('；')}</div>}
     <div className="metric-grid">
       <Metric label="ERP · 盈利收益率 − 10Y" value={fmt(analysis.erp, 2)} unit="%" note={`国债 ${fmt(analysis.treasury, 2)}% · ${shortDate(analysis.as_of?.treasury)}`} />
       <Metric label="权益目标" value={pct(analysis.equity_target, 0)} note={`防御目标 ${pct(analysis.defensive_target, 0)}`} tone="good" />
@@ -99,6 +125,8 @@ export default function Overview({ navigate }: { navigate: (page: string) => voi
           <div><span>分析生成</span><b>{analysis.generated_at || '—'}</b></div>
           <div><span>配置版本</span><b>{analysis.config_version || '—'}</b></div>
           <div><span>配置指纹</span><b className="mono">{String(data.config_hash || '').slice(0, 12) || '—'}</b></div>
+          <div><span>分析门禁</span><b>{analysisReadyLabel}</b></div>
+          <div><span>决策门禁</span><b>{decisionReadyLabel}</b></div>
           <div><span>数据问题</span><b>{quality.issue_count || 0} 项</b></div>
         </div>
         <JsonDetails data={{ config_hash: data.config_hash, freshness: data.freshness, quality: data.quality }} />

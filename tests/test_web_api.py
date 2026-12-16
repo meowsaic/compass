@@ -307,6 +307,11 @@ def test_api_data_and_overview_decision_gold_blocker_contract(store, tmp_path, m
         assert snap_quality["decision_ready"] is False
         assert snap_quality["blocking_issue_count"] == 1
         assert snap_quality["decision_blocker_count"] == 1
+        decision_snap = json.loads((snapshot_dir / "decision.json").read_text(encoding="utf-8"))
+        assert decision_snap["schema"] == "decision_snapshot.v1"
+        assert decision_snap["data_quality"]["decision_ready"] is False
+        assert "blockers" in decision_snap["data_quality"]
+        assert "skipped" in decision_snap
     assert policy["core"]["gold_commodity"]["target_weight"] == 0.05
 
 
@@ -561,6 +566,202 @@ def test_web_reads_see_committed_snapshot_without_blocking_writer(tmp_path) -> N
     finally:
         conn.close()
     assert reader.market.latest_date("demo", "X") == "2026-01-02"
+
+
+def _seeded_web_client(store, tmp_path):
+    import json
+
+    from compass.config import save_config
+    from compass.paths import CONFIG
+
+    _seed_quality_inputs(store)
+    raw = json.loads(CONFIG.read_text(encoding="utf-8"))
+    config_path = tmp_path / "decision-config.json"
+    save_config(raw, config_path)
+    # 与真实 Web 一致：读路径使用只读 Store，不持有可写连接。
+    context = AppContext.open(store.path, config_path)
+    return TestClient(create_app(context)), raw, config_path
+
+
+def test_decision_endpoint_returns_full_snapshot_and_caches(store, tmp_path, monkeypatch) -> None:
+    import compass.services.decision as decision_service
+
+    client, _, _ = _seeded_web_client(store, tmp_path)
+    real = decision_service.build_decision_snapshot
+    calls = {"n": 0}
+
+    def counting(*args, **kwargs):
+        calls["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(decision_service, "build_decision_snapshot", counting)
+    with client as c:
+        response = c.get("/api/decision")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        for key in (
+            "equity_target", "execution_target", "risk_score", "signal_coverage",
+            "confidence", "signals", "guardrail", "portfolio", "drawdown",
+            "cash_basis", "core_allocations", "orders", "skipped", "rebalance",
+            "initial_buildup", "initial_buildup_cap", "initial_buildup_executed",
+            "valuation_incomplete", "data_quality", "config_conflicts",
+            "decision_policy_fingerprint", "reasons",
+        ):
+            assert key in body, key
+        signals = body["signals"]
+        assert set(signals) >= {"odds", "erp", "trend", "risk_state"}
+        odds = signals["odds"]
+        assert len(odds["indicators"]) == 6
+        assert odds["available_count"] + sum(
+            1 for item in odds["indicators"] if item["status"] != "ok"
+        ) == 6
+        assert body["data_quality"]["analysis_ready"] in (True, False)
+        assert body["data_quality"]["decision_ready"] in (True, False)
+        assert isinstance(body["data_quality"]["blockers"], list)
+        assert isinstance(body["data_quality"]["warnings"], list)
+        assert all(item.get("severity") == "error" for item in body["data_quality"]["blockers"])
+        assert all("message" in item for item in body["data_quality"]["warnings"])
+        assert calls["n"] == 1
+        # 同一 data_stamp + policy fingerprint + as_of 命中读时缓存。
+        cached = c.get("/api/decision")
+        assert cached.status_code == 200
+        assert cached.json()["as_of"] == body["as_of"]
+        assert calls["n"] == 1
+        # 不同 as_of 重新计算，不被默认日期缓存污染。
+        historical = c.get("/api/decision?as_of=2025-12-31")
+        assert historical.status_code == 200
+        assert historical.json()["as_of"] == "2025-12-31"
+        assert calls["n"] == 2
+        # 任意 policy 查询参数被忽略，仍使用服务端默认策略。
+        ignored = c.get("/api/decision?policy=/tmp/not-a-policy.json")
+        assert ignored.status_code == 200
+        assert calls["n"] == 2
+
+
+def test_decision_endpoint_rejects_unparseable_as_of(client) -> None:
+    response = client.get("/api/decision?as_of=bad-date")
+    assert response.status_code == 400
+    body = response.json()
+    assert body["error"]["code"] == "invalid_input"
+    assert "as_of" in body["error"]["message"]
+
+
+def test_cached_decision_snapshot_resolves_default_config(store, monkeypatch) -> None:
+    import json
+    from types import SimpleNamespace
+
+    import compass.config as config_module
+    import compass.services.decision as decision_service
+    from compass.paths import CONFIG
+
+    _seed_quality_inputs(store)
+    raw_gold_on = json.loads(CONFIG.read_text(encoding="utf-8"))
+    for bucket in raw_gold_on.get("buckets") or []:
+        if bucket.get("id") == "gold":
+            bucket["base"] = 0.05
+    raw_gold_off = json.loads(CONFIG.read_text(encoding="utf-8"))
+    current = {"raw": raw_gold_on}
+
+    def fake_load_config(*args, **kwargs):
+        return SimpleNamespace(raw=current["raw"])
+
+    monkeypatch.setattr(config_module, "load_config", fake_load_config)
+
+    with_gold = decision_service.cached_decision_snapshot(store, config=None)
+    assert with_gold["config_loaded"] is True
+    # 质量评估必须使用解析后的正式 config：config 黄金桶 > 0 而 gold 缺失 → 阻断 analysis
+    assert with_gold["data_quality"]["analysis_ready"] is False
+    assert any(
+        item.get("code") == "gold_missing_config"
+        for item in with_gold["data_quality"]["blocking_issues"]
+    )
+    assert with_gold["config_conflicts"]
+    # 配置指纹参与缓存键：切换到黄金权重为 0 的 config 后不能命中旧缓存。
+    current["raw"] = raw_gold_off
+    without_gold = decision_service.cached_decision_snapshot(store, config=None)
+    assert without_gold["data_quality"]["analysis_ready"] is True
+    assert not any(
+        item.get("code") == "gold_missing_config"
+        for item in without_gold["data_quality"]["blocking_issues"]
+    )
+
+
+def test_export_snapshot_relative_paths_do_not_false_positive_privacy_check(
+    store, tmp_path, monkeypatch
+) -> None:
+    import json
+
+    from compass.config import save_config
+    from compass.paths import CONFIG
+    from compass.services.snapshot import export_snapshot
+    from compass.storage.db import backup
+
+    _seed_quality_inputs(store)
+    raw = json.loads(CONFIG.read_text(encoding="utf-8"))
+    save_config(raw, tmp_path / "config.json")
+    (tmp_path / "data").mkdir()
+    backup(store.path, tmp_path / "data" / "compass.db")
+    monkeypatch.chdir(tmp_path)
+    output = tmp_path / "snapshot"
+    result = export_snapshot(output, db_path="data/compass.db", config_path="config.json")
+    assert result["file_count"] > 0
+    decision_file = output / "decision.json"
+    assert decision_file.exists()
+    decision_payload = json.loads(decision_file.read_text(encoding="utf-8"))
+    assert decision_payload["schema"] == "decision_snapshot.v1"
+
+
+def test_decision_endpoint_maps_policy_error_to_400(client, monkeypatch) -> None:
+    import compass.services.decision as decision_service
+    from compass.domain.decision.policy import PolicyError
+
+    def boom(*args, **kwargs):
+        raise PolicyError("决策层参数非法")
+
+    monkeypatch.setattr(decision_service, "load_decision_policy", boom)
+    response = client.get("/api/decision")
+    assert response.status_code == 400
+    body = response.json()
+    assert body["error"]["code"] == "invalid_input"
+    assert "决策层参数非法" in body["error"]["message"]
+
+
+def test_decision_endpoint_maps_unexpected_errors_to_500(client, monkeypatch) -> None:
+    import compass.services.decision as decision_service
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("decision exploded")
+
+    monkeypatch.setattr(decision_service, "build_decision_snapshot", boom)
+    with TestClient(client.app, raise_server_exceptions=False) as c:
+        response = c.get("/api/decision")
+    assert response.status_code == 500
+    body = response.json()
+    assert body["error"]["code"] == "internal_error"
+    assert body["error"]["message"]
+    assert body["error"]["error_id"]
+
+
+def test_decision_read_path_never_opens_writable_connections(
+    store, tmp_path, monkeypatch
+) -> None:
+    from compass.storage import db as db_module
+
+    client, _, _ = _seeded_web_client(store, tmp_path)
+    calls: list[tuple[bool, bool]] = []
+    real = db_module.connect
+
+    def spy(path=None, *, readonly=False, immutable=True):
+        calls.append((bool(readonly), bool(immutable)))
+        return real(path, readonly=readonly, immutable=immutable)
+
+    monkeypatch.setattr(db_module, "connect", spy)
+    with client as c:
+        response = c.get("/api/decision")
+    assert response.status_code == 200, response.text
+    assert calls
+    assert all(readonly for readonly, _ in calls), calls
+    assert all(not immutable for _, immutable in calls), calls
 
 
 def test_decision_snapshots_parse_only_latest_run_per_day(store, monkeypatch) -> None:

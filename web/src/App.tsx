@@ -3,6 +3,7 @@ import { api, SNAPSHOT } from './api'
 import { Drawer, Loading, Status } from './components'
 
 const Overview = lazy(() => import('./pages/Overview'))
+const Decision = lazy(() => import('./pages/Decision'))
 const Allocation = lazy(() => import('./pages/Allocation'))
 const Portfolio = lazy(() => import('./pages/Portfolio'))
 const Industries = lazy(() => import('./pages/Industries'))
@@ -12,6 +13,7 @@ const DataSettings = lazy(() => import('./pages/DataSettings'))
 
 const PAGES = [
   { id: 'overview', label: '总览', key: '1', group: '决策' },
+  { id: 'decision', label: '决策', key: '8', group: '决策' },
   { id: 'allocation', label: '配置', key: '2', group: '决策' },
   { id: 'portfolio', label: '持仓', key: '3', group: '执行' },
   { id: 'industries', label: '行业', key: '4', group: '研究' },
@@ -97,6 +99,7 @@ export default function App() {
         {SNAPSHOT && <div className="notice info snapshot-notice">这是基于本机数据生成的静态只读快照，不会自动刷新；交易、现金与策略参数均不能在此修改。所有金额仅用于个人记录与研究，不构成投资建议。</div>}
         <Suspense fallback={<Loading />}>
           {page === 'overview' && <Overview navigate={navigate} />}
+          {page === 'decision' && <Decision />}
           {page === 'allocation' && <Allocation />}
           {page === 'portfolio' && <Portfolio />}
           {page === 'industries' && <Industries />}

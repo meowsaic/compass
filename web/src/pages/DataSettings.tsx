@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { api, fmt, shortDate, type DataQualityPayload, type DatasetItem } from '../api'
+import { api, fmt, readinessText, readinessTone, shortDate, type DataQualityPayload, type DatasetItem } from '../api'
 import { DataTable, Empty, ErrorBox, Loading, PageHeader, Panel, Segmented, Status, usePolling } from '../components'
 
 const CATEGORY_ORDER = ['核心估值', '市场与宏观', '资金面与 ETF', '基金持仓研究', '赔率与另类资产', '其他']
@@ -100,12 +100,37 @@ export default function DataSettings() {
   if (loading && !data) return <Loading />
   if (error) return <ErrorBox error={error} onRetry={reload} />
   const verification = data?.verification || {}
+  const analysisReadyLabel = readinessText(data?.analysis_ready)
+  const decisionReadyLabel = readinessText(data?.decision_ready)
+  const qualityBlockers = Array.isArray(data?.blockers) ? data!.blockers : []
+  const qualityWarnings = Array.isArray(data?.warnings) ? data!.warnings : []
+  const errorIssues = issues.filter((i: any) => i.severity === 'error')
+  const warningIssues = issues.filter((i: any) => i.severity === 'warning')
+  const analysisErrors = errorIssues.filter((i: any) => i.consumer !== 'decision')
+  const blockerItems = qualityBlockers.length ? qualityBlockers : errorIssues
+  const warningItems = warningIssues.length ? warningIssues : qualityWarnings
+  const decisionBlockerMessages = blockerItems.map((i: any) => i.message).filter(Boolean)
+  const analysisBlockerMessages = (analysisErrors.length ? analysisErrors : errorIssues).map((i: any) => i.message).filter(Boolean)
+  const warningMessages = warningItems.map((i: any) => i.message).filter(Boolean)
+  const warningCount = warningMessages.length
+  const blockerCount = errorIssues.length || qualityBlockers.length
+  const warningGateText = data?.decision_ready === true ? '决策门禁可用' : `决策门禁${decisionReadyLabel}`
   return <>
     <PageHeader eyebrow="DATA / 数据与维护" description="原始观测、抓取日志与派生结果分开保存。" actions={<><button className="button secondary" disabled={!!busy} onClick={() => runTask('recalculate')}>{busy === 'recalculate' ? '重算中…' : '仅本地重算'}</button><button className="button primary" disabled={!!busy} onClick={() => runTask('update')}>{busy === 'update' ? '更新中…' : '在线更新核心数据'}</button></>} />
     {message && <div className={`notice ${message.includes('失败') ? 'bad' : 'info'}`} role="status">{message}{taskId && <span className="mono"> · 任务 {taskId}</span>}</div>}
+    {data?.analysis_ready === false && <div className="notice bad">分析门禁未通过（analysis_ready=false，阻断 {data?.blocking_issue_count ?? analysisBlockerMessages.length} 项）。{analysisBlockerMessages.slice(0, 10).join('；')}</div>}
+    {data?.decision_ready === false && <div className="notice bad">决策门禁未通过（decision_ready=false，阻断 {data?.decision_blocker_count ?? blockerItems.length} 项）。{decisionBlockerMessages.slice(0, 10).join('；')}</div>}
+    {data?.decision_ready !== false && warningCount > 0 && <div className="notice warn">{warningGateText}，有 {warningCount} 项警告。{warningMessages.slice(0, 5).join('；')}</div>}
     <div className="metric-grid compact">
-      <div className="mini-card"><span>数据决策状态</span><Status tone={data?.decision_ready ? 'good' : 'bad'}>{data?.decision_ready ? '核心覆盖可用' : `${data?.blocking_issue_count ?? 0} 项阻断`}</Status></div>
-      <div className="mini-card"><span>质量问题</span><b>{data?.issue_count || 0}</b><small>{issues.filter((i: any) => i.severity === 'warning').length} 个警告</small></div>
+      <div className="mini-card">
+        <span>门禁状态</span>
+        <div style={{ display: 'grid', gap: 6 }}>
+          <Status tone={readinessTone(data?.analysis_ready)}>分析门禁：{analysisReadyLabel}</Status>
+          <Status tone={readinessTone(data?.decision_ready)}>决策门禁：{decisionReadyLabel}</Status>
+        </div>
+        <small>阻断 {blockerCount} · 警告 {warningCount}</small>
+      </div>
+      <div className="mini-card"><span>质量问题</span><b>{data?.issue_count || 0}</b><small>{warningCount} 个警告</small></div>
       <div className="mini-card"><span>SQLite 完整性</span><Status tone={verification.checks?.integrity ? 'good' : 'bad'}>{verification.checks?.integrity ? 'ok' : '异常'}</Status></div>
       <div className="mini-card"><span>外键 / 元数据</span><Status tone={verification.ok ? 'good' : 'warn'}>{verification.ok ? '通过' : '有不一致'}</Status></div>
       <div className="mini-card"><span>Schema</span><b>v{verification.schema_version}</b><small>检查时间 {shortDate(data?.checked_at)}</small></div>
