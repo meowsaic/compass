@@ -47,7 +47,7 @@ def _flows_summary(payload: dict[str, Any]) -> list[dict[str, str]]:
             {
                 "label": "宽基ETF 20日净申购",
                 "value": f"{sum(broad_net):+,.0f} 亿",
-                "note": "份额×收盘价近似",
+                "note": "份额流代理·份额×收盘价近似",
             }
         )
     position = (payload.get("fund_position") or {}).get("latest") or {}

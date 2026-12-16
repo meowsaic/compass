@@ -326,9 +326,9 @@ def cmd_flows(args: argparse.Namespace) -> None:
         missing_note = f"；配置无数据 {len(missing_codes)} 只（{', '.join(missing_codes[:5])}）" if missing_codes else ""
         shares_asof = nv["as_of"].get("shares") or "—"
         print(
-            f"[国家队] 份额截至 {shares_asof}：宽基合计 {shares_text}，"
+            f"[国家队] 份额流代理（非确认持仓）截至 {shares_asof}：宽基合计 {shares_text}，"
             f"近 20 日净申购 {net_text}{stale_note}；"
-            f"定期报告持仓 {len(nv['holders'])} 只（最新报告期 {nv['as_of']['holders'] or '—'}{period_note}）{missing_note}"
+            f"定期报告确认持仓 {len(nv['holders'])} 只（最新报告期 {nv['as_of']['holders'] or '—'}{period_note}）{missing_note}"
         )
     else:
         print("[国家队] 暂无数据")

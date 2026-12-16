@@ -299,7 +299,8 @@ class MarketStore:
             ).fetchall()
         return {str(r["ref"]): str(r["name"] or "") for r in rows}
 
-    def upsert_nt_holders(self, df: pd.DataFrame) -> int:
+    def upsert_nt_holders(self, df: pd.DataFrame, *, replace: bool = False) -> int:
+        """写入报告期十大持有人；replace=True 时按 (code, period) 整期替换，避免修订后残留旧持有人。"""
         if df is None or df.empty:
             return 0
         rows = [
@@ -312,6 +313,12 @@ class MarketStore:
             for _, r in df.iterrows()
         ]
         with db.transaction(self.path) as conn:
+            if replace:
+                keys = sorted({(row[0], row[1]) for row in rows})
+                conn.executemany(
+                    "DELETE FROM nt_holders WHERE code=? AND period=?",
+                    keys,
+                )
             conn.executemany(
                 "INSERT OR REPLACE INTO nt_holders(code,period,holder,shares,pct,grp) VALUES(?,?,?,?,?,?)",
                 rows,
