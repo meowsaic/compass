@@ -9,6 +9,9 @@
   "portfolio": {
     "min_history_points": 2
   },
+  "initial_buildup": {
+    "cap": 0.4
+  },
   "prices": {
     "max_age_days": 5,
     "max_age_basis": "calendar_days",

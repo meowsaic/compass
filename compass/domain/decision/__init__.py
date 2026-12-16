@@ -12,6 +12,7 @@ from compass.domain.decision.budget import (
     apply_reentry,
     evaluate_budget,
     evaluate_guardrail,
+    initial_buildup_cap,
 )
 from compass.domain.decision.policy import (
     DEFAULT_POLICY_PATH,
@@ -52,6 +53,7 @@ __all__ = [
     "rebalance_window",
     "evaluate_guardrail",
     "evaluate_budget",
+    "initial_buildup_cap",
     "apply_reentry",
     "apply_guardrail_control",
     "apply_position_controls",

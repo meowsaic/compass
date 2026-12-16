@@ -10,6 +10,7 @@ import pytest
 from compass.domain.decision import (
     allocate_core_weights,
     apply_guardrail_control,
+    apply_position_controls,
     apply_reentry,
     build_core_rebalance,
     build_erp_score,
@@ -2095,6 +2096,458 @@ def test_p2_defensive_missing_price_wording_and_upper_bound_note(tmp_path) -> No
     assert any("核心/防御" in w for w in snap["core_allocations"]["valuation_warnings"])
     assert any("核心/防御估值不完整" in reason for reason in snap["reasons"])
     assert snap["current_equity"] is None
+
+
+def test_initial_buildup_new_account_allows_buys_capped_at_forty_percent(tmp_path, capsys) -> None:
+    from compass.cli import main
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    for code, price in (("510300", 4.0), ("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-31 15:00:00")
+    # 全新账户：无交易、无持仓、无 portfolio_nav，有 50000 现金
+    snap = build_decision_snapshot(store, as_of="2025-12-31", opening_cash=50000.0)
+    assert snap["initial_buildup"] is True
+    assert snap["initial_buildup_cap"] == pytest.approx(0.40)
+    assert "首次建仓" in snap["initial_buildup_reason"]
+    assert snap["drawdown"] is None
+    assert snap["portfolio_drawdown"] is None
+    assert snap["drawdown_source"] == "unavailable"
+    assert snap["guardrail"]["status"] == "unavailable"
+    assert snap["guardrail"]["level"] == 0
+    assert snap["guardrail"]["new_buys_allowed"] is True
+    assert snap["guardrail"]["executed_action"] == "initial_buildup"
+    assert snap["equity_target"] == pytest.approx(min(snap["budget"]["target"], 0.40), abs=1e-6)
+    assert snap["equity_target"] <= 0.40 + 1e-9
+    buys = [order for order in snap["orders"] if order["side"] == "buy"]
+    assert buys, "全新账户首次建仓应生成买单"
+    assert snap["rebalance"]["buys_allowed"] is True
+    assert any("首次建仓" in reason for reason in snap["reasons"])
+    json.dumps(snap, ensure_ascii=False, allow_nan=False)
+
+    # 策略 cap 可配置，且仍不超过 min(风险预算目标, cap)
+    policy = _policy()
+    policy["initial_buildup"]["cap"] = 0.30
+    capped = build_decision_snapshot(store, as_of="2025-12-31", opening_cash=50000.0, policy=policy)
+    assert capped["initial_buildup"] is True
+    assert capped["initial_buildup_cap"] == pytest.approx(0.30)
+    assert capped["equity_target"] <= 0.30 + 1e-9
+
+    assert snap["initial_buildup_executed"] is True
+    assert snap["orders_skipped_reason"] is None
+    total_assets = snap["core_allocations"]["total_assets"]
+    post_trade_equity = snap["rebalance"]["buy_notional"] / (total_assets - snap["rebalance"]["total_fees"])
+    assert post_trade_equity <= snap["initial_buildup_cap"] + 1e-9
+    assert snap["rebalance"]["buy_notional"] <= snap["initial_buildup_cap"] * total_assets + 1e-6
+
+    main(
+        [
+            "--db",
+            str(store.path),
+            "decide",
+            "--json",
+            "--as-of",
+            "2025-12-31",
+            "--opening-cash",
+            "50000",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["initial_buildup"] is True
+    assert payload["initial_buildup_cap"] == pytest.approx(0.40)
+    assert payload["guardrail"]["status"] == "unavailable"
+    assert payload["guardrail"]["new_buys_allowed"] is True
+    assert payload["equity_target"] <= 0.40 + 1e-9
+    assert any(order["side"] == "buy" for order in payload["orders"])
+
+    main(["--db", str(store.path), "decide", "--as-of", "2025-12-31", "--opening-cash", "50000"])
+    human = capsys.readouterr().out
+    assert "首次建仓：是" in human
+    assert "临时权益总仓位上限 40%" in human
+
+
+def test_initial_buildup_not_applied_with_holdings_without_nav(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    _add_transaction(store, tx_id="t1", date="2025-01-02", side="buy", code="510300", shares=100, price=10.0)
+    store.portfolio.set_cash(50000.0)
+    _add_quote(store, "510300", 10.0, "2025-12-31 15:00:00")
+    for code, price in (("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-31 15:00:00")
+    snap = build_decision_snapshot(store, as_of="2025-12-31", opening_cash=51000.0)
+    assert snap["initial_buildup"] is False
+    assert snap["initial_buildup_cap"] is None
+    assert snap["initial_buildup_reason"] is None
+    assert snap["guardrail"]["status"] == "unavailable"
+    assert snap["guardrail"]["new_buys_allowed"] is False
+    assert snap["guardrail"]["executed_action"] == "restrict_new_buys"
+    assert not any(order["side"] == "buy" for order in snap["orders"])
+
+    # 有持仓但缺价格：仍不得放宽为首次建仓
+    store2 = _seed_decision_store(tmp_path / "missing_price")
+    _add_transaction(store2, tx_id="t2", date="2025-01-02", side="buy", code="510300", shares=100, price=10.0)
+    store2.portfolio.set_cash(50000.0)
+    snap2 = build_decision_snapshot(store2, as_of="2025-12-31", opening_cash=51000.0)
+    assert snap2["initial_buildup"] is False
+    assert snap2["guardrail"]["new_buys_allowed"] is False
+    assert snap2["orders"] == []
+
+
+def test_initial_buildup_not_applied_with_explicit_or_observed_nav(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    # 显式 portfolio_nav：按现有护栏逻辑，不受首次建仓临时上限约束
+    store = _seed_decision_store(tmp_path / "explicit")
+    for code, price in (("510300", 4.0), ("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-31 15:00:00")
+    snap = build_decision_snapshot(
+        store,
+        as_of="2025-12-31",
+        opening_cash=50000.0,
+        current_equity=0.50,
+        portfolio_nav=[{"date": "2025-06-30", "nav": 1.0}, {"date": "2025-12-31", "nav": 1.0}],
+    )
+    assert snap["initial_buildup"] is False
+    assert snap["initial_buildup_cap"] is None
+    assert snap["guardrail"]["status"] == "ok"
+    assert snap["guardrail"]["new_buys_allowed"] is True
+    assert snap["portfolio_drawdown"] == pytest.approx(0.0)
+    assert snap["equity_target"] > 0.40
+
+    # observations:portfolio_nav 同样视为已有组合净值，不得判为全新账户
+    store2 = _seed_decision_store(tmp_path / "observed")
+    _add_portfolio_nav_dataset(store2, [("2025-06-30", 1.0), ("2025-12-31", 1.0)])
+    snap2 = build_decision_snapshot(store2, as_of="2025-12-31", opening_cash=50000.0)
+    assert snap2["initial_buildup"] is False
+    assert snap2["guardrail"]["status"] == "ok"
+    assert snap2["drawdown_source"] == "observations:portfolio_nav"
+
+
+def test_initial_buildup_cap_policy_validation() -> None:
+    bad = _policy()
+    bad["initial_buildup"]["cap"] = 0.0
+    with pytest.raises(PolicyError):
+        load_decision_policy(bad)
+
+    bad = _policy()
+    bad["initial_buildup"]["cap"] = -0.1
+    with pytest.raises(PolicyError):
+        load_decision_policy(bad)
+
+    bad = _policy()
+    bad["initial_buildup"]["cap"] = 0.81
+    with pytest.raises(PolicyError):
+        load_decision_policy(bad)
+
+    for value in ("abc", None, [], {}):
+        bad = _policy()
+        bad["initial_buildup"]["cap"] = value
+        with pytest.raises(PolicyError):
+            load_decision_policy(bad)
+
+    bad = _policy()
+    bad["initial_buildup"] = []
+    with pytest.raises(PolicyError):
+        load_decision_policy(bad)
+
+    # 缺失 initial_buildup 或 cap 时按默认 0.40 校验通过
+    missing_block = _policy()
+    missing_block.pop("initial_buildup")
+    assert load_decision_policy(missing_block)["core_equity"]["max"] == pytest.approx(0.8)
+    missing_cap = _policy()
+    missing_cap["initial_buildup"] = {}
+    assert load_decision_policy(missing_cap)["initial_buildup"] == {}
+
+    # 未配置 initial_buildup 时默认 cap=0.40，core_equity.min > 0.40 属预期冲突
+    default_conflict = _policy()
+    default_conflict.pop("initial_buildup")
+    default_conflict["core_equity"]["min"] = 0.5
+    with pytest.raises(PolicyError):
+        load_decision_policy(default_conflict)
+    default_conflict["initial_buildup"] = {"cap": 0.5}
+    assert load_decision_policy(default_conflict)["initial_buildup"]["cap"] == pytest.approx(0.5)
+
+    # cap 与 core_equity.min 冲突必须直接拒绝
+    conflict = _policy()
+    conflict["core_equity"]["min"] = 0.5
+    conflict["initial_buildup"]["cap"] = 0.4
+    with pytest.raises(PolicyError):
+        load_decision_policy(conflict)
+
+    equal_min = _policy()
+    equal_min["core_equity"]["min"] = 0.4
+    equal_min["initial_buildup"]["cap"] = 0.4
+    assert load_decision_policy(equal_min)["initial_buildup"]["cap"] == pytest.approx(0.4)
+
+    ok = _policy()
+    ok["initial_buildup"]["cap"] = 0.8
+    assert load_decision_policy(ok)["initial_buildup"]["cap"] == pytest.approx(0.8)
+
+
+def test_initial_buildup_min_equity_cannot_raise_cap(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    policy = _policy()
+    policy["core_equity"]["min"] = 0.5
+    policy["core_equity"]["max"] = 0.8
+    policy["initial_buildup"]["cap"] = 0.4
+    # 策略层冲突直接 PolicyError
+    with pytest.raises(PolicyError):
+        load_decision_policy(policy)
+    store = _seed_decision_store(tmp_path)
+    for code, price in (("510300", 4.0), ("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-31 15:00:00")
+    with pytest.raises(PolicyError):
+        build_decision_snapshot(store, as_of="2025-12-31", opening_cash=50000.0, policy=policy)
+
+    # 即使绕过校验直接传给控制层，首次建仓 clamp 上界仍只能是 min(cap, max_equity)
+    guard = evaluate_guardrail(None, policy)
+    control = apply_guardrail_control(0.5, 0.0, guard, policy, initial_buildup=True)
+    assert control["target"] == pytest.approx(0.4)
+    assert control["execution_target"] == pytest.approx(0.4)
+    assert control["new_buys_allowed"] is True
+    position = apply_position_controls(
+        0.5,
+        0.0,
+        portfolio_drawdown=None,
+        risk_score=0.6,
+        guardrail=guard,
+        policy=policy,
+        initial_buildup=True,
+    )
+    assert position["target"] == pytest.approx(0.4)
+    assert position["execution_target"] == pytest.approx(0.4)
+    assert position["reentry"]["status"] == "initial_buildup"
+    assert position["reentry"]["target"] == pytest.approx(0.4)
+
+    # 领域层直接调用也不能被 core_equity.min 抬到 0.5
+    prices = {"510300": 1.0, "563360": 1.0, "510500": 1.0, "512100": 1.0}
+    direct = build_core_rebalance(
+        0.4,
+        policy,
+        "2025-12-31",
+        cash=50000.0,
+        prices=prices,
+        reserve_buy_fee_buffer=True,
+        initial_buildup_cap=0.4,
+    )
+    alloc = direct["core_allocations"]
+    assert alloc["equity_target"] <= 0.4 + 1e-9
+    assert alloc["execution_target"] <= 0.4 + 1e-9
+    assert alloc["policy_equity_target"] <= 0.4 + 1e-9
+    buys = [order for order in direct["orders"] if order["side"] == "buy"]
+    assert buys
+    buy_notional = sum(order["notional"] for order in buys)
+    assert buy_notional <= 0.4 * 50000.0 + 1e-6
+    post_equity = buy_notional / (50000.0 - direct["rebalance"]["total_fees"])
+    assert post_equity <= 0.4 + 1e-9
+    # 即使调用方未传 initial_buildup_cap，分配层也不会因 min_equity 抬高给定目标
+    no_param = build_core_rebalance(
+        0.4,
+        policy,
+        "2025-12-31",
+        cash=50000.0,
+        prices=prices,
+        reserve_buy_fee_buffer=True,
+    )
+    assert no_param["core_allocations"]["equity_target"] <= 0.4 + 1e-9
+    assert no_param["core_allocations"]["execution_target"] <= 0.4 + 1e-9
+    no_param_buys = sum(o["notional"] for o in no_param["orders"] if o["side"] == "buy")
+    assert no_param_buys <= 0.4 * 50000.0 + 1e-6
+
+
+def test_initial_buildup_explicit_current_equity_blocks_rule(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    for code, price in (("510300", 4.0), ("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-31 15:00:00")
+    snap = build_decision_snapshot(
+        store, as_of="2025-12-31", opening_cash=50000.0, current_equity=0.9
+    )
+    assert snap["initial_buildup"] is False
+    assert snap["initial_buildup_cap"] is None
+    assert snap["guardrail"]["status"] == "unavailable"
+    assert snap["guardrail"]["new_buys_allowed"] is False
+    assert not any(order["side"] == "buy" for order in snap["orders"])
+    assert snap["reentry"]["status"] != "initial_buildup"
+
+    # 显式 current_equity=0 仍属于全新账户
+    zero = build_decision_snapshot(
+        store, as_of="2025-12-31", opening_cash=50000.0, current_equity=0.0
+    )
+    assert zero["initial_buildup"] is True
+    assert zero["guardrail"]["new_buys_allowed"] is True
+
+    # 控制层兜底：initial_buildup 标记 + current_equity > 0 不得放行买入
+    policy = _policy()
+    guard = evaluate_guardrail(None, policy)
+    control = apply_guardrail_control(0.4, 0.9, guard, policy, initial_buildup=True)
+    assert control["action"] == "restrict_new_buys"
+    assert control["new_buys_allowed"] is False
+
+
+def test_initial_buildup_stale_prices_explain_zero_orders(tmp_path, capsys) -> None:
+    from compass.cli import main
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    for code, price in (("510300", 4.0), ("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-20 15:00:00")  # 距 as_of 11 天 > 5
+    snap = build_decision_snapshot(store, as_of="2025-12-31", opening_cash=50000.0)
+    assert snap["initial_buildup"] is True
+    assert snap["orders"] == []
+    assert snap["initial_buildup_executed"] is False
+    assert snap["orders_skipped_reason"]
+    assert "缺少有效价格" in snap["orders_skipped_reason"]
+    assert "超龄" in snap["orders_skipped_reason"]
+    assert any("未生成订单" in reason and "缺少有效价格" in reason for reason in snap["reasons"])
+    json.dumps(snap, ensure_ascii=False, allow_nan=False)
+
+    main(
+        [
+            "--db",
+            str(store.path),
+            "decide",
+            "--json",
+            "--as-of",
+            "2025-12-31",
+            "--opening-cash",
+            "50000",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["initial_buildup"] is True
+    assert payload["initial_buildup_executed"] is False
+    assert payload["orders"] == []
+    assert "缺少有效价格" in payload["orders_skipped_reason"]
+
+    main(["--db", str(store.path), "decide", "--as-of", "2025-12-31", "--opening-cash", "50000"])
+    human = capsys.readouterr().out
+    assert "规则允许但未生成订单" in human
+    assert "缺少有效价格" in human
+
+
+def test_initial_buildup_partial_prices_reports_skipped_codes(tmp_path, capsys) -> None:
+    from compass.cli import main
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    _add_quote(store, "510300", 4.0, "2025-12-31 15:00:00")
+    for code, price in (("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-20 15:00:00")  # 超龄
+    snap = build_decision_snapshot(store, as_of="2025-12-31", opening_cash=50000.0)
+    assert snap["initial_buildup"] is True
+    buys = [order for order in snap["orders"] if order["side"] == "buy"]
+    assert [order["code"] for order in buys] == ["510300"]
+    assert snap["initial_buildup_executed"] is True
+    skipped = snap["orders_skipped_reason"]
+    assert skipped and all(code in skipped for code in ("563360", "510500", "512100"))
+    assert any("部分买单跳过" in reason and "563360" in reason for reason in snap["reasons"])
+    json.dumps(snap, ensure_ascii=False, allow_nan=False)
+
+    main(
+        [
+            "--db",
+            str(store.path),
+            "decide",
+            "--json",
+            "--as-of",
+            "2025-12-31",
+            "--opening-cash",
+            "50000",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["initial_buildup_executed"] is True
+    assert "563360" in payload["orders_skipped_reason"]
+
+    main(["--db", str(store.path), "decide", "--as-of", "2025-12-31", "--opening-cash", "50000"])
+    human = capsys.readouterr().out
+    assert "部分买单跳过" in human
+    assert "563360" in human
+
+
+def test_initial_buildup_fee_buffer_exact_forty_percent_with_min_fee(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    policy = _policy()
+    policy["rebalance"]["fee_rate"] = 0.0003
+    policy["rebalance"]["min_fee"] = 10.0
+    store = _seed_decision_store(tmp_path)
+    for code in ("510300", "563360", "510500", "512100"):
+        _add_quote(store, code, 1.0, "2025-12-31 15:00:00")
+    snap = build_decision_snapshot(
+        store, as_of="2025-12-31", opening_cash=50000.0, policy=policy
+    )
+    assert snap["initial_buildup"] is True
+    assert snap["equity_target"] == pytest.approx(0.40)
+    assert snap["execution_target"] == pytest.approx(0.40)
+    assert snap["initial_buildup_executed"] is True
+    buys = [order for order in snap["orders"] if order["side"] == "buy"]
+    assert len(buys) == 4
+    fee_sum = sum(order["fee"] for order in buys)
+    assert fee_sum >= 40.0
+    buy_notional = sum(order["notional"] for order in buys)
+    assert buy_notional + fee_sum <= 0.40 * 50000.0 + 1e-6
+    post_equity = buy_notional / (50000.0 - fee_sum)
+    assert post_equity <= 0.40 + 1e-9
+
+
+def test_initial_buildup_requires_positive_reconstructable_cash(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    for code, price in (("510300", 4.0), ("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-31 15:00:00")
+    zero_cash = build_decision_snapshot(store, as_of="2025-12-31", opening_cash=0.0)
+    assert zero_cash["initial_buildup"] is False
+    assert zero_cash["guardrail"]["new_buys_allowed"] is False
+    assert not any(order["side"] == "buy" for order in zero_cash["orders"])
+
+    negative_cash = build_decision_snapshot(store, as_of="2025-12-31", opening_cash=-100.0)
+    assert negative_cash["initial_buildup"] is False
+    assert negative_cash["cash_basis"]["reconstructable"] is False
+
+    # 历史 as_of 且无 opening_cash：现金不可重建，不得判为全新账户
+    store2 = _seed_decision_store(tmp_path / "historical")
+    store2.portfolio.set_cash(50000.0)
+    for code, price in (("510300", 4.0), ("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store2, code, price, "2025-12-31 15:00:00")
+    historical = build_decision_snapshot(store2, as_of="2025-12-31")
+    assert historical["cash_basis"]["reconstructable"] is False
+    assert historical["initial_buildup"] is False
+    assert historical["guardrail"]["new_buys_allowed"] is False
+
+
+def test_initial_buildup_single_point_and_future_nav_not_treated_as_new(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    for code, price in (("510300", 4.0), ("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-31 15:00:00")
+    single = build_decision_snapshot(
+        store,
+        as_of="2025-12-31",
+        opening_cash=50000.0,
+        portfolio_nav=[{"date": "2025-12-31", "nav": 1.0}],
+    )
+    assert single["initial_buildup"] is False
+    assert single["guardrail"]["status"] == "unavailable"
+
+    store2 = _seed_decision_store(tmp_path / "future_nav")
+    _add_portfolio_nav_dataset(store2, [("2026-01-15", 1.0), ("2026-02-15", 1.01)])
+    future = build_decision_snapshot(store2, as_of="2025-12-31", opening_cash=50000.0)
+    assert future["initial_buildup"] is False
+    assert future["guardrail"]["status"] == "unavailable"
+    assert future["drawdown"] is None
+
+    store3 = _seed_decision_store(tmp_path / "single_obs")
+    _add_portfolio_nav_dataset(store3, [("2025-12-31", 1.0)])
+    single_obs = build_decision_snapshot(store3, as_of="2025-12-31", opening_cash=50000.0)
+    assert single_obs["initial_buildup"] is False
+    assert single_obs["guardrail"]["status"] == "unavailable"
 
 
 def test_p2_config_load_failure_reported_in_reasons(tmp_path, monkeypatch) -> None:

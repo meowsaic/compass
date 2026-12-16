@@ -20,6 +20,17 @@ def _core_bounds(policy: dict[str, Any]) -> tuple[float, float]:
     return float(core.get("min", 0.0)), float(core.get("max", 0.8))
 
 
+def initial_buildup_cap(policy: dict[str, Any]) -> float:
+    """首次建仓临时上限：取 policy.initial_buildup.cap 且不超过 core_equity.max。"""
+    cfg = policy.get("initial_buildup") or {}
+    try:
+        cap = float(cfg.get("cap", 0.40))
+    except (TypeError, ValueError):
+        cap = 0.40
+    _, max_equity = _core_bounds(policy)
+    return max(0.0, min(cap, max_equity))
+
+
 def evaluate_guardrail(portfolio_drawdown: float | None, policy: dict[str, Any]) -> dict[str, Any]:
     """按当前组合回撤匹配 12%/18%/20% 三级护栏；无组合数据时返回 unavailable。"""
     budget_cfg = policy.get("budget") or {}
@@ -142,7 +153,7 @@ def evaluate_budget(
             f"对应容量 {remaining_capacity:.1%}"
         )
         reasons.append(guard["reason"])
-        reasons.append(f"压缩后核心权益目标 {target:.1%}（约束：{'、'.join(binding)}）")
+        reasons.append(f"封顶前核心权益目标 {target:.1%}（约束：{'、'.join(binding)}）")
 
     return {
         "risk_score": risk,
@@ -282,6 +293,8 @@ def apply_guardrail_control(
     current_equity: float | None,
     guardrail: dict[str, Any],
     policy: dict[str, Any],
+    *,
+    initial_buildup: bool = False,
 ) -> dict[str, Any]:
     """把护栏状态落到本期目标：unavailable 仅限新增；触发时停止新增/逐步降/硬约束。"""
     min_equity, max_equity = _core_bounds(policy)
@@ -307,6 +320,27 @@ def apply_guardrail_control(
         "target": round(desired, 6),
         "execution_target": round(desired, 6),
     }
+
+    if status == "unavailable" and initial_buildup and (current is None or current <= EPS):
+        cap = initial_buildup_cap(policy)
+        upper = min(cap, max_equity)
+        capped = max(0.0, min(float(desired_target), upper))
+        reason = (
+            "guardrail unavailable：全新账户无交易、无持仓、无组合净值，"
+            f"按首次建仓规则允许新增买入（权益总仓位临时上限 {upper:.0%}，"
+            "有组合净值/持仓历史后恢复 0–80% 护栏）；卖出逻辑不变"
+        )
+        return {
+            **base,
+            "action": "initial_buildup",
+            "new_buys_allowed": True,
+            "applied": capped > EPS,
+            "target": round(capped, 6),
+            "execution_target": round(capped, 6),
+            "initial_buildup": True,
+            "initial_buildup_cap": round(upper, 6),
+            "reason": reason,
+        }
 
     if status == "unavailable":
         new_buys_allowed = False
@@ -462,21 +496,27 @@ def apply_position_controls(
     risk_score: float | None,
     guardrail: dict[str, Any],
     policy: dict[str, Any],
+    initial_buildup: bool = False,
 ) -> dict[str, Any]:
-    """组合护栏控制与再入场/滞回的统一入口；护栏触发或不可用时禁止加仓。"""
+    """组合护栏控制与再入场/滞回的统一入口；护栏触发或不可用时禁止加仓（全新账户首次建仓除外）。"""
     status = str(guardrail.get("status") or "ok")
     if status == "unavailable" or guardrail.get("active"):
-        control = apply_guardrail_control(desired_target, current_equity, guardrail, policy)
+        control = apply_guardrail_control(
+            desired_target, current_equity, guardrail, policy, initial_buildup=initial_buildup
+        )
         reentry_cfg = policy.get("reentry") or {}
         control_reason = (
             "guardrail unavailable"
             if status == "unavailable"
             else f"护栏 {guardrail.get('name')} 触发"
         )
+        initial_control = status == "unavailable" and control.get("action") == "initial_buildup"
         reentry = {
-            "applicable": current_equity is not None,
+            "applicable": False if initial_control else current_equity is not None,
             "status": (
-                "blocked_guardrail_unavailable" if status == "unavailable" else "blocked_by_guardrail"
+                "initial_buildup"
+                if initial_control
+                else ("blocked_guardrail_unavailable" if status == "unavailable" else "blocked_by_guardrail")
             ),
             "applied": False,
             "current_equity": round(float(current_equity), 6) if current_equity is not None else None,
@@ -500,7 +540,11 @@ def apply_position_controls(
                     "threshold": float(reentry_cfg.get("min_gap", 0.05)),
                 },
             },
-            "reason": f"{control_reason}期间不应用再入场加仓，目标由护栏控制决定",
+            "reason": (
+                "首次建仓按临时权益上限直接执行，不应用再入场/滞回加仓步长"
+                if initial_control
+                else f"{control_reason}期间不应用再入场加仓，目标由护栏控制决定"
+            ),
         }
         return {
             "target": control["target"],

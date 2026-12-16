@@ -20,6 +20,7 @@ from compass.domain.decision import (
     combine_risk_score,
     evaluate_budget,
     flow_adjusted_drawdown,
+    initial_buildup_cap,
     load_decision_policy,
 )
 from compass.domain.decision.portfolio import normalize_price_history, price_on
@@ -645,17 +646,21 @@ def _load_portfolio_drawdown(
     portfolio_cfg = policy.get("portfolio") or {}
     min_points = int(portfolio_cfg.get("min_history_points", 2))
     if portfolio_nav is not None:
-        return flow_adjusted_drawdown(
+        result = flow_adjusted_drawdown(
             _coerce_nav_input(portfolio_nav),
             as_of,
             min_points=min_points,
             source="explicit_portfolio_nav",
         )
+        result["has_portfolio_nav"] = True
+        return result
+    saw_nav = False
     try:
         long = store.market.load_series("portfolio_nav", with_release=True)
     except Exception:  # noqa: BLE001
         long = pd.DataFrame()
     if long is not None and not long.empty:
+        saw_nav = True
         frame = long.copy()
         frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
         frame["available_date"] = pd.to_datetime(frame.get("available_date"), errors="coerce")
@@ -673,12 +678,14 @@ def _load_portfolio_drawdown(
             series_frame["value"] = pd.to_numeric(series_frame["value"], errors="coerce")
             series_frame = series_frame.dropna()
             if not series_frame.empty:
-                return flow_adjusted_drawdown(
+                result = flow_adjusted_drawdown(
                     series_frame,
                     as_of,
                     min_points=min_points,
                     source="observations:portfolio_nav",
                 )
+                result["has_portfolio_nav"] = True
+                return result
     return {
         "status": "unavailable",
         "drawdown": None,
@@ -690,11 +697,61 @@ def _load_portfolio_drawdown(
         "peak_date": None,
         "peak_value": None,
         "source": "unavailable",
+        "has_portfolio_nav": bool(saw_nav),
         "reason": (
-            "未提供显式 portfolio_nav（--portfolio-nav 或 observations:portfolio_nav）；"
-            "20% 护栏不接受账本现金/交易反推净值作为依据"
+            "observations:portfolio_nav 在 as_of 之前没有可用净值点"
+            if saw_nav
+            else (
+                "未提供显式 portfolio_nav（--portfolio-nav 或 observations:portfolio_nav）；"
+                "20% 护栏不接受账本现金/交易反推净值作为依据"
+            )
         ),
     }
+
+
+def _detect_initial_buildup(
+    context: dict[str, Any],
+    portfolio: dict[str, Any],
+    policy: dict[str, Any],
+    current_equity: float | None = None,
+) -> tuple[bool, float, str]:
+    """识别全新账户：无交易、无持仓、无组合净值（含 observations:portfolio_nav）且现金 > 0。"""
+    cap = initial_buildup_cap(policy)
+    if current_equity is not None and float(current_equity) > EPS:
+        return False, cap, ""
+    if context.get("transactions_all") or context.get("holdings"):
+        return False, cap, ""
+    if portfolio.get("has_portfolio_nav") or str(portfolio.get("source") or "unavailable") != "unavailable":
+        return False, cap, ""
+    if str(portfolio.get("status") or "unavailable") == "ok":
+        return False, cap, ""
+    cash_info = context.get("cash_info") or {}
+    if not cash_info.get("reconstructable"):
+        return False, cap, ""
+    cash = float(context.get("cash") or 0.0)
+    if cash <= EPS:
+        return False, cap, ""
+    reason = (
+        f"全新账户（无交易、无持仓、无组合净值），现金 {cash:.2f} > 0；"
+        "按风险预算首次建仓，有组合净值/持仓历史后恢复 0–80%"
+    )
+    return True, cap, reason
+
+
+def _summarize_skipped_orders(skipped: list[dict[str, Any]]) -> str:
+    grouped: dict[str, list[str]] = {}
+    for item in skipped:
+        reason = str(item.get("reason") or "").strip()
+        if not reason:
+            continue
+        codes = grouped.setdefault(reason, [])
+        code = str(item.get("code") or "")
+        if code and code != "*" and code not in codes:
+            codes.append(code)
+    parts = []
+    for reason, codes in grouped.items():
+        parts.append(f"{reason}（{'、'.join(codes)}）" if codes else reason)
+    return "；".join(parts)
 
 
 def _signal_envelope(
@@ -815,18 +872,39 @@ def build_decision_snapshot(
         if current_eq is None:
             current_equity_valuation = "unavailable"
 
+    initial_buildup, initial_buildup_cap_value, initial_buildup_reason = _detect_initial_buildup(
+        context, portfolio, policy_obj, current_equity=current_eq
+    )
+    budget_target = float(budget["target"])
+    if initial_buildup:
+        budget_target = min(budget_target, initial_buildup_cap_value)
     controls = apply_position_controls(
-        float(budget["target"]),
+        budget_target,
         current_eq,
         portfolio_drawdown=portfolio_dd,
         risk_score=risk_score_value if risk_score is not None else None,
         guardrail=budget["guardrail"],
         policy=policy_obj,
+        initial_buildup=initial_buildup,
     )
     target = float(controls["target"])
     execution_target = float(controls.get("execution_target", target))
     control = controls["guardrail_control"]
     reentry = controls["reentry"]
+    if initial_buildup and control.get("action") == "initial_buildup":
+        budget["guardrail"] = {
+            **budget["guardrail"],
+            "action": "initial_buildup",
+            "new_buys_allowed": True,
+            "reason": control.get("reason"),
+        }
+        budget["reasons"] = [
+            str(reason).replace(
+                "不应用剩余回撤预算压缩，仅限制新增买入",
+                "不应用剩余回撤预算压缩；本次按首次建仓规则放行新增买入",
+            )
+            for reason in budget.get("reasons") or []
+        ]
     guardrail = {
         **budget["guardrail"],
         "executed_action": control.get("action"),
@@ -880,6 +958,8 @@ def build_decision_snapshot(
     else:
         reasons.append(f"[portfolio] {portfolio.get('reason') or '组合回撤不可用'}")
     reasons.extend(budget.get("reasons") or [])
+    if initial_buildup:
+        reasons.append(f"[initial_buildup] {initial_buildup_reason}")
     reasons.append(f"[guardrail] {control.get('reason')}")
     reasons.append(f"[reentry] {reentry['reason']}")
     reasons.append(
@@ -903,7 +983,7 @@ def build_decision_snapshot(
         )
     guardrail_triggered = bool(
         int(budget["guardrail"].get("level") or 0) > 0
-        or str(control.get("action") or "none") not in ("none", "restrict_new_buys")
+        or str(control.get("action") or "none") not in ("none", "restrict_new_buys", "initial_buildup")
     )
     rebalance_result = build_core_rebalance(
         execution_target,
@@ -918,6 +998,8 @@ def build_decision_snapshot(
         block_reason=block_reason,
         guardrail_triggered=guardrail_triggered,
         orders_blocked_reason=orders_blocked_reason,
+        reserve_buy_fee_buffer=initial_buildup,
+        initial_buildup_cap=initial_buildup_cap_value if initial_buildup else None,
     )
     core_allocations = rebalance_result["core_allocations"]
     core_allocations["decision_equity_target"] = round(target, 6)
@@ -925,6 +1007,23 @@ def build_decision_snapshot(
     core_allocations["cash_reconstruction"] = context["cash_info"]
     orders = rebalance_result["orders"]
     rebalance = rebalance_result["rebalance"]
+    buy_orders = [order for order in orders if order.get("side") == "buy"]
+    initial_buildup_executed = bool(initial_buildup and buy_orders)
+    orders_skipped_reason: str | None = None
+    if not buy_orders:
+        skipped_items = list(rebalance.get("skipped") or [])
+        if skipped_items:
+            orders_skipped_reason = _summarize_skipped_orders(skipped_items)
+        elif initial_buildup:
+            orders_skipped_reason = (
+                "风险预算目标为 0，未生成买单"
+                if execution_target <= EPS
+                else "首次建仓规则允许，但未满足下单条件"
+            )
+    elif rebalance.get("skipped"):
+        skipped_items = [item for item in rebalance.get("skipped") or [] if item.get("side") in ("buy", "*")]
+        if skipped_items:
+            orders_skipped_reason = _summarize_skipped_orders(skipped_items)
     buckets = core_allocations["buckets"]
     reasons.append(
         f"[alloc] 核心权益执行目标 {execution_target:.1%} 分配："
@@ -945,6 +1044,13 @@ def build_decision_snapshot(
         f"（来源 {rebalance['trade_date_source']}），再平衡窗口内={rebalance['in_rebalance_window']}，"
         f"现金 {rebalance['cash_before']:.2f} → {rebalance['cash_after']:.2f}"
     )
+    if initial_buildup and not initial_buildup_executed:
+        reasons.append(
+            f"[initial_buildup] 首次建仓规则允许但未生成订单：{orders_skipped_reason or '未满足下单条件'}"
+        )
+    elif orders_skipped_reason:
+        label = "部分买单跳过" if buy_orders else "未生成买单"
+        reasons.append(f"[orders] {label}：{orders_skipped_reason}")
     if block_reason:
         reasons.append(f"[orders] 买入阻断：{block_reason}")
     if core_allocations.get("core_valuation_incomplete"):
@@ -1025,6 +1131,11 @@ def build_decision_snapshot(
             },
         },
         "cash_basis": context["cash_info"],
+        "initial_buildup": bool(initial_buildup),
+        "initial_buildup_cap": round(initial_buildup_cap_value, 6) if initial_buildup else None,
+        "initial_buildup_reason": initial_buildup_reason if initial_buildup else None,
+        "initial_buildup_executed": bool(initial_buildup_executed),
+        "orders_skipped_reason": orders_skipped_reason,
         "guardrail": guardrail,
         "guardrail_control": control,
         "signals": signals,
