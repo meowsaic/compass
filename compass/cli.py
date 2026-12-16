@@ -229,7 +229,7 @@ def cmd_decide(args: argparse.Namespace) -> None:
         f"现金 {float(rebalance.get('cash_before') or 0):.2f} → {float(rebalance.get('cash_after') or 0):.2f}"
     )
     if rebalance.get("blocked_reason"):
-        print(f"调仓单阻断：{rebalance['blocked_reason']}")
+        print(f"买入阻断：{rebalance['blocked_reason']}")
     for order in orders[:12]:
         print(
             f"  · {order['side']} {order['code']} {order['name']} {order['shares']} 份 @ {order['price']:.3f}"

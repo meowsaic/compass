@@ -1553,10 +1553,12 @@ def test_partial_missing_price_keeps_known_core_sells_and_non_core_missing_does_
         as_of="2025-12-31",
         opening_cash=51000.0,
     )
-    assert snap2["rebalance"]["blocked_reason"] is None
-    assert any(order["side"] == "buy" for order in snap2["orders"])
-    assert all(order["code"] != "512890" for order in snap2["orders"])
+    # 任一持仓缺有效价 → valuation_incomplete=true，不基于目标差额交易
+    assert snap2["core_allocations"]["valuation_incomplete"] is True
+    assert snap2["core_allocations"]["valuation_missing_prices"] == ["512890"]
+    assert snap2["orders"] == []
     assert any("非核心持仓缺少有效价格" in reason for reason in snap2["reasons"])
+    assert any("valuation_incomplete" in reason for reason in snap2["reasons"])
 
 
 def test_price_state_loads_only_codes_involved(tmp_path) -> None:
@@ -1591,3 +1593,163 @@ def test_same_exposure_multiple_listed_etfs_trade_each_own_holding() -> None:
     assert ("159915", "buy") in by_code
     assert by_code[("510300", "sell")]["shares"] > 0
     assert by_code[("159915", "buy")]["shares"] > 0
+
+
+def test_p1_valuation_incomplete_blocks_target_diff_and_full_sells_when_zero() -> None:
+    policy = _policy()
+    holdings = [
+        _core_holding("510300", 10000, 4.0),
+        {**_core_holding("518880", 10000, 0.0, bucket="gold"), "price": None, "value": 0.0},
+    ]
+    # 已知资产 = 40000 + 7536 = 47536；518880 缺价不得按 47536 算目标差额去卖 510300
+    partial = build_core_rebalance(
+        0.4,
+        policy,
+        "2025-12-31",
+        holdings=holdings,
+        cash=7536.0,
+        prices={"510300": 4.0},
+        decision_target=0.4,
+    )
+    assert partial["core_allocations"]["valuation_incomplete"] is True
+    assert partial["core_allocations"]["valuation_missing_prices"] == ["518880"]
+    assert partial["orders"] == []
+    assert any("估值不完整" in item["reason"] for item in partial["rebalance"]["skipped"])
+
+    # 目标为 0 / 硬约束：已定价核心持仓全额卖出 10000 份，缺价持仓跳过并警告
+    liquidation = build_core_rebalance(
+        0.0,
+        policy,
+        "2025-12-31",
+        holdings=holdings,
+        cash=7536.0,
+        prices={"510300": 4.0},
+        decision_target=0.0,
+        hard_constraint=True,
+    )
+    assert liquidation["core_allocations"]["valuation_incomplete"] is True
+    sells = [order for order in liquidation["orders"] if order["side"] == "sell"]
+    assert len(sells) == 1
+    assert sells[0]["code"] == "510300"
+    assert sells[0]["shares"] == 10000  # 全额卖出，不是按低估总资产算出的 8800
+    assert not any(order["code"] == "518880" for order in liquidation["orders"])
+    assert any("518880" in item["code"] and "缺有效价格" in item["reason"] for item in liquidation["rebalance"]["skipped"])
+    assert liquidation["core_allocations"]["valuation_warnings"]
+
+
+def test_p1_valuation_incomplete_service_scenario_full_liquidation_known_core(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    _add_transaction(store, tx_id="t1", date="2025-01-02", side="buy", code="510300", shares=10000, price=4.0)
+    _add_transaction(store, tx_id="t2", date="2025-01-02", side="buy", code="518880", shares=10000, price=1.0, bucket="gold")
+    store.portfolio.set_cash(7536.0)
+    _add_quote(store, "510300", 4.0, "2025-12-31 15:00:00")
+    # 518880 无有效价格；20% 组合回撤 → 目标封顶 0
+    store.market.upsert_series(
+        "portfolio_nav",
+        "",
+        pd.DataFrame({"date": pd.to_datetime(["2025-06-30", "2025-12-31"]), "nav": [1.0, 0.80]}),
+        ["nav"],
+        name="组合净值",
+    )
+    snap = build_decision_snapshot(store, as_of="2025-12-31", opening_cash=48000.0)
+    assert snap["core_allocations"]["valuation_incomplete"] is True
+    assert snap["core_allocations"]["valuation_missing_prices"] == ["518880"]
+    assert snap["equity_target"] == 0.0
+    sells = [order for order in snap["orders"] if order["side"] == "sell"]
+    assert any(order["code"] == "510300" and order["shares"] == 10000 for order in sells)
+    assert all(order["code"] != "518880" for order in snap["orders"])
+    assert not any(order["side"] == "buy" for order in snap["orders"])
+
+
+def test_p1_non_core_missing_price_keeps_current_equity_and_guardrail_step(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    _add_transaction(store, tx_id="t1", date="2025-01-02", side="buy", code="510300", shares=8500, price=1.0)
+    _add_transaction(store, tx_id="t2", date="2025-01-02", side="buy", code="512890", shares=1000, price=1.0, bucket="dividend")
+    store.portfolio.set_cash(1500.0)
+    _add_quote(store, "510300", 1.0, "2025-12-31 15:00:00")
+    # 512890 无报价；核心权益持仓 510300 有价，现金可由期初重建
+    snap = build_decision_snapshot(
+        store,
+        as_of="2025-12-31",
+        opening_cash=11000.0,
+        portfolio_nav=[{"date": "2025-06-30", "nav": 1.0}, {"date": "2025-12-31", "nav": 0.87}],
+    )
+    assert snap["current_equity_source"]["source"] == "derived_ledger"
+    assert snap["current_equity"] == pytest.approx(0.85)
+    assert snap["current_equity_source"]["valuation_incomplete"] is True
+    assert snap["guardrail"]["level"] == 1
+    # 85% 真实仓位 → 每月最多降 10pp = 75%
+    assert snap["guardrail_control"]["execution_target"] == pytest.approx(0.75)
+    assert snap["core_allocations"]["valuation_incomplete"] is True
+    assert snap["core_allocations"]["valuation_missing_prices"] == ["512890"]
+
+
+def test_p1_portfolio_unavailable_contract_fields_present() -> None:
+    policy = _policy()
+    result = __import__("compass.services.decision", fromlist=["_load_portfolio_drawdown"])
+    from types import SimpleNamespace
+
+    class DummyMarket:
+        def load_series(self, *args, **kwargs):
+            import pandas as pd
+
+            return pd.DataFrame()
+
+    store = SimpleNamespace(market=DummyMarket())
+    out = result._load_portfolio_drawdown(store, policy, pd.Timestamp("2025-12-31"))
+    assert out["status"] == "unavailable"
+    for key in ("drawdown", "signed_drawdown", "latest_date", "latest_value", "peak_date", "peak_value"):
+        assert key in out and out[key] is None
+
+
+def test_p2_reconstruct_cash_rejects_intra_period_negative(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    # 期初 500：6/2 买 -1000 → 现金 -500 穿负；7/2 卖 +3000 → 最终 2500 为正
+    _add_transaction(store, tx_id="b1", date="2025-06-02", side="buy", code="510300", shares=100, price=10.0)
+    _add_transaction(store, tx_id="s1", date="2025-07-02", side="sell", code="510300", shares=100, price=30.0)
+    store.portfolio.set_cash(0.0)
+    _add_quote(store, "510300", 30.0, "2025-12-31 15:00:00")
+    snap = build_decision_snapshot(store, as_of="2025-12-31", opening_cash=500.0)
+    assert snap["cash_basis"]["reconstructable"] is False
+    assert "穿负" in snap["cash_basis"]["reason"]
+    assert "2025-06-02" in snap["cash_basis"]["reason"]
+
+
+def test_p2_defensive_mapping_derived_from_config_only(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    _add_transaction(store, tx_id="t1", date="2025-01-02", side="buy", code="511360", shares=1000, price=100.0, bucket="defensive")
+    store.portfolio.set_cash(0.0)
+    _add_quote(store, "511360", 100.0, "2025-12-31 15:00:00")
+    config = {
+        "instruments": [
+            {"code": "511360", "market": "sh", "name": "短融ETF", "bucket": "defensive", "ref": None}
+        ]
+    }
+    snap = build_decision_snapshot(
+        store,
+        as_of="2025-12-31",
+        opening_cash=101000.0,
+        config=config,
+        portfolio_nav=[{"date": "2025-06-30", "nav": 1.0}, {"date": "2025-12-31", "nav": 1.0}],
+    )
+    alloc = snap["core_allocations"]
+    assert alloc["non_core_value"] == pytest.approx(0.0)
+    assert alloc["investable_assets"] == pytest.approx(alloc["total_assets"])
+    assert {item["code"] for item in alloc["defensive_holdings"]} == {"511360"}
+
+    # 不传 config 时不再写死 511360 → 应归非核心
+    no_config = build_decision_snapshot(
+        store,
+        as_of="2025-12-31",
+        opening_cash=101000.0,
+        portfolio_nav=[{"date": "2025-06-30", "nav": 1.0}, {"date": "2025-12-31", "nav": 1.0}],
+    )
+    assert {item["code"] for item in no_config["core_allocations"]["non_core_holdings"]} == {"511360"}

@@ -358,21 +358,29 @@ def _reconstruct_cash(
                 "reconstructable": False,
                 "reason": f"显式期初现金为负（{opening:.2f}），无法重建 as_of 现金",
             }
-        cash_asof = opening + flow_to_asof
-        if cash_asof < -1e-6:
-            return {
-                **base,
-                "opening_cash": round(opening, 2),
-                "source": source,
-                "cash": None,
-                "reconstructable": False,
-                "reason": f"期初现金 + as_of 前流水为负（{cash_asof:.2f}），无法重建 as_of 现金",
-            }
+        running = opening
+        for tx in ordered:
+            date = pd.to_datetime(tx.get("date"), errors="coerce")
+            if pd.isna(date) or pd.Timestamp(date).normalize() > as_of:
+                continue
+            running += _tx_cash_flow(tx)
+            if running < -1e-6:
+                return {
+                    **base,
+                    "opening_cash": round(opening, 2),
+                    "source": source,
+                    "cash": None,
+                    "reconstructable": False,
+                    "reason": (
+                        f"期初现金 + 流水在 {pd.Timestamp(date).date()} 穿负（{running:.2f}），"
+                        "无法重建 as_of 现金"
+                    ),
+                }
         return {
             **base,
             "opening_cash": round(opening, 2),
             "source": source,
-            "cash": round(cash_asof, 2),
+            "cash": round(running, 2),
             "reconstructable": True,
             "reason": "",
         }
@@ -466,8 +474,6 @@ def _load_account_context(
             exposure_map[code] = ref
         if str(ins.get("bucket") or "") == "defensive":
             exposure_map[code] = "defensive"
-    for defensive_code in ("511360", "511990"):
-        exposure_map.setdefault(defensive_code, "defensive")
     for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity"):
         for etf in ((policy.get("core") or {}).get(bucket_id) or {}).get("etfs") or []:
             if not etf.get("enabled", True):
@@ -568,31 +574,51 @@ def _derive_current_equity(
             "source": "unavailable",
             "reason": context["cash_info"].get("reason") or "现金不可重建",
         }
-    if context["price_missing_holdings"]:
-        return None, {
-            "source": "unavailable",
-            "reason": f"持仓缺少有效价格：{'、'.join(context['price_missing_holdings'])}，无法估值当前权益仓位",
-        }
-    total_assets = float(context["cash"]) + sum(float(item["value"]) for item in context["holdings"])
-    if total_assets <= 0:
-        return None, {"source": "unavailable", "reason": "总资产为 0，无法推导当前权益仓位"}
     exposure_bucket: dict[str, str] = {}
     for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity"):
         for etf in ((policy.get("core") or {}).get(bucket_id) or {}).get("etfs") or []:
             if etf.get("enabled", True):
                 ref = str(etf.get("ref") or etf["code"])
                 exposure_bucket[ref] = bucket_id
+    core_equity_missing = [
+        str(holding["code"])
+        for holding in context["holdings"]
+        if holding["code"]
+        and exposure_bucket.get(context["exposure_map"].get(str(holding["code"])) or "") in ("a_share_broad", "overseas_broad")
+        and holding.get("price") is None
+    ]
+    if core_equity_missing:
+        return None, {
+            "source": "unavailable",
+            "reason": f"核心权益持仓缺少有效价格：{'、'.join(core_equity_missing)}，无法估值当前权益仓位",
+            "valuation_incomplete": True,
+        }
+    total_assets = float(context["cash"]) + sum(float(item["value"]) for item in context["holdings"])
+    if total_assets <= 0:
+        return None, {
+            "source": "unavailable",
+            "reason": "总资产为 0，无法推导当前权益仓位",
+            "valuation_incomplete": bool(context["price_missing_holdings"]),
+        }
     core_value = 0.0
     for holding in context["holdings"]:
         exposure = context["exposure_map"].get(str(holding["code"]))
         if exposure and exposure_bucket.get(exposure) in ("a_share_broad", "overseas_broad"):
             core_value += float(holding["value"])
     weight = core_value / total_assets
+    missing_codes = list(context.get("price_missing_holdings") or [])
     return weight, {
         "source": "derived_ledger",
         "core_equity_value": round(core_value, 2),
         "total_assets": round(total_assets, 2),
         "weight": round(weight, 6),
+        "valuation_incomplete": bool(missing_codes),
+        "missing_price_codes": missing_codes,
+        "note": (
+            "核心权益持仓价格完整；非核心/防御持仓缺价已按已知市值计入，估值不完全"
+            if missing_codes
+            else ""
+        ),
     }
 
 
@@ -600,7 +626,6 @@ def _load_portfolio_drawdown(
     store: Store,
     policy: dict[str, Any],
     as_of: pd.Timestamp,
-    context: dict[str, Any] | None = None,
     *,
     portfolio_nav: Any = None,
 ) -> dict[str, Any]:
@@ -645,8 +670,14 @@ def _load_portfolio_drawdown(
     return {
         "status": "unavailable",
         "drawdown": None,
-        "source": "unavailable",
+        "signed_drawdown": None,
+        "max_drawdown": None,
         "points": 0,
+        "latest_date": None,
+        "latest_value": None,
+        "peak_date": None,
+        "peak_value": None,
+        "source": "unavailable",
         "reason": (
             "未提供显式 portfolio_nav（--portfolio-nav 或 observations:portfolio_nav）；"
             "20% 护栏不接受账本现金/交易反推净值作为依据"
@@ -740,7 +771,7 @@ def build_decision_snapshot(
         price_history=price_history,
         opening_cash=opening_cash,
     )
-    portfolio = _load_portfolio_drawdown(store, policy_obj, ts, context, portfolio_nav=portfolio_nav)
+    portfolio = _load_portfolio_drawdown(store, policy_obj, ts, portfolio_nav=portfolio_nav)
     portfolio_dd = float(portfolio["drawdown"]) if portfolio.get("status") == "ok" and portfolio.get("drawdown") is not None else None
     market_dd = risk_state.get("market_drawdown")
     budget = evaluate_budget(risk_score_value if risk_score is not None else None, portfolio_dd, policy_obj)
@@ -838,6 +869,8 @@ def build_decision_snapshot(
         allow_buys=bool(control.get("new_buys_allowed", True)),
         trading_dates=context["trading_dates"],
         block_reason=block_reason,
+        decision_target=target,
+        hard_constraint=bool(budget["guardrail"].get("hard_constraint_triggered")),
     )
     core_allocations = rebalance_result["core_allocations"]
     core_allocations["decision_equity_target"] = round(target, 6)
@@ -867,6 +900,12 @@ def build_decision_snapshot(
     )
     if block_reason:
         reasons.append(f"[orders] 买入阻断：{block_reason}")
+    if core_allocations.get("valuation_incomplete"):
+        reasons.append(
+            "[valuation] valuation_incomplete=true：持仓缺有效价格 "
+            + "、".join(core_allocations.get("valuation_missing_prices") or [])
+            + "；不基于目标差额交易，仅目标为 0/硬约束时对已定价核心持仓全额卖出"
+        )
     if context.get("non_core_price_missing_holdings"):
         reasons.append(
             f"[prices] 非核心持仓缺少有效价格（不阻断核心订单）：{'、'.join(context['non_core_price_missing_holdings'])}"
