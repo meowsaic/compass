@@ -186,6 +186,10 @@ def generate_report(result: dict, stats: dict) -> Path:
     benchmark_note_html = (
         f'<p class="note">{esc(benchmark_notes)}</p>' if benchmark_notes else ""
     )
+    sensitivity_notes = "；".join(str(item) for item in (result.get("sensitivity_notes") or []))
+    sensitivity_note_html = (
+        f'<p class="note">{esc(sensitivity_notes)}</p>' if sensitivity_notes else ""
+    )
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>回测报告 · 个人投资罗盘</title>
 <style>{CSS}</style></head><body>
@@ -213,7 +217,7 @@ def generate_report(result: dict, stats: dict) -> Path:
 <div class="panel"><h2>敏感性</h2>
 <table><thead><tr><th>变体</th><th>全样本年化</th><th>全样本回撤</th><th>验证期年化</th><th>验证期回撤</th></tr></thead>
 <tbody>{sens_rows}</tbody></table>
-<p class="note">信号滞后与代理调整为对照口径，不进入正式指标。</p></div>
+<p class="note">信号滞后与代理调整为对照口径，不进入正式指标。</p>{sensitivity_note_html}</div>
 <div class="panel"><h2>年度收益</h2>
 <table><thead><tr><th>年份</th><th>收益</th></tr></thead><tbody>{''.join(year_rows)}</tbody></table></div>
 <p class="note">回测使用指数总收益与固定费率近似，不代表实盘结果；数据与口径见 <code>数据集说明.md</code>。不构成投资建议。</p>

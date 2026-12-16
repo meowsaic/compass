@@ -402,6 +402,51 @@ def test_run_backtest_does_not_swallow_non_gold_missing_asset() -> None:
         assert missing_asset in str(exc_info.value)
 
 
+def test_run_backtest_skips_signal_lag_when_signal_date_in_pe_gap() -> None:
+    from dataclasses import replace
+
+    from compass.config import load_config
+    from compass.engine.backtest import run_backtest
+
+    panels = _backtest_panels()
+    cs300 = panels.cs["000300"].copy()
+    gap = (cs300["date"] >= "2016-04-30") & (cs300["date"] <= "2016-05-31")
+    cs300.loc[gap, "pe_erp"] = float("nan")
+    panels = replace(panels, cs={"000300": cs300})
+    cfg = load_config().raw
+    cfg = {**cfg, "engine": {**dict(cfg.get("engine") or {}), "start": "2016-06-30"}}
+
+    result = run_backtest(cfg, panels)
+    # 主策略成功，仅 signal_lag_1m 序列缺席并记录原因
+    assert "简版-季度" in result["returns"].columns
+    assert result["signal_lag"] == {}
+    assert result["excluded_sensitivities"][0]["name"] == "signal_lag_1m"
+    assert any("信号滞后落入 PE 断档" in note for note in result["sensitivity_notes"])
+    assert any("未回填" in note for note in result["sensitivity_notes"])
+
+
+def test_run_backtest_signal_lag_reraises_non_pe_errors(monkeypatch) -> None:
+    from compass.config import load_config
+    from compass.engine import backtest as backtest_module
+    from compass.engine.backtest import run_backtest
+
+    real_run_weights = backtest_module.run_weights
+
+    def fake_run_weights(config, panels, *args, **kwargs):
+        if kwargs.get("signal_lag_months"):
+            raise ValueError(
+                "回测在 2016-05-31 缺少实际持仓资产的收益：['defensive']；"
+                "拒绝按 0 收益或现金替代"
+            )
+        return real_run_weights(config, panels, *args, **kwargs)
+
+    monkeypatch.setattr(backtest_module, "run_weights", fake_run_weights)
+    cfg = load_config().raw
+    cfg = {**cfg, "engine": {**dict(cfg.get("engine") or {}), "start": "2016-06-30"}}
+    with pytest.raises(ValueError, match="缺少.*收益"):
+        run_backtest(cfg, _backtest_panels())
+
+
 def test_build_backtest_payload_and_report_record_gold_benchmark_exclusion(tmp_path, monkeypatch) -> None:
     from dataclasses import replace
 
