@@ -846,12 +846,46 @@ def assess_data_quality(
     blockers = [{**item, "consumer": "decision"} for item in decision["blockers"]]
     warnings = [{**item, "consumer": "decision"} for item in decision["warnings"]]
     decision_issues = blockers + warnings
-    # 兼容旧前端：决策阻断/警告同样进入顶层 issues 与 blocking_issue_count。
-    all_issues = dataset_issues + decision_issues
+    # 同一底层问题（如 pb_median 缺失）dataset/decision 都可能报一次：
+    # 顶层 issues 去重，优先保留 decision 条目并把 dataset 说明合并进 message。
+    def _decision_match(issue: dict[str, Any]) -> dict[str, Any] | None:
+        ds = str(issue.get("dataset") or "")
+        code = str(issue.get("code") or "")
+        field = str(issue.get("field") or "")
+        for dec in decision_issues:
+            if str(dec.get("dataset") or "") != ds:
+                continue
+            dec_code = str(dec.get("code") or "")
+            if code == dec_code:
+                return dec
+            if field and field == str(dec.get("field") or ""):
+                return dec
+            if code == "future_date" and dec_code == "partial_month":
+                return dec
+            if code == "missing_dataset" and dec_code in ("gold_missing", "gold_missing_weight_zero"):
+                return dec
+        return None
+
+    kept_dataset_issues: list[dict[str, Any]] = []
+    for issue in dataset_issues:
+        matched = _decision_match(issue)
+        if matched is None:
+            kept_dataset_issues.append(issue)
+            continue
+        extra = str(issue.get("message") or "")
+        if extra and extra not in str(matched.get("message") or ""):
+            matched["message"] = f"{matched.get('message')}；{extra}"
+    # 兼容旧前端：决策阻断/警告同样进入顶层 issues 与 blocking_issue_count（去重后）。
+    all_issues = kept_dataset_issues + decision_issues
     blocking = [i for i in all_issues if i["severity"] == "error"]
     blocker_datasets = {str(i.get("dataset") or "") for i in blockers}
     for item in items:
         item["affects_decision_ready"] = bool(item.get("key") in blocker_datasets)
+    # status 保持旧 analysis 语义，避免旧消费者把 decision blocker 当成 analysis 失败；
+    # 决策门禁状态显式看 decision_status/decision_ready。
+    analysis_status = (
+        "error" if dataset_blocking else ("warning" if dataset_issues else "ok")
+    )
     return {
         "checked_at": current.isoformat(timespec="seconds"),
         "analysis_ready": analysis_ready,
@@ -862,12 +896,11 @@ def assess_data_quality(
         "readiness_note": {
             "analysis_ready": "旧 analysis 门禁（非 decision 数据集无 error），run_update 用它阻断分析",
             "decision_ready": "新决策输入门禁（赔率/ERP/趋势/风险状态/价格净值/gold），不阻断 analysis 重算",
-            "consumer": "issue.consumer=dataset/decision 用于区分两套门禁",
+            "status": "status 保持旧 analysis 语义；decision 门禁请读 decision_status/decision_ready",
+            "consumer": "issue.consumer=dataset/decision 用于区分两套门禁；顶层 issues 已按底层问题去重",
         },
-        "status": "error" if blocking else ("warning" if all_issues else "ok"),
-        "analysis_status": (
-            "error" if dataset_blocking else ("warning" if dataset_issues else "ok")
-        ),
+        "status": analysis_status,
+        "analysis_status": analysis_status,
         "decision_status": (
             "error" if blockers else ("warning" if warnings else "ok")
         ),

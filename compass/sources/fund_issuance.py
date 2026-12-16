@@ -183,12 +183,12 @@ def _append_daily_recent(store: Store, raw: pd.DataFrame) -> int:
 
 
 def refresh(store: Store) -> int:
-    import akshare as ak
-
     current = _resolve_today()
-    # 即使本轮抓取失败，也先清理本地未完成月/未来月/日度未来行，避免陈旧标签继续掩盖问题。
+    # 本地清理必须在 akshare import/抓取之前：第三方不可用或抓取失败时也能清理陈旧标签。
     _cleanup_local_stale(store, current)
     try:
+        import akshare as ak
+
         raw = ak.fund_new_found_em()
         out = parse_fund_issuance(raw, today=current)
         partial = out[out["is_partial"]]
@@ -398,6 +398,9 @@ def backfill_daily_history(
     limit: int | None = None,
 ) -> dict[str, object]:
     """抓取并写入 `fund_issuance_daily`（成立日口径，含 release_date）。"""
+    current = _resolve_today()
+    # 旧库可能残留当天/未来成立日行；在抓取前清理，即使 akshare 不可用也能完成。
+    _cleanup_daily_future(store, DAILY_DATASET, current)
     funds = scrape_f10_equity(cache_path=cache_path, workers=workers, rate=rate, limit=limit)
     daily = aggregate_daily_issuance(funds)
     if daily.empty:

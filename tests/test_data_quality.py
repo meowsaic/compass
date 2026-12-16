@@ -306,13 +306,22 @@ def test_fund_issuance_short_history_and_future_date_are_warnings(store: Store, 
     future_store.init()
     _seed_decision_inputs(future_store, fund_months=40, fund_end="2026-12-31")
     quality = assess_data_quality(future_store, {"buckets": []}, now=NOW)
+    dataset = next(d for d in quality["datasets"] if d["key"] == "fund_issuance")
+    assert any(i["code"] == "future_date" and i["severity"] == "warning" for i in dataset["issues"])
+    # 顶层 issues 去重后保留 decision 条目并合并 dataset future_date 说明。
+    merged = [
+        i for i in quality["issues"]
+        if i["dataset"] == "fund_issuance" and i["severity"] == "warning"
+    ]
     assert any(
-        i["dataset"] == "fund_issuance" and i["code"] == "future_date" and i["severity"] == "warning"
-        for i in quality["issues"]
+        i["consumer"] == "decision"
+        and i["code"] == "partial_month"
+        and "晚于今天" in i["message"]
+        for i in merged
     )
-    assert any(
-        w["input"] == "fund_issuance" and w["code"] == "partial_month"
-        for w in quality["warnings"]
+    assert not any(
+        i["consumer"] == "dataset" and i["code"] == "future_date"
+        for i in quality["issues"]
     )
 
 
@@ -345,8 +354,20 @@ def test_gold_missing_is_warning_when_weight_zero_and_blocker_when_positive(stor
         for i in blocked["issues"]
     )
     assert blocked["decision_issues"]
+    assert blocked["status"] != "error"  # status 保持旧 analysis 语义
     gold = next(d for d in blocked["datasets"] if d["key"] == "gold")
     assert gold["affects_decision_ready"] is True
+
+    # config.json gold 桶 base=0.1 单独也视为需要 gold（权威来源之一）。
+    config_positive = {
+        "buckets": [
+            {"id": "gold", "base": 0.1, "min": 0.0, "max": 0.1, "members": []},
+            {"id": "commodity", "base": 0.2, "min": 0.0, "max": 0.2, "members": []},
+        ]
+    }
+    blocked_config = assess_data_quality(store, config_positive, now=NOW)
+    assert any(b["input"] == "gold" and b["code"] == "gold_missing" for b in blocked_config["blockers"])
+    assert blocked_config["decision_ready"] is False
 
 
 def test_decision_issues_are_tagged_with_consumer_and_analysis_ignores_them(store: Store) -> None:
@@ -382,6 +403,22 @@ def test_analysis_ready_and_decision_ready_are_separated(store: Store, tmp_path)
     assert quality["analysis_ready"] is True
     assert quality["decision_ready"] is False
     assert any(b["input"] == "erp.y10" and b["code"] == "erp_y10_stale" for b in quality["blockers"])
+
+
+def test_duplicate_dataset_and_decision_issue_is_deduped(store: Store) -> None:
+    _seed_decision_inputs(store)
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    pb_issues = [
+        i for i in quality["issues"]
+        if i.get("dataset") == "lg_valuation"
+        and (i.get("field") == "pb_median" or i.get("input") == "pb_median")
+    ]
+    assert len(pb_issues) == 1
+    assert pb_issues[0]["consumer"] == "decision"
+    assert "赔率分按 6 项权重保守计算" in pb_issues[0]["message"]
+    # 去重后 issue_count 不再把同一问题计两次。
+    assert quality["issue_count"] == len(quality["issues"])
+    assert quality["status"] != "error"
 
 
 def test_future_date_issue_is_listed_separately(store: Store) -> None:

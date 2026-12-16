@@ -128,14 +128,36 @@ def blend_pe_erp(cs: pd.DataFrame, lg: pd.DataFrame) -> pd.DataFrame:
     return out[["date", "close", "pe", "pe_erp", "name"]]
 
 
+def _config_gold_bucket_weight(config: dict | None) -> float:
+    """config.json 的黄金桶 base 权重（旧 analysis/回测的权威来源之一）。
+
+    只认桶 id == gold；commodity（豆粕）独立，不计入黄金。
+    """
+    if not isinstance(config, dict):
+        return 0.0
+    for bucket in config.get("buckets") or []:
+        bucket_id = str(bucket.get("id") or bucket.get("key") or bucket.get("bucket") or "")
+        if bucket_id != "gold":
+            continue
+        raw = bucket.get("base")
+        if raw is None:
+            raw = bucket.get("target_weight", 0.0)
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            return 0.0
+    return 0.0
+
+
 def gold_commodity_target_weight(
     config: dict | None = None, policy: dict | None = None
 ) -> float:
-    """黄金目标权重（与分配层 allocate_core_weights 共用判断口径）。
+    """黄金需求权重：config gold 桶 base 与 decision policy 任一为正即需要 gold。
 
-    只看决策 policy 的 ``core.gold_commodity``：enabled、target_weight 优先于
-    default_weight、max_weight 上限；commodity（豆粕）是独立桶，不算黄金；
-    bucket 内 instrument weight 是桶内比例，不能当组合权重。
+    - config.json gold 桶 base 是旧 analysis/回测的分配来源；
+    - decision policy ``core.gold_commodity`` 与 allocate_core_weights 共用
+      enabled / target_weight 优先于 default_weight / max_weight 上限口径；
+    - commodity（豆粕）与 gold 分开；bucket 内 instrument weight 不是组合权重。
     """
     from compass.domain.decision.allocation import (
         gold_commodity_target_weight as policy_gold_weight,
@@ -152,7 +174,7 @@ def gold_commodity_target_weight(
             policy = load_decision_policy()
         except Exception:  # noqa: BLE001 - policy 不可用时视为未配置黄金
             policy = {}
-    return policy_gold_weight(policy)
+    return max(_config_gold_bucket_weight(config), policy_gold_weight(policy))
 
 
 def build_panels(

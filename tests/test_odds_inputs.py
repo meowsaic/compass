@@ -267,6 +267,54 @@ def test_fund_issuance_refresh_cleans_current_month_on_month_end(tmp_path, monke
     assert list(pd.to_datetime(daily.index).strftime("%Y-%m-%d")) == ["2026-12-30"]
 
 
+def test_fund_issuance_cleans_before_akshare_import_unavailable(tmp_path, monkeypatch) -> None:
+    import sys
+
+    store = _store(tmp_path)
+    current = pd.Timestamp("2026-12-17")
+    monkeypatch.setattr(fund_issuance, "_resolve_today", lambda today=None: current)
+    store.market.upsert_series(
+        "fund_issuance", "",
+        pd.DataFrame({"date": ["2026-11-30", "2026-12-31"], "shares_equity": [100.0, 999.0]}),
+        ["shares_equity"],
+    )
+    store.market.upsert_series(
+        "fund_issuance_daily", "",
+        pd.DataFrame({"date": ["2026-12-16", "2026-12-17"], "shares_equity": [1.0, 2.0]}),
+        ["shares_equity"],
+    )
+    monkeypatch.setitem(sys.modules, "akshare", None)
+    with pytest.raises(RuntimeError, match="基金发行"):
+        fund_issuance.refresh(store)
+    frame = store.market.load_frame("fund_issuance", "")
+    assert frame.index.max() == pd.Timestamp("2026-11-30")
+    daily = store.market.load_frame("fund_issuance_daily", "")
+    assert list(pd.to_datetime(daily.index).strftime("%Y-%m-%d")) == ["2026-12-16"]
+
+
+def test_fund_issuance_backfill_cleans_daily_future_before_scrape(tmp_path, monkeypatch) -> None:
+    store = _store(tmp_path)
+    current = pd.Timestamp("2026-12-17")
+    monkeypatch.setattr(fund_issuance, "_resolve_today", lambda today=None: current)
+    store.market.upsert_series(
+        "fund_issuance_daily", "",
+        pd.DataFrame({
+            "date": ["2026-12-16", "2026-12-17", "2026-12-18"],
+            "shares_equity": [1.0, 2.0, 3.0],
+        }),
+        ["shares_equity"],
+    )
+
+    def boom(**kwargs):
+        raise RuntimeError("network down")
+
+    monkeypatch.setattr(fund_issuance, "scrape_f10_equity", boom)
+    with pytest.raises(RuntimeError, match="network down"):
+        fund_issuance.backfill_daily_history(store)
+    daily = store.market.load_frame("fund_issuance_daily", "")
+    assert list(pd.to_datetime(daily.index).strftime("%Y-%m-%d")) == ["2026-12-16"]
+
+
 def test_fund_issuance_refresh_cleans_local_labels_even_when_fetch_fails(tmp_path, monkeypatch) -> None:
     import sys
     import types

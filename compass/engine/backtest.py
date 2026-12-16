@@ -357,9 +357,33 @@ def run_backtest(config: dict, panels: Panels) -> dict[str, Any]:
     def _static(w: dict, benchmark_start: str | None = None):
         return run_static(w, panels, start=benchmark_start or start, cost_rate=cost_rate, fee_overrides=fees)
 
-    gold_available = bool(
-        "gold" in panels.ret.columns and pd.to_numeric(panels.ret["gold"], errors="coerce").notna().any()
+    gold_start = pd.Timestamp("2017-03-31")
+    gold_note = ""
+    gold_series = (
+        pd.to_numeric(panels.ret["gold"], errors="coerce")
+        if "gold" in panels.ret.columns
+        else None
     )
+    if gold_series is None or gold_series.dropna().empty:
+        gold_note = "黄金基准因 gold 缺失未纳入"
+    else:
+        q_dates = [
+            day for day in panels.all_dates
+            if day >= gold_start and day.month in (3, 6, 9, 12)
+        ]
+        required_months = (
+            panels.all_dates[panels.all_dates > q_dates[0]]
+            if q_dates else panels.all_dates[:0]
+        )
+        if required_months.empty:
+            gold_note = "黄金基准因 gold 覆盖不足未纳入（基准起始日后无可用月份）"
+        else:
+            missing_months = required_months[gold_series.reindex(required_months).isna()]
+            if not missing_months.empty:
+                gold_note = (
+                    "黄金基准因 gold 覆盖不足未纳入"
+                    f"（{missing_months.min().date()} 起存在缺失）"
+                )
     benchmark_series: dict[str, pd.Series] = {
         "简版-季度": main_ret,
         "简版-年度": annual_ret,
@@ -368,15 +392,17 @@ def run_backtest(config: dict, panels: Panels) -> dict[str, Any]:
     }
     excluded_benchmarks: list[dict[str, str]] = []
     benchmark_notes: list[str] = []
-    if gold_available:
-        # 黄金长历史自 2016-12 才可用；不得把此前缺失当成 0 收益。
-        benchmark_series["60/35/5(黄金可得后)"] = _static(
-            {"cs:000300": 0.60, "defensive": 0.35, "gold": 0.05}, "2017-03-31"
-        )
-    else:
-        note = "黄金基准因 gold 缺失未纳入"
-        benchmark_notes.append(note)
-        excluded_benchmarks.append({"name": "60/35/5(黄金可得后)", "reason": note})
+    if not gold_note:
+        try:
+            # 黄金长历史自 2016-12 才可用；不得把此前缺失当成 0 收益。
+            benchmark_series["60/35/5(黄金可得后)"] = _static(
+                {"cs:000300": 0.60, "defensive": 0.35, "gold": 0.05}, "2017-03-31"
+            )
+        except ValueError as exc:
+            gold_note = f"黄金基准因 gold 覆盖不足未纳入：{str(exc)[:160]}"
+    if gold_note:
+        benchmark_notes.append(gold_note)
+        excluded_benchmarks.append({"name": "60/35/5(黄金可得后)", "reason": gold_note})
     returns = pd.DataFrame(benchmark_series).sort_index()
 
     years = max((panels.all_dates.max() - pd.Timestamp(start)).days / 365.25, 1.0)
@@ -530,7 +556,7 @@ def build_backtest_payload(store, config_obj, *, policy: dict | None = None) -> 
             "benchmark": (
                 "60/40（全期完整）；60/35/5 仅从 2017-03 黄金可得后另列"
                 + (
-                    "；黄金基准因 gold 缺失未纳入"
+                    "；" + "；".join(str(n) for n in (result.get("benchmark_notes") or []))
                     if result.get("benchmark_notes")
                     else ""
                 )
