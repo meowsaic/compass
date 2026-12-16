@@ -65,7 +65,7 @@ def allocate_core_weights(equity_target: float, policy: dict[str, Any]) -> dict[
 
     gold_enabled = bool(gold_cfg.get("enabled", True))
     gold_configured = float(gold_cfg.get("target_weight", gold_cfg.get("default_weight", 0.0)))
-    gold_cap = float(gold_cfg.get("max_weight", 0.10))
+    gold_cap = min(0.10, float(gold_cfg.get("max_weight", 0.10)))
     non_equity_room = max(0.0, 1.0 - a_weight - ov_weight)
     gold_weight = min(max(0.0, gold_configured), gold_cap, non_equity_room) if gold_enabled else 0.0
     defensive_weight = max(0.0, 1.0 - a_weight - ov_weight - gold_weight)
@@ -262,6 +262,7 @@ def build_core_rebalance(
     exposure_bucket: dict[str, str] = {}
     for item in core_defs:
         exposure_bucket.setdefault(str(item["exposure"]), str(item["bucket"]))
+    exposure_bucket.setdefault("defensive", "defensive")
 
     exp_map: dict[str, str] = {}
     for code, value in (exposure_map or {}).items():
@@ -299,6 +300,8 @@ def build_core_rebalance(
     # 只按 exposure 映射归类：映射不到核心 exposure 的持仓一律非核心
     substitutes: list[dict[str, Any]] = []
     non_core_holdings: list[dict[str, Any]] = []
+    unrecognized_equity_holdings: list[dict[str, Any]] = []
+    defensive_holdings: list[dict[str, Any]] = []
     non_core_value = 0.0
     for item in holdings_list:
         code = item["code"]
@@ -306,17 +309,37 @@ def build_core_rebalance(
         bucket_id = exposure_bucket.get(exposure) if exposure else None
         if bucket_id is None:
             non_core_value += item["value"]
-            non_core_holdings.append(
+            holding_bucket = item.get("bucket") or ""
+            entry = {
+                "code": code,
+                "name": item["name"],
+                "bucket": holding_bucket,
+                "ref": item.get("ref") or exposure or "",
+                "shares": item["shares"],
+                "price": item["price"] if item["price"] > 0 else None,
+                "value": round(item["value"], 2),
+                "action": "no_order",
+                "reason": "无法映射到核心 exposure，归非核心；不进入核心目标、不生成订单",
+            }
+            non_core_holdings.append(entry)
+            if holding_bucket == "broad":
+                unrecognized_equity_holdings.append(
+                    {
+                        **entry,
+                        "reason": "不在 policy 白名单且无法按 ref 识别为核心 exposure；"
+                        "归非核心，硬约束下无法减仓",
+                    }
+                )
+            continue
+        if bucket_id == "defensive":
+            defensive_holdings.append(
                 {
                     "code": code,
                     "name": item["name"],
-                    "bucket": item.get("bucket") or "",
+                    "bucket": "defensive",
                     "ref": item.get("ref") or exposure or "",
                     "shares": item["shares"],
-                    "price": item["price"] if item["price"] > 0 else None,
                     "value": round(item["value"], 2),
-                    "action": "no_order",
-                    "reason": "无法映射到核心 exposure，归非核心；不进入核心目标、不生成订单",
                 }
             )
             continue
@@ -421,170 +444,162 @@ def build_core_rebalance(
     intents: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     if block_reason:
-        skipped.append({"code": "*", "side": "*", "reason": str(block_reason)})
-    else:
-        # 按 exposure 分组生成交易意图
-        exposures = []
-        seen_exp: set[str] = set()
-        for item in core_etfs:
-            exp = str(item["exposure"])
-            if exp not in seen_exp:
-                seen_exp.add(exp)
-                exposures.append(exp)
-        for exposure in exposures:
-            group = [item for item in core_etfs if str(item["exposure"]) == exposure]
-            group_target = sum(total_assets * float(target_by_code[str(item["code"])]) for item in group)
-            listed_items = []
-            listed_value = 0.0
-            for item in group:
-                code = str(item["code"])
-                listed = holdings_by_code.get(code)
-                if listed:
-                    listed_items.append((item, listed))
-                    listed_value += float(listed["value"])
-            sub_items = substitutes_by_exposure.get(exposure, [])
-            sub_value = sum(float(sub["value"]) for sub in sub_items)
-            current_exposure = listed_value + sub_value
-            delta = group_target - current_exposure
-            if abs(delta) <= EPS:
+        skipped.append({"code": "*", "side": "buy", "reason": str(block_reason)})
+        allow_buys = False
+    exposures: list[str] = []
+    seen_exp: set[str] = set()
+    for item in core_etfs:
+        exp = str(item["exposure"])
+        if exp not in seen_exp:
+            seen_exp.add(exp)
+            exposures.append(exp)
+    for exposure in exposures:
+        group = [item for item in core_etfs if str(item["exposure"]) == exposure]
+        group_target = sum(total_assets * float(target_by_code[str(item["code"])]) for item in group)
+        sub_items = substitutes_by_exposure.get(exposure, [])
+        sub_value = sum(float(sub["value"]) for sub in sub_items)
+        # 替代持仓按目标权重的比例占用同暴露目标，剩余由各清单 ETF 各自对账
+        effective_by_code: dict[str, float] = {}
+        for item in group:
+            code = str(item["code"])
+            target_i = total_assets * float(target_by_code[code])
+            if group_target > EPS and sub_value > EPS:
+                eff_i = max(0.0, target_i - sub_value * (target_i / group_target))
+            else:
+                eff_i = target_i
+            effective_by_code[code] = eff_i
+        for item in group:
+            code = str(item["code"])
+            listed = holdings_by_code.get(code)
+            listed_value = float(listed["value"]) if listed else 0.0
+            delta_i = effective_by_code[code] - listed_value
+            target_i = total_assets * float(target_by_code[code])
+            if abs(delta_i) <= EPS:
                 continue
-            if delta > 0:
+            if delta_i > 0:
                 # 同暴露低配：用清单内核心 ETF 补齐；替代持仓不卖出、不强制换仓
                 if not allow_buys:
-                    for item in group:
-                        skipped.append(
-                            {
-                                "code": str(item["code"]),
-                                "side": "buy",
-                                "reason": "护栏控制禁止新增买入（guardrail unavailable/触发）",
-                            }
-                        )
-                    continue
-                if not window["in_rebalance_window"] and window["outside_window_policy"] == "block":
-                    for item in group:
-                        skipped.append(
-                            {
-                                "code": str(item["code"]),
-                                "side": "buy",
-                                "reason": f"不在再平衡窗口内（{window['window_start']}~{window['window_end']}）",
-                            }
-                        )
-                    continue
-                if not window["in_rebalance_window"] and window["outside_window_policy"] == "risk_reduction_only":
-                    for item in group:
-                        skipped.append(
-                            {
-                                "code": str(item["code"]),
-                                "side": "buy",
-                                "reason": f"不在再平衡窗口内（{window['window_start']}~{window['window_end']}），窗口外仅允许风险递减卖出",
-                            }
-                        )
-                    continue
-                total_weight = sum(float(target_by_code[str(item["code"])]) for item in group) or 1.0
-                for item in group:
-                    code = str(item["code"])
-                    share_of_gap = float(target_by_code[code]) / total_weight
-                    desired = delta * share_of_gap
-                    if desired <= EPS:
-                        continue
-                    price = prices_map.get(code)
-                    if price is None or price <= 0:
-                        skipped.append({"code": code, "side": "buy", "reason": "缺少有效价格（报价超龄或缺失），跳过订单"})
-                        continue
-                    intents.append(
+                    skipped.append(
                         {
-                            "public_item": {
-                                "code": code,
-                                "market": item["market"],
-                                "name": item["name"],
-                                "bucket": item["bucket"],
-                                "ref": item["ref"],
-                            },
                             "code": code,
                             "side": "buy",
-                            "desired_notional": desired,
-                            "price": round(float(price), 4),
-                            "target_weight": float(target_by_code[code]),
-                            "target_amount": total_assets * float(target_by_code[code]),
-                            "current_value": float(holdings_by_code.get(code, {}).get("value", 0.0)),
-                            "substitute_value": sub_value,
-                            "effective_target": group_target,
+                            "reason": "护栏/买入阻断控制禁止新增买入（guardrail/opening-cash/price）",
                         }
                     )
+                    continue
+                if not window["in_rebalance_window"] and window["outside_window_policy"] == "block":
+                    skipped.append(
+                        {
+                            "code": code,
+                            "side": "buy",
+                            "reason": f"不在再平衡窗口内（{window['window_start']}~{window['window_end']}）",
+                        }
+                    )
+                    continue
+                if not window["in_rebalance_window"] and window["outside_window_policy"] == "risk_reduction_only":
+                    skipped.append(
+                        {
+                            "code": code,
+                            "side": "buy",
+                            "reason": f"不在再平衡窗口内（{window['window_start']}~{window['window_end']}），窗口外仅允许风险递减卖出",
+                        }
+                    )
+                    continue
+                price = prices_map.get(code)
+                if price is None or price <= 0:
+                    skipped.append({"code": code, "side": "buy", "reason": "缺少有效价格（报价超龄或缺失），跳过订单"})
+                    continue
+                intents.append(
+                    {
+                        "public_item": {
+                            "code": code,
+                            "market": item["market"],
+                            "name": item["name"],
+                            "bucket": item["bucket"],
+                            "ref": item["ref"],
+                        },
+                        "code": code,
+                        "side": "buy",
+                        "desired_notional": delta_i,
+                        "price": round(float(price), 4),
+                        "target_weight": float(target_by_code[code]),
+                        "target_amount": target_i,
+                        "current_value": listed_value,
+                        "substitute_value": sub_value,
+                        "effective_target": effective_by_code[code],
+                    }
+                )
             else:
-                # 同暴露超目标（含 target=0/hard_zero/窗口外风险递减）：先减清单内，再减替代
-                remaining = -delta
-                for item, listed in listed_items:
-                    if remaining <= EPS:
-                        break
-                    code = str(item["code"])
-                    sell_amount = min(remaining, float(listed["value"]))
-                    if sell_amount <= EPS:
-                        continue
-                    price = prices_map.get(code) or (float(listed["price"]) if listed["price"] > 0 else None)
-                    if price is None or price <= 0:
-                        skipped.append({"code": code, "side": "sell", "reason": "缺少有效价格（报价超龄或缺失），跳过订单"})
-                        remaining -= sell_amount
-                        continue
-                    intents.append(
-                        {
-                            "public_item": {
-                                "code": code,
-                                "market": item["market"],
-                                "name": item["name"],
-                                "bucket": item["bucket"],
-                                "ref": item["ref"],
-                            },
+                sell_amount = min(-delta_i, listed_value)
+                if sell_amount <= EPS:
+                    continue
+                price = prices_map.get(code) or (float(listed["price"]) if listed and listed["price"] > 0 else None)
+                if price is None or price <= 0:
+                    skipped.append({"code": code, "side": "sell", "reason": "缺少有效价格（报价超龄或缺失），跳过订单"})
+                    continue
+                intents.append(
+                    {
+                        "public_item": {
                             "code": code,
-                            "side": "sell",
-                            "desired_notional": sell_amount,
-                            "price": round(float(price), 4),
-                            "target_weight": float(target_by_code[code]),
-                            "target_amount": total_assets * float(target_by_code[code]),
-                            "current_value": float(listed["value"]),
-                            "listed_shares": float(listed["shares"]),
-                            "substitute_value": sub_value,
-                            "effective_target": group_target,
-                            "is_substitute": False,
-                        }
-                    )
-                    remaining -= sell_amount
-                for sub in sub_items:
-                    if remaining <= EPS:
-                        break
-                    code = str(sub["code"])
-                    sell_amount = min(remaining, float(sub["value"]))
-                    if sell_amount <= EPS:
-                        continue
-                    price = prices_map.get(code) or (float(sub["price"]) if sub.get("price") else None)
-                    if price is None or price <= 0:
-                        skipped.append({"code": code, "side": "sell", "reason": "缺少有效价格（报价超龄或缺失），跳过替代持仓减仓"})
-                        remaining -= sell_amount
-                        continue
-                    intents.append(
-                        {
-                            "public_item": {
-                                "code": code,
-                                "market": sub.get("market") or ("sh" if code.startswith("5") else "sz"),
-                                "name": sub["name"],
-                                "bucket": sub["bucket"],
-                                "ref": sub["ref"],
-                            },
-                            "code": code,
-                            "side": "sell",
-                            "desired_notional": sell_amount,
-                            "price": round(float(price), 4),
-                            "target_weight": 0.0,
-                            "target_amount": group_target,
-                            "current_value": float(sub["value"]),
-                            "listed_shares": float(sub["shares"]),
-                            "substitute_value": float(sub["value"]),
-                            "effective_target": group_target,
-                            "matched_core_code": sub.get("matched_core_code") or "",
-                            "is_substitute": True,
-                        }
-                    )
-                    remaining -= sell_amount
+                            "market": item["market"],
+                            "name": item["name"],
+                            "bucket": item["bucket"],
+                            "ref": item["ref"],
+                        },
+                        "code": code,
+                        "side": "sell",
+                        "desired_notional": sell_amount,
+                        "price": round(float(price), 4),
+                        "target_weight": float(target_by_code[code]),
+                        "target_amount": target_i,
+                        "current_value": listed_value,
+                        "listed_shares": float(listed["shares"]) if listed else 0.0,
+                        "substitute_value": sub_value,
+                        "effective_target": effective_by_code[code],
+                        "is_substitute": False,
+                    }
+                )
+        # 替代持仓：仅当同暴露替代市值超过该暴露总目标时，才对替代持仓做风险递减减仓
+        sub_excess = sub_value if group_target <= EPS else max(0.0, sub_value - group_target)
+        remaining = sub_excess
+        if remaining <= EPS:
+            continue
+        for sub in sub_items:
+            if remaining <= EPS:
+                break
+            code = str(sub["code"])
+            sell_amount = min(remaining, float(sub["value"]))
+            if sell_amount <= EPS:
+                continue
+            price = prices_map.get(code) or (float(sub["price"]) if sub.get("price") else None)
+            if price is None or price <= 0:
+                skipped.append({"code": code, "side": "sell", "reason": "缺少有效价格（报价超龄或缺失），跳过替代持仓减仓"})
+                remaining -= sell_amount
+                continue
+            intents.append(
+                {
+                    "public_item": {
+                        "code": code,
+                        "market": sub.get("market") or ("sh" if code.startswith("5") else "sz"),
+                        "name": sub["name"],
+                        "bucket": sub["bucket"],
+                        "ref": sub["ref"],
+                    },
+                    "code": code,
+                    "side": "sell",
+                    "desired_notional": sell_amount,
+                    "price": round(float(price), 4),
+                    "target_weight": 0.0,
+                    "target_amount": group_target,
+                    "current_value": float(sub["value"]),
+                    "listed_shares": float(sub["shares"]),
+                    "substitute_value": float(sub["value"]),
+                    "effective_target": group_target,
+                    "matched_core_code": sub.get("matched_core_code") or "",
+                    "is_substitute": True,
+                }
+            )
+            remaining -= sell_amount
 
     orders: list[dict[str, Any]] = []
     sell_notional_total = 0.0
@@ -714,12 +729,15 @@ def build_core_rebalance(
         "buckets": buckets_out,
         "etfs": etfs_out,
         "substitutes": substitutes,
+        "defensive_holdings": defensive_holdings,
         "non_core_holdings": non_core_holdings,
+        "unrecognized_equity_holdings": unrecognized_equity_holdings,
         "allocation_rule": alloc["allocation_rule"],
         "notes": [
             "核心层仅包含 A 股宽基、海外宽基（可选）、黄金商品（可选）与防御现金/债券；映射不到核心 exposure 的持仓一律归非核心。",
             "A 股宽基内部按 policy 清单等权；同指数/同暴露非清单 ETF 当同暴露未超目标时不强制换仓，超目标时按风险递减减仓。",
             "非核心持仓不自动清仓；核心目标金额不超过总资产减非核心市值（investable_assets）。",
+            "config 防御工具（如 511360/511990）映射到 defensive 桶，计入当前市值且不压低 investable_assets。",
         ],
     }
     rebalance_meta = {
@@ -743,6 +761,7 @@ def build_core_rebalance(
         "orders_count": len(orders),
         "buys_allowed": bool(allow_buys),
         "blocked_reason": block_reason,
+        "buys_blocked_reason": block_reason,
         "skipped": skipped,
     }
     return {

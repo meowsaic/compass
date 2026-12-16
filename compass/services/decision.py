@@ -11,7 +11,6 @@ import pandas as pd
 
 from compass.domain import ledger
 from compass.domain.decision import (
-    account_nav_from_transactions,
     apply_position_controls,
     build_core_rebalance,
     build_erp_score,
@@ -140,12 +139,16 @@ def _load_price_state(
     as_of: pd.Timestamp,
     policy: dict[str, Any],
     external_price_history: Any = None,
+    *,
+    codes: set[str] | None = None,
 ) -> dict[str, Any]:
-    """加载 PIT 价格历史与报价；每个来源独立保留，供最大年龄校验。"""
+    """按本次涉及代码加载 PIT 价格历史与报价；每个来源独立保留，供最大年龄校验。"""
     prices_cfg = policy.get("prices") or {}
     max_age = int(prices_cfg.get("max_age_days", 5))
+    basis = str(prices_cfg.get("max_age_basis", "calendar_days"))
     datasets = list(prices_cfg.get("history_datasets") or [])
     sources: dict[str, list[tuple[int, str, pd.Series]]] = {}
+    wanted = {str(code) for code in codes if code} if codes is not None else None
 
     def add_source(code: str, priority: int, source: str, series: pd.Series) -> None:
         if not code or series is None or series.empty:
@@ -162,9 +165,15 @@ def _load_price_state(
         add_source(target_code, 0, "explicit_price_history", series[series.index <= as_of])
 
     preferred_fields = ("nav", "close", "price", "unit_nav", "adj_nav", "value")
+    ref_variants: list[str] | None = None
+    if wanted is not None:
+        ref_variants = []
+        for code in sorted(wanted):
+            ref_variants.extend([code, f"sh{code}", f"sz{code}", f"{code}.SH", f"{code}.SZ"])
+        ref_variants = list(dict.fromkeys(ref_variants))
     for dataset_idx, dataset in enumerate(datasets):
         try:
-            long = store.market.load_series(dataset, with_release=True)
+            long = store.market.load_series(dataset, with_release=True, refs=ref_variants)
         except Exception:  # noqa: BLE001 - 可选数据集不存在/读取失败按缺失处理
             continue
         if long is None or long.empty:
@@ -193,7 +202,7 @@ def _load_price_state(
                 continue
             for ref, group in sub.groupby("ref"):
                 code = _normalize_ref_code(ref)
-                if not code:
+                if not code or (wanted is not None and code not in wanted):
                     continue
                 work = group[["date", "value"]].copy()
                 work["value"] = pd.to_numeric(work["value"], errors="coerce")
@@ -213,6 +222,8 @@ def _load_price_state(
         quota = {}
     for key, quote in quota.items():
         code = str(quote.code or key)
+        if wanted is not None and code not in wanted:
+            continue
         if quote.price is None or quote.price <= 0 or not quote.updated_at:
             continue
         when = pd.to_datetime(quote.updated_at, errors="coerce")
@@ -236,6 +247,7 @@ def _load_price_state(
             merged_history[code] = pd.Series(points, dtype=float).sort_index()
     return {
         "max_age_days": max_age,
+        "max_age_basis": basis,
         "sources": sources,
         "merged_history": merged_history,
     }
@@ -272,12 +284,13 @@ def _resolve_price(
         best.pop("priority", None)
         best["reason"] = ""
         return best
+    basis = price_state.get("max_age_basis", "calendar_days")
     return {
         "price": None,
         "price_date": None,
         "age_days": None,
         "source": None,
-        "reason": f"无可用价格（历史价格缺失或最新报价超过最大年龄 {max_age} 天）",
+        "reason": f"无可用价格（历史价格缺失或最新报价超过最大年龄 {max_age} 个自然日；basis={basis}）",
     }
 
 
@@ -295,64 +308,94 @@ def _reconstruct_cash(
     current_cash: float,
     as_of: pd.Timestamp,
     opening_cash: float | None = None,
+    *,
+    account_updated_at: str | None = None,
 ) -> dict[str, Any]:
-    """期初余额 + as_of 前流水重建现金；无法满足非负约束时标记不可重建。"""
+    """现金基准：显式期初余额 + as_of 前流水；历史 as_of 无期初现金时不得用当前余额反推。"""
     ordered = sorted(
         transactions,
         key=lambda tx: (str(tx.get("date") or ""), tx.get("seq") if tx.get("seq") is not None else 2**63 - 1),
     )
-    all_flow = sum(_tx_cash_flow(tx) for tx in ordered)
-    if opening_cash is not None:
-        opening = float(opening_cash)
-        source = "provided_opening_cash"
-    else:
-        opening = float(current_cash) - all_flow
-        source = "inferred_from_current_balance"
     flow_to_asof = 0.0
     flow_after_asof = 0.0
     future_count = 0
+    ledger_dates: list[pd.Timestamp] = []
     for tx in ordered:
         date = pd.to_datetime(tx.get("date"), errors="coerce")
         if pd.isna(date):
             continue
-        flow = _tx_cash_flow(tx)
         day = pd.Timestamp(date).normalize()
+        ledger_dates.append(day)
+        flow = _tx_cash_flow(tx)
         if day <= as_of:
             flow_to_asof += flow
         else:
             flow_after_asof += flow
             future_count += 1
+    if account_updated_at:
+        parsed = pd.to_datetime(account_updated_at, errors="coerce")
+        if pd.notna(parsed):
+            ledger_dates.append(pd.Timestamp(parsed).normalize())
+    latest_ledger_date = max(ledger_dates) if ledger_dates else None
     base = {
         "current_cash": round(float(current_cash), 2),
-        "opening_cash": round(opening, 2),
-        "source": source,
+        "account_updated_at": account_updated_at,
+        "latest_ledger_date": str(latest_ledger_date.date()) if latest_ledger_date else None,
+        "as_of": str(as_of.date()),
         "transactions_after_as_of": future_count,
+        "cash_flow_to_as_of": round(flow_to_asof, 2),
+        "cash_flow_after_as_of": round(flow_after_asof, 2),
     }
-    if opening < -1e-6:
+    if opening_cash is not None:
+        opening = float(opening_cash)
+        source = "provided_opening_cash"
+        if opening < -1e-6:
+            return {
+                **base,
+                "opening_cash": round(opening, 2),
+                "source": source,
+                "cash": None,
+                "reconstructable": False,
+                "reason": f"显式期初现金为负（{opening:.2f}），无法重建 as_of 现金",
+            }
+        cash_asof = opening + flow_to_asof
+        if cash_asof < -1e-6:
+            return {
+                **base,
+                "opening_cash": round(opening, 2),
+                "source": source,
+                "cash": None,
+                "reconstructable": False,
+                "reason": f"期初现金 + as_of 前流水为负（{cash_asof:.2f}），无法重建 as_of 现金",
+            }
         return {
             **base,
-            "cash": None,
-            "reconstructable": False,
-            "reason": (
-                f"无法重建 {as_of.date()} 现金：期初现金推算为 {opening:.2f} 为负"
-                "（当前现金与交易流水不一致）"
-            ),
+            "opening_cash": round(opening, 2),
+            "source": source,
+            "cash": round(cash_asof, 2),
+            "reconstructable": True,
+            "reason": "",
         }
-    cash_asof = opening + flow_to_asof
-    if cash_asof < -1e-6:
+
+    if latest_ledger_date is None or as_of >= latest_ledger_date:
         return {
             **base,
-            "cash": None,
-            "reconstructable": False,
-            "reason": f"无法重建 {as_of.date()} 现金：期初余额 + as_of 前流水为 {cash_asof:.2f} 为负",
+            "opening_cash": None,
+            "source": "current_balance_as_of",
+            "cash": round(float(current_cash), 2),
+            "reconstructable": True,
+            "reason": "",
         }
     return {
         **base,
-        "cash": round(cash_asof, 2),
-        "cash_flow_to_as_of": round(flow_to_asof, 2),
-        "cash_flow_after_as_of": round(flow_after_asof, 2),
-        "reconstructable": True,
-        "reason": "",
+        "opening_cash": None,
+        "source": "unavailable_historical_without_opening_cash",
+        "cash": None,
+        "reconstructable": False,
+        "reason": (
+            f"历史 as_of {as_of.date()} 早于账本最新可用日 {latest_ledger_date.date()}，"
+            "且未提供 --opening-cash：不得用当前现金余额反推历史现金；阻断买入（风险递减卖出仍允许）"
+        ),
     }
 
 
@@ -380,8 +423,15 @@ def _load_account_context(
     opening_cash: float | None = None,
 ) -> dict[str, Any]:
     transactions_all = [tx.to_dict() for tx in store.portfolio.transactions()]
-    current_cash = float(store.portfolio.cash())
-    cash_info = _reconstruct_cash(transactions_all, current_cash, as_of, opening_cash)
+    account_state = store.portfolio.account_state()
+    current_cash = float(account_state.get("cash") or 0.0)
+    cash_info = _reconstruct_cash(
+        transactions_all,
+        current_cash,
+        as_of,
+        opening_cash,
+        account_updated_at=account_state.get("updated_at"),
+    )
     transactions_asof = []
     for tx in transactions_all:
         date = pd.to_datetime(tx.get("date"), errors="coerce")
@@ -397,7 +447,50 @@ def _load_account_context(
         if code:
             config_instruments[code] = ins
 
-    price_state = _load_price_state(store, as_of, policy, external_price_history=price_history)
+    core_refs = {
+        str(etf.get("ref") or etf["code"])
+        for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity")
+        for etf in ((policy.get("core") or {}).get(bucket_id) or {}).get("etfs") or []
+        if etf.get("enabled", True)
+    }
+    core_codes = {
+        str(etf["code"])
+        for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity")
+        for etf in ((policy.get("core") or {}).get(bucket_id) or {}).get("etfs") or []
+        if etf.get("enabled", True)
+    }
+    exposure_map: dict[str, str] = {}
+    for code, ins in config_instruments.items():
+        ref = str(ins.get("ref") or "")
+        if ref and ref in core_refs:
+            exposure_map[code] = ref
+        if str(ins.get("bucket") or "") == "defensive":
+            exposure_map[code] = "defensive"
+    for defensive_code in ("511360", "511990"):
+        exposure_map.setdefault(defensive_code, "defensive")
+    for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity"):
+        for etf in ((policy.get("core") or {}).get(bucket_id) or {}).get("etfs") or []:
+            if not etf.get("enabled", True):
+                continue
+            code = str(etf["code"])
+            ref = str(etf.get("ref") or code)
+            exposure_map[code] = ref
+            for sub in etf.get("substitutes") or []:
+                exposure_map[str(sub)] = ref
+
+    # 价格状态只加载本次涉及代码（当前持仓 + 核心清单 ETF）
+    needed_codes = set(core_codes)
+    for pos in positions.values():
+        code = str(pos.get("code") or "")
+        if code:
+            needed_codes.add(code)
+    price_state = _load_price_state(
+        store,
+        as_of,
+        policy,
+        external_price_history=price_history,
+        codes=needed_codes,
+    )
     price_records: dict[str, dict[str, Any]] = {}
 
     def price_record(code: str) -> dict[str, Any]:
@@ -407,6 +500,8 @@ def _load_account_context(
 
     holdings: list[dict[str, Any]] = []
     price_missing_holdings: list[str] = []
+    core_price_missing_holdings: list[str] = []
+    non_core_price_missing_holdings: list[str] = []
     for _key, pos in positions.items():
         shares = float(pos.get("shares") or 0.0)
         if shares <= 1e-9:
@@ -416,6 +511,11 @@ def _load_account_context(
         record = price_record(code)
         if record["price"] is None:
             price_missing_holdings.append(code)
+            exposure = exposure_map.get(code)
+            if exposure in core_refs:
+                core_price_missing_holdings.append(code)
+            elif exposure != "defensive":
+                non_core_price_missing_holdings.append(code)
         price = record["price"] or 0.0
         holdings.append(
             {
@@ -435,32 +535,8 @@ def _load_account_context(
             }
         )
 
-    core_refs = {
-        str(etf.get("ref") or etf["code"])
-        for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity")
-        for etf in ((policy.get("core") or {}).get(bucket_id) or {}).get("etfs") or []
-        if etf.get("enabled", True)
-    }
-    exposure_map: dict[str, str] = {}
-    for code, ins in config_instruments.items():
-        ref = str(ins.get("ref") or "")
-        if ref and ref in core_refs:
-            exposure_map[code] = ref
-    for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity"):
-        for etf in ((policy.get("core") or {}).get(bucket_id) or {}).get("etfs") or []:
-            if not etf.get("enabled", True):
-                continue
-            code = str(etf["code"])
-            ref = str(etf.get("ref") or code)
-            exposure_map[code] = ref
-            for sub in etf.get("substitutes") or []:
-                exposure_map[str(sub)] = ref
-
-    # 所有核心清单 ETF 的价格都预先解析；缺失的不填入 prices（订单跳过并记录原因）
-    for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity"):
-        for etf in ((policy.get("core") or {}).get(bucket_id) or {}).get("etfs") or []:
-            if etf.get("enabled", True):
-                price_record(str(etf["code"]))
+    for code in sorted(core_codes):
+        price_record(code)
     prices = {
         code: float(record["price"])
         for code, record in price_records.items()
@@ -476,6 +552,8 @@ def _load_account_context(
         "price_records": price_records,
         "price_state": price_state,
         "price_missing_holdings": price_missing_holdings,
+        "core_price_missing_holdings": core_price_missing_holdings,
+        "non_core_price_missing_holdings": non_core_price_missing_holdings,
         "exposure_map": exposure_map,
         "trading_dates": _load_trading_dates(store),
     }
@@ -522,16 +600,13 @@ def _load_portfolio_drawdown(
     store: Store,
     policy: dict[str, Any],
     as_of: pd.Timestamp,
-    context: dict[str, Any],
+    context: dict[str, Any] | None = None,
     *,
     portfolio_nav: Any = None,
 ) -> dict[str, Any]:
-    """组合回撤：显式 NAV / observations NAV / 完整账户重建；无 broad sleeve 兜底。"""
+    """组合回撤唯一来源：显式 portfolio_nav（CLI/observations）；禁止现金/交易反推。"""
     portfolio_cfg = policy.get("portfolio") or {}
     min_points = int(portfolio_cfg.get("min_history_points", 2))
-    prices_cfg = policy.get("prices") or {}
-    max_age = int(prices_cfg.get("max_age_days", 5))
-
     if portfolio_nav is not None:
         return flow_adjusted_drawdown(
             _coerce_nav_input(portfolio_nav),
@@ -539,7 +614,6 @@ def _load_portfolio_drawdown(
             min_points=min_points,
             source="explicit_portfolio_nav",
         )
-
     try:
         long = store.market.load_series("portfolio_nav", with_release=True)
     except Exception:  # noqa: BLE001
@@ -568,30 +642,16 @@ def _load_portfolio_drawdown(
                     min_points=min_points,
                     source="observations:portfolio_nav",
                 )
-
-    if not context["cash_info"].get("reconstructable"):
-        return {
-            "status": "unavailable",
-            "drawdown": None,
-            "source": "unavailable",
-            "points": 0,
-            "reason": context["cash_info"].get("reason") or "现金不可重建",
-        }
-    result = account_nav_from_transactions(
-        context["transactions_all"],
-        as_of=as_of,
-        cash_at_as_of=float(context["cash_info"]["cash"]),
-        price_history=context["price_state"]["merged_history"],
-        max_age_days=max_age,
-        min_points=min_points,
-    )
-    result["cash_reconstruction"] = {
-        key: context["cash_info"].get(key)
-        for key in ("opening_cash", "source", "reconstructable", "reason")
+    return {
+        "status": "unavailable",
+        "drawdown": None,
+        "source": "unavailable",
+        "points": 0,
+        "reason": (
+            "未提供显式 portfolio_nav（--portfolio-nav 或 observations:portfolio_nav）；"
+            "20% 护栏不接受账本现金/交易反推净值作为依据"
+        ),
     }
-    if result.get("status") != "ok":
-        return result
-    return result
 
 
 def _signal_envelope(
@@ -761,10 +821,11 @@ def build_decision_snapshot(
 
     block_reason: str | None = None
     if not context["cash_info"].get("reconstructable"):
-        block_reason = context["cash_info"].get("reason") or "现金无法重建，历史 as_of 不生成订单"
-    elif context["price_missing_holdings"]:
+        block_reason = context["cash_info"].get("reason") or "现金无法重建，仅阻断买入"
+    elif context.get("core_price_missing_holdings"):
         block_reason = (
-            f"持仓缺少有效价格（报价超龄/无价格历史）：{'、'.join(context['price_missing_holdings'])}；不生成订单"
+            f"核心持仓缺少有效价格（报价超龄/无价格历史）：{'、'.join(context['core_price_missing_holdings'])}；"
+            "阻断买入，已知价格持仓的风险递减卖出继续"
         )
     rebalance_result = build_core_rebalance(
         execution_target,
@@ -805,7 +866,17 @@ def build_decision_snapshot(
         f"现金 {rebalance['cash_before']:.2f} → {rebalance['cash_after']:.2f}"
     )
     if block_reason:
-        reasons.append(f"[orders] 订单阻断：{block_reason}")
+        reasons.append(f"[orders] 买入阻断：{block_reason}")
+    if context.get("non_core_price_missing_holdings"):
+        reasons.append(
+            f"[prices] 非核心持仓缺少有效价格（不阻断核心订单）：{'、'.join(context['non_core_price_missing_holdings'])}"
+        )
+    unrecognized = core_allocations.get("unrecognized_equity_holdings") or []
+    if unrecognized:
+        reasons.append(
+            "[alloc] 存在未识别宽基持仓（非白名单且无法按 ref 识别，归非核心，硬约束下无法减仓）："
+            + "、".join(f"{item['code']}" for item in unrecognized)
+        )
 
     return {
         "schema": "decision_snapshot.v1",
@@ -831,7 +902,15 @@ def build_decision_snapshot(
         "portfolio_drawdown": round(portfolio_dd, 6) if portfolio_dd is not None else None,
         "market_drawdown": round(float(market_dd), 6) if market_dd is not None else None,
         "drawdown_source": portfolio.get("source") if portfolio.get("status") == "ok" else "unavailable",
-        "portfolio": {**portfolio, "price_policy": {"max_age_days": context["price_state"]["max_age_days"]}},
+        "portfolio": {
+            **portfolio,
+            "price_policy": {
+                "max_age_days": context["price_state"]["max_age_days"],
+                "max_age_basis": context["price_state"].get("max_age_basis", "calendar_days"),
+                "loaded_codes": sorted(context["price_records"].keys()),
+            },
+        },
+        "cash_basis": context["cash_info"],
         "guardrail": guardrail,
         "guardrail_control": control,
         "signals": signals,

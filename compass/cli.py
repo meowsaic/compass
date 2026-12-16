@@ -167,6 +167,7 @@ def cmd_decide(args: argparse.Namespace) -> None:
         policy=getattr(args, "policy", None),
         portfolio_nav=getattr(args, "portfolio_nav", None),
         config=_config(args).raw,
+        opening_cash=getattr(args, "opening_cash", None),
     )
     if _json_output(args):
         _print_json(snapshot)
@@ -199,6 +200,13 @@ def cmd_decide(args: argparse.Namespace) -> None:
         f"执行 {guard.get('executed_action', '—')}，允许新增买入 {guard.get('new_buys_allowed')}）"
     )
     print(f"护栏控制：{guard.get('control_reason', '—')}")
+    cash_basis = snapshot.get("cash_basis") or {}
+    cash_text = "—" if cash_basis.get("cash") is None else f"{float(cash_basis['cash']):.2f}"
+    cash_note = f"，{cash_basis['reason']}" if cash_basis.get("reason") else ""
+    print(
+        f"现金基准：{cash_text}（来源 {cash_basis.get('source', '—')}，"
+        f"账本最新可用日 {cash_basis.get('latest_ledger_date') or '—'}{cash_note}）"
+    )
     print(f"再入场：{(snapshot.get('reentry') or {}).get('reason', '—')}")
     allocations = snapshot.get("core_allocations") or {}
     buckets = allocations.get("buckets") or {}
@@ -815,7 +823,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--portfolio-nav",
         default=None,
-        help="flow-adjusted 组合/核心权益 sleeve 净值文件（CSV/JSON：date + nav/value），用于组合回撤护栏",
+        help="flow-adjusted 组合净值文件（CSV/JSON：date + nav/value），20% 护栏唯一来源",
+    )
+    p.add_argument(
+        "--opening-cash",
+        type=float,
+        default=None,
+        help="期初现金（交易流水之前）；历史 as_of 未提供时阻断买入，仅允许风险递减卖出",
     )
     p.set_defaults(func=cmd_decide)
 

@@ -20,7 +20,6 @@ from compass.domain.decision.policy import (
     validate_policy,
 )
 from compass.domain.decision.portfolio import (
-    account_nav_from_transactions,
     flow_adjusted_drawdown,
     normalize_price_history,
     price_on,
@@ -46,7 +45,6 @@ __all__ = [
     "build_risk_state_score",
     "combine_risk_score",
     "flow_adjusted_drawdown",
-    "account_nav_from_transactions",
     "normalize_price_history",
     "price_on",
     "allocate_core_weights",

@@ -45,9 +45,12 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
     lo, hi = float(core.get("min", 0.0)), float(core.get("max", 0.8))
     if lo < 0 or hi > 0.8 + 1e-12 or lo > hi:
         raise PolicyError("core_equity: 需满足 0 <= min <= max <= 0.8")
-    max_dd = float(core.get("max_drawdown", 0.2))
-    if not (0 < max_dd <= 1):
-        raise PolicyError("core_equity.max_drawdown: 必须在 (0, 1] 内")
+    if "max_drawdown" in core:
+        max_dd = float(core["max_drawdown"])
+        if abs(max_dd - 0.2) > 1e-12:
+            raise PolicyError("core_equity.max_drawdown: 固定为 0.2，不可配置为其他值")
+    else:
+        max_dd = 0.2
 
     weights = policy.get("signal_weights") or {}
     _validate_weights("signal_weights", weights)
@@ -107,8 +110,15 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
     prices = policy.get("prices") or {}
     if int(prices.get("max_age_days", 5)) < 0:
         raise PolicyError("prices.max_age_days: 不能为负")
+    basis = str(prices.get("max_age_basis", "calendar_days"))
+    if basis not in ("calendar_days",):
+        raise PolicyError("prices.max_age_basis: 当前仅支持 calendar_days（自然日，明确口径）")
     datasets = prices.get("history_datasets") or []
-    if not isinstance(datasets, list) or any(not isinstance(item, str) or not item for item in datasets):
+    if (
+        not isinstance(datasets, list)
+        or not datasets
+        or any(not isinstance(item, str) or not item for item in datasets)
+    ):
         raise PolicyError("prices.history_datasets: 必须是非空字符串列表")
 
     _validate_core(policy)
@@ -138,6 +148,8 @@ def _validate_core(policy: dict[str, Any]) -> None:
             raise PolicyError(f"core.{bucket_id}: target_weight 不能超过 max_weight")
         if bucket_id == "overseas_broad" and float(cfg.get("max_weight", 0.15)) > 0.15 + 1e-12:
             raise PolicyError("core.overseas_broad.max_weight: 不得超过 15%")
+        if bucket_id == "gold_commodity" and float(cfg.get("max_weight", 0.10)) > 0.10 + 1e-12:
+            raise PolicyError("core.gold_commodity.max_weight: 不得超过 10%")
         etfs = cfg.get("etfs") or []
         if not isinstance(etfs, list):
             raise PolicyError(f"core.{bucket_id}.etfs: 必须是列表")

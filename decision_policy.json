@@ -11,6 +11,7 @@
   },
   "prices": {
     "max_age_days": 5,
+    "max_age_basis": "calendar_days",
     "history_datasets": [
       "etf_nav",
       "etf_price",
