@@ -75,6 +75,28 @@ def _change(series: pd.Series, periods: int) -> float | None:
     return float(s.iloc[-1] - s.iloc[-1 - periods])
 
 
+def _yoy(data: pd.DataFrame, field: str, latest_value: Any) -> dict[str, Any]:
+    """同比变化：与一年前最近一个有效观测比较；历史不足一年时诚实返回空值。"""
+    empty: dict[str, Any] = {"delta": None, "pct": None, "base_date": None, "base": None}
+    if field not in data or latest_value is None or pd.isna(latest_value):
+        return empty
+    frame = data[["date", field]].dropna()
+    if frame.empty:
+        return empty
+    last_date = pd.Timestamp(frame["date"].iloc[-1])
+    prior = frame[frame["date"] <= last_date - pd.DateOffset(years=1)]
+    if prior.empty:
+        return empty
+    base = float(prior[field].iloc[-1])
+    delta = float(latest_value) - base
+    return {
+        "delta": delta,
+        "pct": (delta / base * 100) if base else None,
+        "base_date": str(pd.Timestamp(prior["date"].iloc[-1]).date()),
+        "base": base,
+    }
+
+
 def _trend_start(latest: pd.Timestamp, range_key: str) -> pd.Timestamp | None:
     years = {"1y": 1, "3y": 3, "5y": 5}.get(str(range_key).lower())
     return latest - pd.DateOffset(years=years) if years else None
@@ -116,6 +138,10 @@ def margin_view(store: Store, months: int = 120, *, trend_range: str = "3y", gra
         m: {f"{n}d": _change(data[m], n) for n in (5, 20, 60)}
         for m in ("margin_balance", "balance_ratio", "avg_guarantee_ratio", "investor_num") if m in data
     }
+    yoy = {
+        m: _yoy(data, m, latest.get(m))
+        for m in ("margin_balance", "balance_ratio", "avg_guarantee_ratio", "investor_num", "fin_balance", "loan_balance")
+    }
 
     implied: dict[str, float | None] = {"float_mv": None, "turnover": None}
     if latest["balance_ratio"]:
@@ -154,6 +180,7 @@ def margin_view(store: Store, months: int = 120, *, trend_range: str = "3y", gra
         "pct_all": pct_all,
         "pct_3y": pct_3y,
         "change": change,
+        "yoy": yoy,
         "implied": implied,
         "series": series,
         "trend": trend,
@@ -554,13 +581,27 @@ def national_team_view(
                 "basis": "report_period",
                 "is_confirmed_holding": True,
                 "as_of": None,
+                "report_period_as_of": None,
+                "available_as_of": None,
                 "etf_count": 0,
+                "shares_yi": None,
+                "value_yi": None,
+                "priced_count": 0,
+                "missing_price_count": 0,
                 "note": CONFIRMED_HOLDINGS_NOTE,
             },
             "share_flow_proxy": {
                 "basis": "daily_share_flow_proxy",
                 "is_confirmed_holding": False,
                 "as_of": None,
+                "etf_count": 0,
+                "priced_count": 0,
+                "stale_count": 0,
+                "shares_yi": None,
+                "value_yi": None,
+                "net_20d_yi": None,
+                "net_20d_coverage": "0/0",
+                "monthly_flow": [],
                 "note": SHARE_FLOW_PROXY_NOTE,
             },
             "broad_index_trend": {"dates": [], "shares": {}, "value": {}, "indexes": [], "note": "尚未抓取 ETF 份额数据"},
@@ -1062,6 +1103,10 @@ def national_team_view(
             "report_period_as_of": holder_period or None,
             "available_as_of": holder_total["available_as_of"],
             "etf_count": len(holder_rows),
+            "shares_yi": holder_total["shares_yi"],
+            "value_yi": holder_total["value_yi"],
+            "priced_count": holder_total["priced_count"],
+            "missing_price_count": holder_total["missing_price_count"],
             "publish_date_known_count": sum(1 for r in holder_rows if r["publish_date"]),
             "note": CONFIRMED_HOLDINGS_NOTE,
         },
@@ -1069,6 +1114,14 @@ def national_team_view(
             "basis": "daily_share_flow_proxy",
             "is_confirmed_holding": False,
             "as_of": str(pd.Timestamp(shares["date"].max()).date()),
+            "etf_count": (broad or total).get("etf_count", 0),
+            "priced_count": (broad or total).get("priced_count", 0),
+            "stale_count": (broad or total).get("stale_count", 0),
+            "shares_yi": (broad or total).get("shares_yi"),
+            "value_yi": (broad or total).get("value_yi"),
+            "net_20d_yi": (broad or total).get("net_20d_yi"),
+            "net_20d_coverage": (broad or total).get("net_20d_coverage"),
+            "monthly_flow": monthly_flow,
             "note": SHARE_FLOW_PROXY_NOTE,
         },
         "index_aggregates": universe["index_aggregates"],

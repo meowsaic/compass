@@ -109,6 +109,54 @@ def test_broad_etf_trend_distinguishes_stock_and_flow(store) -> None:
     assert "固定可比样本" in view["trend_basis"]
     # 周期期末标签不得晚于最后一个真实观测日。
     assert view["trend"][-1]["date"] <= view["as_of"]["shares"]
+    # 份额流代理显式汇总近 20 日/月度净流入、覆盖数与截止日，避免前端再去拼口径。
+    proxy = view["share_flow_proxy"]
+    assert proxy["is_confirmed_holding"] is False
+    assert proxy["basis"] == "daily_share_flow_proxy"
+    assert proxy["as_of"] == "2026-02-27"
+    assert proxy["etf_count"] == 1
+    assert proxy["net_20d_yi"] == pytest.approx(0.8)
+    assert proxy["net_20d_coverage"] == "1/1"
+    assert proxy["monthly_flow"][-1]["month"] == "2026-02"
+    assert proxy["monthly_flow"][-1]["net_yi"] == pytest.approx(0.8)
+    assert view["confirmed_holdings"]["is_confirmed_holding"] is True
+    assert "value_yi" in view["confirmed_holdings"]
+
+
+def test_margin_view_exposes_yoy_and_honest_empty_guarantee(store, tmp_path) -> None:
+    frame = pd.DataFrame({
+        "date": ["2025-01-02", "2025-06-02", "2026-01-02"],
+        "margin_balance": [100.0, 105.0, 110.0],
+        "balance_ratio": [2.0, 2.5, 2.4],
+        "trade_amt_ratio": [8.0, 8.5, 9.0],
+        "avg_guarantee_ratio": [240.0, 250.0, 260.0],
+    })
+    store.market.upsert_series(
+        "margin",
+        "",
+        frame,
+        ["margin_balance", "balance_ratio", "trade_amt_ratio", "avg_guarantee_ratio"],
+    )
+    view = margin_view(store, trend_range="all", granularity="week")
+    assert view["yoy"]["margin_balance"]["delta"] == pytest.approx(10.0)
+    assert view["yoy"]["margin_balance"]["pct"] == pytest.approx(10.0)
+    assert view["yoy"]["margin_balance"]["base_date"] == "2025-01-02"
+    assert view["yoy"]["avg_guarantee_ratio"]["delta"] == pytest.approx(20.0)
+    # 缺少维持担保比例/一年历史时不伪造：明确返回空值，由前端展示空态。
+    from compass.storage.repositories import Store
+
+    partial_store = Store(tmp_path / "margin-partial.db")
+    partial_store.init()
+    partial_store.market.upsert_series(
+        "margin",
+        "",
+        pd.DataFrame({"date": ["2026-01-02"], "margin_balance": [100.0]}),
+        ["margin_balance"],
+    )
+    partial = margin_view(partial_store, trend_range="all", granularity="week")
+    assert partial["latest"]["avg_guarantee_ratio"] is None
+    assert partial["yoy"]["avg_guarantee_ratio"]["delta"] is None
+    assert partial["yoy"]["margin_balance"]["delta"] is None
 
 
 def test_window_net_flow_is_unknown_if_any_component_price_missing(store) -> None:
