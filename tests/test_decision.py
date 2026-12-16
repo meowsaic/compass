@@ -1,0 +1,441 @@
+from __future__ import annotations
+
+import copy
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from compass.domain.decision import (
+    apply_reentry,
+    build_erp_score,
+    build_odds_score,
+    build_risk_state_score,
+    build_trend_score,
+    combine_risk_score,
+    evaluate_budget,
+    evaluate_guardrail,
+    load_decision_policy,
+)
+
+
+def _policy() -> dict:
+    return copy.deepcopy(load_decision_policy())
+
+
+def _monthly_frame(
+    months: int = 60,
+    start: str = "2020-01-31",
+    *,
+    slope: float = 1.0,
+    values: np.ndarray | None = None,
+    available_offset_days: int = -1,
+) -> pd.DataFrame:
+    dates = pd.date_range(start, periods=months, freq="ME")
+    if values is None:
+        base = np.arange(months, dtype=float) * slope
+        values = 100.0 + base + 2.0 * np.sin(np.arange(months) / 4.0)
+    available = dates + pd.Timedelta(days=available_offset_days)
+    return pd.DataFrame({"date": dates, "value": values, "available_date": available})
+
+
+def _odds_raw(months: int = 60) -> dict[str, pd.DataFrame]:
+    rng = np.random.default_rng(11)
+    return {
+        "pb_median": _monthly_frame(months, values=2.5 + np.linspace(0, 1.0, months) + rng.normal(0, 0.02, months)),
+        "broken_net": _monthly_frame(months, values=5 + 3 * np.sin(np.arange(months) / 5.0)),
+        "turnover": _monthly_frame(months, values=1.0 + 0.3 * np.cos(np.arange(months) / 4.0)),
+        "fund_issuance": _monthly_frame(months, values=200 + 50 * np.sin(np.arange(months) / 6.0)),
+        "margin_yoy": _monthly_frame(months, values=10 + 5 * np.sin(np.arange(months) / 5.0)),
+        "guarantee_ratio": _monthly_frame(months, values=240 + 20 * np.sin(np.arange(months) / 7.0)),
+    }
+
+
+def _daily_frame(
+    days: int = 420,
+    start: str = "2024-01-02",
+    *,
+    trend: float = 0.001,
+    seed: int = 21,
+) -> pd.DataFrame:
+    dates = pd.bdate_range(start, periods=days)
+    rng = np.random.default_rng(seed)
+    returns = trend + rng.normal(0, 0.005, days)
+    values = 1000.0 * np.cumprod(1.0 + returns)
+    return pd.DataFrame({"date": dates, "value": values, "available_date": dates})
+
+
+# ---------------------------------------------------------------------------
+# PIT 无前视
+# ---------------------------------------------------------------------------
+
+
+def test_odds_score_is_point_in_time_with_respect_to_future_observations() -> None:
+    policy = _policy()
+    raw = _odds_raw()
+    as_of = pd.Timestamp("2024-06-30")
+    first = build_odds_score(raw, as_of, policy)
+
+    # 追加 as_of 之后的极端未来值，以及一条观测日<=as_of 但 available_date>as_of 的记录
+    future = {}
+    for key, frame in raw.items():
+        extra = _monthly_frame(
+            18,
+            start="2024-07-31",
+            values=np.full(18, 9999.0),
+            available_offset_days=0,
+        )
+        late_release = pd.DataFrame(
+            {
+                "date": [pd.Timestamp("2024-06-30")],
+                "value": [1e6],
+                "available_date": [pd.Timestamp("2024-07-05")],
+            }
+        )
+        future[key] = pd.concat([frame, late_release, extra], ignore_index=True)
+    second = build_odds_score(future, as_of, policy)
+
+    assert second["score"] == pytest.approx(first["score"])
+    assert second["coverage"] == first["coverage"]
+    for row_a, row_b in zip(first["indicators"], second["indicators"], strict=True):
+        assert row_b["score"] == pytest.approx(row_a["score"]) if row_a["score"] is not None else row_b["score"] is None
+        assert row_b["value"] == pytest.approx(row_a["value"])
+        assert row_b["data_date"] == row_a["data_date"]
+
+
+def test_expanding_percentile_does_not_use_future_values() -> None:
+    policy = _policy()
+    raw = _odds_raw()
+    as_of = pd.Timestamp("2024-03-31")
+    base = build_odds_score(raw, as_of, policy)
+    mutated = {key: frame.copy() for key, frame in raw.items()}
+    # 只修改 as_of 之后的观测（保持历史长度），当前读数与分数不得变化
+    for frame in mutated.values():
+        frame.loc[frame["date"] > as_of, "value"] = -9999.0
+    after = build_odds_score(mutated, as_of, policy)
+    assert after["score"] == pytest.approx(base["score"])
+    assert [r["score"] for r in after["indicators"]] == pytest.approx([r["score"] for r in base["indicators"]])
+
+
+def test_erp_score_is_point_in_time() -> None:
+    policy = _policy()
+    pe = _monthly_frame(60, values=12 + 3 * np.sin(np.arange(60) / 6.0))
+    y10 = _monthly_frame(60, values=3 + 0.2 * np.cos(np.arange(60) / 5.0))
+    as_of = pd.Timestamp("2024-06-30")
+    base = build_erp_score(pe, y10, as_of, policy)
+    pe_future = pd.concat(
+        [pe, _monthly_frame(12, start="2024-07-31", values=np.full(12, 1.0))], ignore_index=True
+    )
+    y10_future = pd.concat(
+        [y10, _monthly_frame(12, start="2024-07-31", values=np.full(12, 99.0))], ignore_index=True
+    )
+    after = build_erp_score(pe_future, y10_future, as_of, policy)
+    assert after["score"] == pytest.approx(base["score"])
+    assert after["value"] == pytest.approx(base["value"])
+
+
+# ---------------------------------------------------------------------------
+# 缺数据不插补、不归一化；覆盖率与置信度
+# ---------------------------------------------------------------------------
+
+
+def test_missing_indicator_is_not_imputed_or_renormalized() -> None:
+    policy = _policy()
+    raw = _odds_raw()
+    raw.pop("pb_median")
+    out = build_odds_score(raw, "2024-12-31", policy)
+
+    rows = {row["key"]: row for row in out["indicators"]}
+    assert rows["pb_median"]["status"] == "missing"
+    assert rows["pb_median"]["value"] is None
+    assert rows["pb_median"]["score"] is None
+    assert rows["pb_median"]["reason"]
+
+    assert out["available_count"] == 5
+    assert out["total_count"] == 6
+    assert out["coverage"] == pytest.approx(5 / 6, abs=1e-4)
+    # 不归一化：分母仍是全部 6 项权重，而不是 5 项
+    ok_scores = [row["score"] for row in out["indicators"] if row["score"] is not None]
+    assert len(ok_scores) == 5
+    expected = sum(ok_scores) / 6.0
+    assert out["score"] == pytest.approx(expected, abs=1e-9)
+    assert out["score"] != pytest.approx(sum(ok_scores) / 5.0, abs=1e-6)
+    assert "未插补" in " ".join(out["reasons"])
+
+
+def test_sparse_history_is_not_carried_across_long_gaps() -> None:
+    policy = _policy()
+    policy["odds"]["min_months"] = 2
+    raw = _odds_raw()
+    raw["turnover"] = pd.DataFrame(
+        {
+            "date": [pd.Timestamp("2020-01-31"), pd.Timestamp("2023-01-31")],
+            "value": [1.2, 2.0],
+            "available_date": [pd.Timestamp("2020-01-31"), pd.Timestamp("2023-01-31")],
+        }
+    )
+    during_gap = build_odds_score(raw, "2020-06-30", policy)
+    row = {r["key"]: r for r in during_gap["indicators"]}["turnover"]
+    assert row["status"] == "missing"
+    assert row["value"] is None
+    assert "超龄" in row["reason"]
+
+    at_new_obs = build_odds_score(raw, "2023-02-28", policy)
+    row2 = {r["key"]: r for r in at_new_obs["indicators"]}["turnover"]
+    assert row2["value"] == pytest.approx(2.0)
+
+
+def test_coverage_and_confidence_degrade_with_missing_indicators() -> None:
+    policy = _policy()
+    full = build_odds_score(_odds_raw(), "2024-12-31", policy)
+    assert full["coverage"] == pytest.approx(1.0)
+    assert full["confidence"]["tier"] == "高"
+
+    raw = _odds_raw()
+    for key in ("pb_median", "turnover", "fund_issuance"):
+        raw.pop(key)
+    half = build_odds_score(raw, "2024-12-31", policy)
+    assert half["coverage"] == pytest.approx(0.5, abs=1e-4)
+    assert half["confidence"]["tier"] == "中"
+
+    empty = build_odds_score({}, "2024-12-31", policy)
+    assert empty["score"] is None
+    assert empty["coverage"] == 0.0
+    assert empty["confidence"]["tier"] == "低"
+
+
+def test_data_age_is_reported_for_each_odds_indicator() -> None:
+    policy = _policy()
+    raw = _odds_raw()
+    as_of = pd.Timestamp("2024-12-31")
+    raw["broken_net"] = _monthly_frame(60, values=np.linspace(1, 9, 60), available_offset_days=0)
+    raw["broken_net"].loc[raw["broken_net"].index[-1], "available_date"] = as_of - pd.Timedelta(days=5)
+    out = build_odds_score(raw, as_of, policy)
+    row = {r["key"]: r for r in out["indicators"]}["broken_net"]
+    # broken_net 策略滞后 1 天：可用日 = 2024-12-27，距 as_of 4 天
+    assert row["age_days"] == 4
+    assert row["data_date"] == "2024-12-31"
+    assert row["available_date"] == "2024-12-27"
+
+
+# ---------------------------------------------------------------------------
+# 0/80 边界与三级回撤护栏
+# ---------------------------------------------------------------------------
+
+
+def test_budget_boundaries_zero_and_eighty_percent() -> None:
+    policy = _policy()
+    zero = evaluate_budget(0.0, 0.0, policy)
+    assert zero["target"] == 0.0
+    assert zero["guardrail"]["level"] == 0
+
+    top = evaluate_budget(1.0, 0.0, policy)
+    assert top["target"] == pytest.approx(0.8)
+    assert top["guardrail"]["level"] == 0
+
+    clamped = evaluate_budget(1.5, 0.0, policy)
+    assert clamped["target"] == pytest.approx(0.8)
+
+    missing_dd = evaluate_budget(1.0, None, policy)
+    assert missing_dd["target"] == 0.0
+
+
+def test_three_level_drawdown_guardrails() -> None:
+    policy = _policy()
+    assert evaluate_guardrail(0.119, policy)["level"] == 0
+    assert evaluate_guardrail(0.12, policy)["level"] == 1
+    assert evaluate_guardrail(0.12, policy)["cap"] == pytest.approx(0.30)
+    assert evaluate_guardrail(0.179, policy)["level"] == 1
+    assert evaluate_guardrail(0.18, policy)["level"] == 2
+    assert evaluate_guardrail(0.18, policy)["cap"] == pytest.approx(0.05)
+    assert evaluate_guardrail(0.199, policy)["level"] == 2
+    assert evaluate_guardrail(0.20, policy)["level"] == 3
+    assert evaluate_guardrail(0.20, policy)["cap"] == 0.0
+
+    # 满风险分数下，三级阈值分别把目标压到对应上限，20% 硬约束归零
+    assert evaluate_budget(1.0, 0.119, policy)["target"] > 0.30
+    assert evaluate_budget(1.0, 0.12, policy)["target"] == pytest.approx(0.30)
+    assert evaluate_budget(1.0, 0.18, policy)["target"] == pytest.approx(0.05)
+    hard = evaluate_budget(1.0, 0.20, policy)
+    assert hard["target"] == 0.0
+    assert "guardrail" in hard["binding_constraints"]
+
+
+# ---------------------------------------------------------------------------
+# 滞回/再入场
+# ---------------------------------------------------------------------------
+
+
+def test_reentry_caps_monthly_increase_when_all_conditions_met() -> None:
+    policy = _policy()
+    res = apply_reentry(0.60, 0.30, drawdown=0.05, risk_score=0.70, policy=policy)
+    assert res["applicable"] is True
+    assert res["applied"] is True
+    assert res["status"] == "reentry"
+    assert res["target"] == pytest.approx(0.40)  # 每月最多 +10pp
+    assert all(item["passed"] for item in res["conditions"].values())
+
+
+def test_reentry_hysteresis_holds_when_conditions_fail_or_gap_too_small() -> None:
+    policy = _policy()
+    # 回撤达到 10%：不满足“低于 10%”
+    dd_block = apply_reentry(0.60, 0.30, drawdown=0.10, risk_score=0.70, policy=policy)
+    assert dd_block["status"] == "hysteresis_hold"
+    assert dd_block["target"] == pytest.approx(0.30)
+
+    # 风险分数等于 0.5：不满足“高于 0.5”
+    risk_block = apply_reentry(0.60, 0.30, drawdown=0.05, risk_score=0.50, policy=policy)
+    assert risk_block["status"] == "hysteresis_hold"
+    assert risk_block["target"] == pytest.approx(0.30)
+
+    # 目标高出当前不足 5pp：不追小差
+    gap_block = apply_reentry(0.54, 0.50, drawdown=0.05, risk_score=0.70, policy=policy)
+    assert gap_block["status"] == "hysteresis_hold"
+    assert gap_block["target"] == pytest.approx(0.50)
+    assert gap_block["conditions"]["gap_at_least_min"]["passed"] is False
+
+
+def test_decrease_is_immediate_and_missing_current_is_not_applicable() -> None:
+    policy = _policy()
+    dec = apply_reentry(0.20, 0.40, drawdown=0.05, risk_score=0.70, policy=policy)
+    assert dec["status"] == "decrease"
+    assert dec["target"] == pytest.approx(0.20)
+    assert dec["applied"] is False
+
+    na = apply_reentry(0.45, None, drawdown=0.05, risk_score=0.70, policy=policy)
+    assert na["applicable"] is False
+    assert na["target"] == pytest.approx(0.45)
+
+
+# ---------------------------------------------------------------------------
+# 组合权重与服务/CLI 集成
+# ---------------------------------------------------------------------------
+
+
+def test_signal_weights_are_thirty_twenty_twentyfive_twentyfive() -> None:
+    policy = _policy()
+    weights = policy["signal_weights"]
+    assert weights == {"odds": 0.3, "erp": 0.2, "trend": 0.25, "risk_state": 0.25}
+    signals = {
+        "odds": {"score": 1.0, "coverage": 1.0, "freshness": 1.0},
+        "erp": {"score": 0.0, "coverage": 1.0, "freshness": 1.0},
+        "trend": {"score": 0.0, "coverage": 1.0, "freshness": 1.0},
+        "risk_state": {"score": 0.0, "coverage": 1.0, "freshness": 1.0},
+    }
+    combined = combine_risk_score(signals, policy)
+    assert combined["score"] == pytest.approx(0.30)
+    assert combined["coverage"] == pytest.approx(1.0)
+
+
+def _seed_decision_store(tmp_path):
+    from compass.storage.repositories import Store
+
+    store = Store(tmp_path / "decision.db")
+    store.init()
+    rng = np.random.default_rng(7)
+    months = pd.date_range("2021-01-31", periods=60, freq="ME")
+    daily = pd.bdate_range("2021-01-04", "2025-12-31")
+    values = {
+        "turnover": 1.0 + 0.3 * np.cos(np.arange(60) / 4.0),
+        "fund_issuance": 200 + 50 * np.sin(np.arange(60) / 6.0),
+    }
+    for field, seq in values.items():
+        dataset = {"turnover": "market_monthly", "fund_issuance": "fund_issuance"}[field]
+        col = {"turnover": "turnover_mcap", "fund_issuance": "shares_equity"}[field]
+        release = months + pd.Timedelta(days=35 if field == "turnover" else 1)
+        frame = pd.DataFrame({"date": months, col: seq, "release_date": release})
+        store.market.upsert_series(dataset, "", frame, [col], name=field)
+
+    store.market.upsert_series(
+        "lg_valuation",
+        "all_a",
+        pd.DataFrame(
+            {
+                "date": daily,
+                "broken_net_ratio": (5 + 3 * np.sin(np.arange(len(daily)) / 100.0)) / 100.0,
+            }
+        ),
+        ["broken_net_ratio"],
+        name="破净率",
+    )
+    store.market.upsert_series(
+        "margin",
+        "",
+        pd.DataFrame(
+            {"date": daily, "avg_guarantee_ratio": 240 + 20 * np.sin(np.arange(len(daily)) / 130.0)}
+        ),
+        ["avg_guarantee_ratio"],
+        name="维持担保比例",
+    )
+    close = 1000.0 * np.cumprod(1.0 + 0.0004 + rng.normal(0, 0.004, len(daily)))
+    store.market.upsert_series(
+        "cs_index_long", "000985", pd.DataFrame({"date": daily, "close": close}), ["close"], name="中证全指"
+    )
+    store.market.upsert_series(
+        "cs_index_long", "000300", pd.DataFrame({"date": daily, "close": close, "pe": 12.0 + 2 * np.sin(np.arange(len(daily)) / 90.0)}), ["close", "pe"], name="沪深300"
+    )
+    store.market.upsert_series(
+        "treasury_long", "", pd.DataFrame({"date": daily, "cn10y": 2.5 + 0.3 * np.cos(np.arange(len(daily)) / 70.0)}), ["cn10y"], name="10Y"
+    )
+    margin_daily = pd.bdate_range("2021-01-04", "2025-12-31")
+    store.market.upsert_series(
+        "margin",
+        "",
+        pd.DataFrame({"date": margin_daily, "margin_balance": 15000 * np.cumprod(1 + rng.normal(0.0002, 0.002, len(daily)))}),
+        ["margin_balance"],
+        name="两融余额",
+    )
+    return store
+
+
+def test_service_snapshot_and_cli_json(tmp_path, capsys) -> None:
+    from compass.cli import main
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    snapshot = build_decision_snapshot(store, as_of="2025-12-31")
+    assert snapshot["schema"] == "decision_snapshot.v1"
+    assert snapshot["as_of"] == "2025-12-31"
+    assert 0.0 <= snapshot["equity_target"] <= 0.8
+    assert set(snapshot["signals"]) == {"odds", "erp", "trend", "risk_state"}
+    assert snapshot["signals"]["odds"]["coverage"] == pytest.approx(5 / 6, abs=1e-4)  # pb_median 缺失
+    assert snapshot["signals"]["odds"]["available_count"] == 5
+    assert snapshot["scope"]["layer"] == "core_equity"
+    assert "红利" in snapshot["scope"]["excludes"]
+    assert snapshot["guardrail"]["name"]
+    assert "data_ages" in snapshot and "odds_indicators" in snapshot["data_ages"]
+    assert isinstance(snapshot["reasons"], list) and snapshot["reasons"]
+    # 必须是无 NaN 的严格 JSON
+    json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
+
+    main(["--db", str(store.path), "decide", "--json", "--as-of", "2025-12-31"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["equity_target"] == snapshot["equity_target"]
+    assert payload["signals"]["odds"]["coverage"] == snapshot["signals"]["odds"]["coverage"]
+    assert payload["as_of"] == "2025-12-31"
+
+
+def test_decision_cli_does_not_create_missing_db(tmp_path, capsys) -> None:
+    from compass.cli import main
+
+    missing = tmp_path / "absent.db"
+    with pytest.raises(SystemExit) as info:
+        main(["--db", str(missing), "decide", "--json"])
+    assert "不存在" in str(info.value)
+    assert not missing.exists()
+
+
+def test_trend_and_risk_state_directions() -> None:
+    policy = _policy()
+    policy["risk_state"]["drawdown_min_periods"] = 20
+    policy["risk_state"]["vol_min_periods"] = 20
+    up = _daily_frame(420, trend=0.002)
+    down = _daily_frame(420, trend=-0.002)
+    trend_up = build_trend_score(up, up["date"].iloc[-1], policy)
+    trend_down = build_trend_score(down, down["date"].iloc[-1], policy)
+    assert trend_up["score"] > trend_down["score"]
+    risk_up = build_risk_state_score(up, up["date"].iloc[-1], policy)
+    risk_down = build_risk_state_score(down, down["date"].iloc[-1], policy)
+    assert risk_up["drawdown"] < risk_down["drawdown"]
+    assert risk_up["drawdown_score"] > risk_down["drawdown_score"]

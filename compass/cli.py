@@ -155,6 +155,43 @@ def cmd_check(args: argparse.Namespace) -> None:
             raise SystemExit(1)
 
 
+def cmd_decide(args: argparse.Namespace) -> None:
+    """决策层 MVP：只读计算核心权益风险预算与赔率分快照。"""
+    from compass.services.decision import build_decision_snapshot
+
+    store = _store(args, initialize=False)
+    snapshot = build_decision_snapshot(
+        store,
+        as_of=getattr(args, "as_of", None),
+        current_equity=getattr(args, "current_equity", None),
+        policy=getattr(args, "policy", None),
+    )
+    if _json_output(args):
+        _print_json(snapshot)
+        return
+    conf = snapshot.get("confidence") or {}
+    guard = snapshot.get("guardrail") or {}
+    print(f"决策快照 {snapshot['as_of']}（核心层权益总仓位，不选 ETF）")
+    print(
+        f"核心权益目标：{snapshot['equity_target_pct']:.1f}%"
+        f"（风险分数 {snapshot['risk_score']:.3f}，覆盖率 {snapshot['signal_coverage']:.0%}，"
+        f"置信度 {conf.get('tier', '—')}）"
+    )
+    for key, label in (("odds", "赔率"), ("erp", "ERP"), ("trend", "趋势"), ("risk_state", "风险状态")):
+        sig = (snapshot.get("signals") or {}).get(key) or {}
+        score = "—" if sig.get("score") is None else f"{float(sig['score']):.3f}"
+        age = "—" if sig.get("data_age_days") is None else f"{int(sig['data_age_days'])}天"
+        print(f"  {label:<4} 分数 {score} | 覆盖 {float(sig.get('coverage') or 0):.0%} | 数据年龄 {age}")
+    dd = snapshot.get("drawdown")
+    print(
+        f"回撤：{'—' if dd is None else f'{float(dd):.1%}'} | 护栏：{guard.get('name', '—')}"
+        f"（上限 {float(guard.get('cap') or 0):.0%}）"
+    )
+    print(f"再入场：{(snapshot.get('reentry') or {}).get('reason', '—')}")
+    for reason in snapshot.get("reasons") or []:
+        print(f"  · {reason}")
+
+
 def cmd_backtest(args: argparse.Namespace) -> dict[str, Any]:
     from compass.services.backtest import publish_backtest
 
@@ -730,6 +767,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.add_argument("--verify-docs", action="store_true")
     p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("decide", help="决策层 MVP：核心权益风险预算与赔率分快照（只读）")
+    p.add_argument("--json", action="store_true", help="输出 DecisionSnapshot JSON")
+    p.add_argument("--as-of", default=None, help="决策日 YYYY-MM-DD（默认取库内核心行情最新日期）")
+    p.add_argument("--current-equity", type=float, default=None, help="当前核心权益仓位 0–1（用于再入场/滞回约束）")
+    p.add_argument("--policy", default=None, help="决策参数 JSON 路径（默认仓库根 decision_policy.json）")
+    p.set_defaults(func=cmd_decide)
 
     p = sub.add_parser("backtest", help="运行主回测")
     p.set_defaults(func=cmd_backtest)

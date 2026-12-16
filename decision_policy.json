@@ -1,0 +1,198 @@
+{
+  "version": "1.0.0",
+  "description": "决策层 MVP 默认参数：核心权益总仓位（0–80%）与赔率/ERP/趋势/风险状态四信号；不选具体 ETF，不含红利/价值/行业/主题。",
+  "core_equity": {
+    "min": 0.0,
+    "max": 0.8,
+    "max_drawdown": 0.2
+  },
+  "signal_weights": {
+    "odds": 0.3,
+    "erp": 0.2,
+    "trend": 0.25,
+    "risk_state": 0.25
+  },
+  "confidence": {
+    "high": 0.8,
+    "medium": 0.5,
+    "freshness_full_age_ratio": 0.5
+  },
+  "odds": {
+    "min_months": 36,
+    "indicators": [
+      {
+        "key": "pb_median",
+        "name": "全A PB 中位数",
+        "dataset": "lg_valuation",
+        "ref": "all_a",
+        "field": "pb_median",
+        "direction": -1,
+        "lag_days": 0,
+        "max_age_days": 60,
+        "weight": 1.0,
+        "unit": "倍"
+      },
+      {
+        "key": "broken_net",
+        "name": "破净率",
+        "dataset": "lg_valuation",
+        "ref": "all_a",
+        "field": "broken_net_ratio",
+        "scale": 100.0,
+        "direction": 1,
+        "lag_days": 1,
+        "max_age_days": 15,
+        "weight": 1.0,
+        "unit": "%"
+      },
+      {
+        "key": "turnover",
+        "name": "换手率",
+        "dataset": "market_monthly",
+        "ref": "",
+        "field": "turnover_mcap",
+        "direction": -1,
+        "lag_days": 1,
+        "max_age_days": 60,
+        "weight": 1.0,
+        "unit": "倍"
+      },
+      {
+        "key": "fund_issuance",
+        "name": "基金发行量",
+        "dataset": "fund_issuance",
+        "ref": "",
+        "field": "shares_equity",
+        "fallback_dataset": "fund_issuance_daily",
+        "fallback_ref": "",
+        "fallback_field": "shares_equity",
+        "direction": -1,
+        "lag_days": 1,
+        "max_age_days": 60,
+        "weight": 1.0,
+        "unit": "亿份"
+      },
+      {
+        "key": "margin_yoy",
+        "name": "两融余额同比",
+        "dataset": "margin",
+        "ref": "",
+        "field": "margin_balance",
+        "transform": "yoy12",
+        "direction": -1,
+        "lag_days": 1,
+        "max_age_days": 15,
+        "weight": 1.0,
+        "unit": "%"
+      },
+      {
+        "key": "guarantee_ratio",
+        "name": "两融维持担保比例",
+        "dataset": "margin",
+        "ref": "",
+        "field": "avg_guarantee_ratio",
+        "direction": -1,
+        "lag_days": 1,
+        "max_age_days": 15,
+        "weight": 1.0,
+        "unit": "%"
+      }
+    ]
+  },
+  "erp": {
+    "pe_dataset": "cs_index_long",
+    "pe_ref": "000300",
+    "pe_field": "pe",
+    "pe_fallback_dataset": "legulegu_pe",
+    "pe_fallback_ref": "000300",
+    "pe_fallback_field": "static_pe",
+    "pe_lag_days": 0,
+    "pe_max_age_days": 60,
+    "y10_dataset": "treasury_long",
+    "y10_ref": "",
+    "y10_field": "cn10y",
+    "y10_lag_days": 0,
+    "y10_max_age_days": 15,
+    "min_months": 36,
+    "direction": 1
+  },
+  "trend": {
+    "source": "cs_index_long",
+    "ref": "000985",
+    "fallback_ref": "000300",
+    "field": "close",
+    "max_age_days": 10,
+    "components": [
+      {
+        "name": "close_gt_ma20",
+        "kind": "close_gt_ma",
+        "window": 20,
+        "weight": 0.25
+      },
+      {
+        "name": "close_gt_ma60",
+        "kind": "close_gt_ma",
+        "window": 60,
+        "weight": 0.25
+      },
+      {
+        "name": "close_gt_ma200",
+        "kind": "close_gt_ma",
+        "window": 200,
+        "weight": 0.25
+      },
+      {
+        "name": "ma60_gt_ma200",
+        "kind": "ma_gt_ma",
+        "fast": 60,
+        "slow": 200,
+        "weight": 0.25
+      }
+    ]
+  },
+  "risk_state": {
+    "source": "cs_index_long",
+    "ref": "000985",
+    "fallback_ref": "000300",
+    "field": "close",
+    "max_age_days": 10,
+    "drawdown_window": 252,
+    "drawdown_min_periods": 60,
+    "vol_window": 20,
+    "vol_min_periods": 252,
+    "vol_annualize": 252,
+    "weights": {
+      "drawdown": 0.5,
+      "volatility": 0.5
+    }
+  },
+  "budget": {
+    "stress_shock": 0.25,
+    "guardrails": [
+      {
+        "level": 1,
+        "threshold": 0.12,
+        "cap": 0.3,
+        "name": "一级回撤护栏"
+      },
+      {
+        "level": 2,
+        "threshold": 0.18,
+        "cap": 0.05,
+        "name": "二级回撤护栏"
+      },
+      {
+        "level": 3,
+        "threshold": 0.2,
+        "cap": 0.0,
+        "name": "三级回撤护栏（硬约束）"
+      }
+    ]
+  },
+  "reentry": {
+    "max_drawdown": 0.1,
+    "min_risk_score": 0.5,
+    "min_gap": 0.05,
+    "max_increase_per_month": 0.1
+  }
+}
