@@ -708,16 +708,16 @@ def cmd_data(args: argparse.Namespace) -> None:
             print(
                 f"分析数据可用(analysis_ready)：{result.get('analysis_ready')}；"
                 f"决策输入可用(decision_ready)：{result.get('decision_ready')}；"
-                f"数据集问题 {result['issue_count']}（阻断 {result['blocking_issue_count']}），"
+                f"问题 {result['issue_count']}（总阻断 {result['blocking_issue_count']}），"
                 f"决策阻断 {result.get('decision_blocker_count', len(result.get('blockers', [])))}，"
                 f"决策警告 {result.get('decision_warning_count', len(result.get('warnings', [])))}"
             )
             for issue in result["issues"]:
-                print(f"- [{issue['severity']}] {issue['dataset']}/{issue.get('ref') or '-'} {issue['code']}: {issue['message']}")
-            for item in result.get("blockers", []):
-                print(f"- [决策阻断] {item.get('input')}/{item.get('dataset') or '-'} {item['code']}: {item['message']}")
-            for item in result.get("warnings", []):
-                print(f"- [决策警告] {item.get('input')}/{item.get('dataset') or '-'} {item['code']}: {item['message']}")
+                scope = "决策" if issue.get("consumer") == "decision" else "数据"
+                print(
+                    f"- [{issue['severity']}/{scope}] {issue['dataset']}/{issue.get('ref') or '-'} "
+                    f"{issue['code']}: {issue['message']}"
+                )
         return
     if action == "repair-sw":
         from compass.services.data_repair import repair_sw_from_daily, sw_missing_months

@@ -470,27 +470,31 @@ def _assess_decision_inputs(
             f"风险状态波动率历史不足：{risk_metrics['rows']} 个交易日（至少 {vol_min} 个），当前仅回撤分可用",
         )
 
-    # 5) gold：权重为 0 时缺失只警告，正权重时阻断
-    from compass.engine.panels import gold_commodity_target_weight
+    # 5) gold：决策门禁只看 decision policy 的 gold_commodity（config 黄金桶由 analysis 门禁负责）
+    from compass.domain.decision.allocation import (
+        gold_commodity_target_weight as policy_gold_weight,
+    )
 
-    gold_weight = gold_commodity_target_weight(config, policy)
+    gold_weight = policy_gold_weight(policy)
     gold_metrics = _input_metrics(frame_for("gold", "", "close"), current)
     if gold_metrics["rows"] == 0:
         if gold_weight > 0:
             record(
                 "error", "gold_missing", "gold", "gold", "", "close", None,
-                "gold 缺失，禁止回测/建议：黄金/商品目标权重 > 0（不允许用其他品种冒充上金所）",
+                "gold 缺失，禁止回测/建议：决策 policy gold_commodity 目标权重 > 0"
+                "（不允许用其他品种冒充上金所；commodity 豆粕为独立桶）",
             )
         else:
             record(
                 "warning", "gold_missing_weight_zero", "gold", "gold", "", "close", None,
-                "gold 缺失，但黄金/商品目标权重为 0：不阻断决策/回测（禁止用其他品种冒充上金所）",
+                "gold 缺失，但决策 policy gold_commodity 目标权重为 0：不阻断决策"
+                "（commodity 豆粕为独立桶；config 黄金桶由 analysis 门禁单独检查）",
             )
     elif gold_metrics["age_days"] is not None and gold_metrics["age_days"] > 45:
         severity = "error" if gold_weight > 0 else "warning"
         record(
             severity, "gold_stale", "gold", "gold", "", "close", gold_metrics["latest_available"],
-            f"gold 已 {gold_metrics['age_days']} 天未更新（阈值 45 天，权重 {gold_weight:g}）",
+            f"gold 已 {gold_metrics['age_days']} 天未更新（阈值 45 天，policy gold_commodity 权重 {gold_weight:g}）",
         )
 
     # 6) 价格/净值：核心 ETF 报价或历史价格数据集
@@ -836,6 +840,35 @@ def assess_data_quality(
     category_rank = {name: idx for idx, name in enumerate(CATEGORY_ORDER)}
     items.sort(key=lambda d: (category_rank.get(str(d.get("category") or "其他"), len(CATEGORY_ORDER)), str(d.get("key"))))
 
+    # config 黄金桶只服务旧 analysis/回测门禁：base > 0 且 gold 缺失必须阻断 analysis。
+    from compass.engine.panels import config_gold_target_weight
+
+    config_gold_weight = config_gold_target_weight(cfg)
+    if config_gold_weight > 0:
+        gold_item = next((it for it in items if it.get("key") == "gold"), None)
+        gold_present = bool(
+            gold_item is not None
+            and gold_item.get("in_database")
+            and int(gold_item.get("rows") or 0) > 0
+        )
+        if not gold_present:
+            config_issue = {
+                "dataset": "gold",
+                "code": "gold_missing_config",
+                "severity": "error",
+                "ref": "",
+                "last_date": None,
+                "message": (
+                    f"config 黄金桶目标权重为 {config_gold_weight:g} > 0，但 gold 数据缺失"
+                    "（旧 analysis/回测门禁禁止运行；commodity 豆粕为独立桶）"
+                ),
+            }
+            issue_rows.append(config_issue)
+            if gold_item is not None:
+                item_issue = {k: v for k, v in config_issue.items() if k != "dataset"}
+                gold_item.setdefault("issues", []).append(item_issue)
+                gold_item["status"] = "error"
+
     dataset_issues = [
         {**issue, "consumer": issue.get("consumer", "dataset")} for issue in issue_rows
     ]
@@ -852,13 +885,23 @@ def assess_data_quality(
         ds = str(issue.get("dataset") or "")
         code = str(issue.get("code") or "")
         field = str(issue.get("field") or "")
+        ref = str(issue.get("ref") or "")
         for dec in decision_issues:
             if str(dec.get("dataset") or "") != ds:
                 continue
+            if str(dec.get("ref") or "") != ref:
+                continue
             dec_code = str(dec.get("code") or "")
+            dec_field = str(dec.get("field") or "")
             if code == dec_code:
                 return dec
-            if field and field == str(dec.get("field") or ""):
+            if field and field == dec_field:
+                return dec
+            if (
+                code in ("stale", "stale_ref", "stale_field")
+                and (dec_code in ("stale", "stale_indicator") or dec_code.endswith("_stale"))
+                and not (field and dec_field and field != dec_field)
+            ):
                 return dec
             if code == "future_date" and dec_code == "partial_month":
                 return dec

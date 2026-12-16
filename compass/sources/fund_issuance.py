@@ -184,9 +184,9 @@ def _append_daily_recent(store: Store, raw: pd.DataFrame) -> int:
 
 def refresh(store: Store) -> int:
     current = _resolve_today()
-    # 本地清理必须在 akshare import/抓取之前：第三方不可用或抓取失败时也能清理陈旧标签。
-    _cleanup_local_stale(store, current)
     try:
+        # 本地清理在 try 内、akshare import 之前：清理异常也被统一包装，且第三方不可用时仍先清理。
+        _cleanup_local_stale(store, current)
         import akshare as ak
 
         raw = ak.fund_new_found_em()

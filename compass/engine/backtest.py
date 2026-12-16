@@ -1,6 +1,8 @@
 """回测引擎：权重序列、调仓频率、费用与组合运行。"""
 from __future__ import annotations
 
+import ast
+import re
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -392,6 +394,19 @@ def run_backtest(config: dict, panels: Panels) -> dict[str, Any]:
     }
     excluded_benchmarks: list[dict[str, str]] = []
     benchmark_notes: list[str] = []
+    def _gold_only_missing_error(exc: ValueError) -> bool:
+        text = str(exc)
+        if "缺少收益" not in text:
+            return False
+        match = re.search(r"缺少收益[:：]\s*(\[[^\]]*\])", text)
+        if not match:
+            return False
+        try:
+            missing = ast.literal_eval(match.group(1))
+        except (ValueError, SyntaxError):
+            return False
+        return isinstance(missing, (list, tuple, set)) and set(missing) == {"gold"}
+
     if not gold_note:
         try:
             # 黄金长历史自 2016-12 才可用；不得把此前缺失当成 0 收益。
@@ -399,6 +414,10 @@ def run_backtest(config: dict, panels: Panels) -> dict[str, Any]:
                 {"cs:000300": 0.60, "defensive": 0.35, "gold": 0.05}, "2017-03-31"
             )
         except ValueError as exc:
+            # 只有缺失集合明确仅为 gold 时才归因为黄金基准覆盖不足；
+            # cs:000300/defensive 等其他资产缺失必须继续抛出，不能吞掉或误归因。
+            if not _gold_only_missing_error(exc):
+                raise
             gold_note = f"黄金基准因 gold 覆盖不足未纳入：{str(exc)[:160]}"
     if gold_note:
         benchmark_notes.append(gold_note)

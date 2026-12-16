@@ -267,6 +267,17 @@ def test_fund_issuance_refresh_cleans_current_month_on_month_end(tmp_path, monke
     assert list(pd.to_datetime(daily.index).strftime("%Y-%m-%d")) == ["2026-12-30"]
 
 
+def test_fund_issuance_cleanup_exception_is_wrapped(tmp_path, monkeypatch) -> None:
+    store = _store(tmp_path)
+
+    def cleanup_boom(*args, **kwargs):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(fund_issuance, "_cleanup_local_stale", cleanup_boom)
+    with pytest.raises(RuntimeError, match="基金发行"):
+        fund_issuance.refresh(store)
+
+
 def test_fund_issuance_cleans_before_akshare_import_unavailable(tmp_path, monkeypatch) -> None:
     import sys
 

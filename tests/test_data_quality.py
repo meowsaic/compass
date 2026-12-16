@@ -355,10 +355,11 @@ def test_gold_missing_is_warning_when_weight_zero_and_blocker_when_positive(stor
     )
     assert blocked["decision_issues"]
     assert blocked["status"] != "error"  # status 保持旧 analysis 语义
+    assert blocked["analysis_ready"] is True  # policy-only 阻断不影响 analysis
     gold = next(d for d in blocked["datasets"] if d["key"] == "gold")
     assert gold["affects_decision_ready"] is True
 
-    # config.json gold 桶 base=0.1 单独也视为需要 gold（权威来源之一）。
+    # config.json gold 桶 base=0.1 只阻断 analysis/旧回测，不把 decision_ready 判 false。
     config_positive = {
         "buckets": [
             {"id": "gold", "base": 0.1, "min": 0.0, "max": 0.1, "members": []},
@@ -366,8 +367,31 @@ def test_gold_missing_is_warning_when_weight_zero_and_blocker_when_positive(stor
         ]
     }
     blocked_config = assess_data_quality(store, config_positive, now=NOW)
-    assert any(b["input"] == "gold" and b["code"] == "gold_missing" for b in blocked_config["blockers"])
-    assert blocked_config["decision_ready"] is False
+    assert blocked_config["analysis_ready"] is False
+    assert blocked_config["decision_ready"] is True
+    assert not blocked_config["blockers"]
+    assert blocked_config["blocking_issue_count"] == 1
+    assert any(
+        i.get("consumer") == "dataset"
+        and i["dataset"] == "gold"
+        and i["code"] == "gold_missing_config"
+        and i["severity"] == "error"
+        for i in blocked_config["issues"]
+    )
+    assert blocked_config["status"] == "error"
+
+    # 两边都为 0：均不阻断。
+    zero_config = {
+        "buckets": [
+            {"id": "gold", "base": 0.0, "min": 0.0, "max": 0.0, "members": []},
+            {"id": "commodity", "base": 0.2, "min": 0.0, "max": 0.2, "members": []},
+        ]
+    }
+    zero_policy = load_decision_policy()
+    zero_policy["core"]["gold_commodity"]["target_weight"] = 0.0
+    both_zero = assess_data_quality(store, zero_config, now=NOW, policy=zero_policy)
+    assert both_zero["analysis_ready"] is True
+    assert both_zero["decision_ready"] is True
 
 
 def test_decision_issues_are_tagged_with_consumer_and_analysis_ignores_them(store: Store) -> None:
@@ -403,6 +427,41 @@ def test_analysis_ready_and_decision_ready_are_separated(store: Store, tmp_path)
     assert quality["analysis_ready"] is True
     assert quality["decision_ready"] is False
     assert any(b["input"] == "erp.y10" and b["code"] == "erp_y10_stale" for b in quality["blockers"])
+    # dataset stale/stale_field 与 decision stale 去重后保留 decision 条目。
+    y10_issues = [i for i in quality["issues"] if i.get("dataset") == "treasury_long"]
+    assert any(i.get("consumer") == "decision" and i["code"] == "erp_y10_stale" for i in y10_issues)
+    assert not any(
+        i.get("consumer") == "dataset" and i["code"] in ("stale", "stale_field")
+        for i in y10_issues
+    )
+
+
+def test_dedup_field_match_requires_same_ref(tmp_path) -> None:
+    store = Store(tmp_path / "dedup-ref.db")
+    store.init()
+    frame = pd.DataFrame({"date": ["2025-01-01"], "close": [100.0], "pe": [10.0]})
+    store.market.upsert_series("cs_index_long", "000300", frame, ["close", "pe"])
+    store.market.upsert_series("cs_index_long", "000985", frame, ["close", "pe"])
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    cl = [i for i in quality["issues"] if i.get("dataset") == "cs_index_long"]
+    # 000985 的 dataset stale_field(close) 与 decision stale 同 ref -> 合并为 decision；
+    # 000300 的同类 dataset field 问题 ref 不同，必须保留，不能误合并。
+    assert any(
+        i.get("consumer") == "decision" and i.get("ref") == "000985"
+        for i in cl
+    )
+    assert any(
+        i.get("consumer") == "dataset"
+        and i.get("ref") == "000300"
+        and i.get("field") == "close"
+        for i in cl
+    )
+    assert not any(
+        i.get("consumer") == "dataset"
+        and i.get("ref") == "000985"
+        and i.get("field") == "close"
+        for i in cl
+    )
 
 
 def test_duplicate_dataset_and_decision_issue_is_deduped(store: Store) -> None:
