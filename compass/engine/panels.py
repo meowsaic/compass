@@ -73,7 +73,10 @@ def _patch_pe_with_lg(cs: dict[str, pd.DataFrame], lg: pd.DataFrame) -> tuple[di
     first_cs = x.loc[x["pe"].notna(), "date"].min()
     mask = (x["date"] < first_cs) & x["pe"].isna() & x["pe_lg"].notna()
     x.loc[mask, "pe"] = x.loc[mask, "pe_lg"]
-    out["000300"] = x[["date", "close", "pe", "name"]].copy()
+    cols = ["date", "close", "pe", "name"]
+    if "pe_erp" in x.columns:
+        cols = ["date", "close", "pe", "pe_erp", "name"]
+    out["000300"] = x[cols].copy()
     return out, "legulegu_static_pe_until_2011-06 + csindex_pe"
 
 
@@ -87,10 +90,8 @@ def blend_pe_erp(cs: pd.DataFrame, lg: pd.DataFrame) -> pd.DataFrame:
     等于主动丢弃已知信息；实测两源重叠期 ERP 中位仅差 0.16pp、2011-06 接缝
     跳变 0.06pp，平滑收益为零而引入的滞后最大 1.5pp。
 
-    乐咕用于补中证首个有效 PE 之前的历史；2011-06 之后若中证 PE 出现**整段断档**
-    （如 000300 在 2012-01~02 官网缺失），用乐咕月末值兜底并记录区间——否则月末
-    调仓会看到 61 天前的值、被时效校验拒绝，让整段回测失败。兜底只发生在缺口处，
-    且会打日志，不静默改写正常的日频段。
+    乐咕只用于补中证首个有效 PE 之前的历史；中证序列开始（首个有效正值 PE）
+    之后只认中证 PE，缺口保持 NaN，让时效检查能发现停更，不得用乐咕回填。
     """
     out = cs.copy()
     out["date"] = pd.to_datetime(out["date"])
@@ -113,15 +114,9 @@ def blend_pe_erp(cs: pd.DataFrame, lg: pd.DataFrame) -> pd.DataFrame:
         # 留给下游按“缺少有效 PE”明确报错。
         out["pe_erp"] = pd.Series(float("nan"), index=out.index)
     else:
-        base = cs_pe.where(out["date"] >= first_cs, lg_pe)
-        gap = base.isna() & lg_pe.notna()
-        out["pe_erp"] = base.where(~gap, lg_pe)
-        if gap.any():
-            days = out.loc[gap, "date"]
-            log(
-                f"[ERP] 中证 PE 在 {days.min().date()} ~ {days.max().date()} 有 "
-                f"{int(gap.sum())} 个交易日缺失，已用乐咕月末值兜底（回测时效检查才可通过）"
-            )
+        # 边界取中证首个有效正值 PE 的日期：之前用乐咕补历史，当天及之后
+        # 只用中证 PE；断档保持 NaN，交给 erp_inputs_at/时效检查暴露停更。
+        out["pe_erp"] = cs_pe.where(out["date"] >= first_cs, lg_pe)
     out = out.drop(columns=["pe_lg"])
     if "name" not in out.columns:
         out["name"] = "沪深300"
@@ -201,10 +196,13 @@ def build_panels(
     cs = {k: v for k, v in cs.items() if not v.empty}
     lg = _lg_frame(store)
     pe_source = "csindex"
+    if "000300" in cs:
+        # 先用原始中证 PE 判定“中证开始”并生成 pe_erp，再做 pe 的乐咕历史补丁，
+        # 避免补丁把边界提前到乐咕首个观测日。
+        cs["000300"] = blend_pe_erp(cs["000300"], lg)
     if patch_pe:
         cs, pe_source = _patch_pe_with_lg(cs, lg)
     if "000300" in cs:
-        cs["000300"] = blend_pe_erp(cs["000300"], lg)
         pe_source = "csindex rolling PE (daily); legulegu static PE before 2011-06"
 
     treasury = store.market.load_frame("treasury_long", ref="").reset_index()

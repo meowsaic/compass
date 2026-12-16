@@ -60,6 +60,62 @@ def test_blend_pe_erp_does_not_backfill_gaps_after_cs_start_with_legulegu():
     assert pd.isna(out.loc["2011-09-30", "pe_erp"])
 
 
+def test_blend_pe_erp_keeps_csindex_values_when_no_gap():
+    days = pd.bdate_range("2011-05-02", "2011-08-31")
+    cs = pd.DataFrame({"date": days, "close": 3000.0, "pe": None})
+    cs.loc[cs["date"] >= "2011-07-01", "pe"] = 15.0
+    lg = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2011-05-31", "2011-06-30", "2011-07-29", "2011-08-31"]),
+            "static_pe": 12.0,
+        }
+    )
+    out = blend_pe_erp(cs, lg).set_index("date")
+    after = out.loc["2011-07-01":, "pe_erp"]
+    assert after.notna().all()
+    assert after.nunique() == 1
+    assert after.iloc[0] == pytest.approx(15.0)
+    # 中证开始前的历史仍由乐咕月末值前填
+    assert out.loc["2011-06-30", "pe_erp"] == pytest.approx(12.0)
+    assert pd.isna(out.loc["2011-05-02", "pe_erp"])
+
+
+def test_erp_inputs_at_sees_cs_pe_gap_and_rejects_stale_input():
+    from compass.domain.types import Panels
+    from compass.engine.panels import (
+        MAX_PE_INPUT_STALE_DAYS,
+        assert_input_fresh,
+        erp_inputs_at,
+    )
+
+    days = pd.bdate_range("2011-06-01", "2011-09-30")
+    cs = pd.DataFrame({"date": days, "close": 3000.0, "pe": None})
+    cs.loc[(cs["date"] >= "2011-07-01") & (cs["date"] <= "2011-08-05"), "pe"] = 15.0
+    lg = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2011-06-30", "2011-07-29", "2011-08-31", "2011-09-30"]),
+            "static_pe": 12.0,
+        }
+    )
+    panels = Panels(
+        sw=pd.DataFrame(),
+        sw_first=pd.Series(dtype="datetime64[ns]"),
+        cs={"000300": blend_pe_erp(cs, lg)},
+        cs_ret={},
+        cs_first={},
+        treasury=pd.DataFrame({"date": days, "cn10y": 3.5}),
+        ret=pd.DataFrame(),
+        all_dates=days,
+    )
+    t = pd.Timestamp("2011-09-30")
+    pe, _, _, pe_date = erp_inputs_at(panels, t)
+    # 断档期不能取到乐咕 2011-09-30 的 12.0，只能看到中证最后有效日
+    assert pe == pytest.approx(15.0)
+    assert pe_date == "2011-08-05"
+    with pytest.raises(ValueError, match="沪深300 PE"):
+        assert_input_fresh("沪深300 PE", pe_date, t, MAX_PE_INPUT_STALE_DAYS)
+
+
 def test_blend_pe_erp_without_any_cs_pe_does_not_fake_daily_pe():
     cs = pd.DataFrame({"date": pd.to_datetime(["2011-06-30", "2011-07-01"]), "close": 3000.0, "pe": None})
     lg = pd.DataFrame({"date": pd.to_datetime(["2011-06-30"]), "static_pe": 12.0})
