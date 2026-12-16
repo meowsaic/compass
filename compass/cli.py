@@ -204,8 +204,13 @@ def cmd_decide(args: argparse.Namespace) -> None:
         cap = snapshot.get("initial_buildup_cap")
         cap_text = "—" if cap is None else f"{float(cap):.0%}"
         if snapshot.get("initial_buildup_executed"):
+            skip_text = (
+                f"；部分买单跳过：{snapshot['orders_skipped_reason']}"
+                if snapshot.get("orders_skipped_reason")
+                else ""
+            )
             print(
-                f"首次建仓：是（临时权益总仓位上限 {cap_text}；规则允许且已生成买单；"
+                f"首次建仓：是（临时权益总仓位上限 {cap_text}；规则允许且已生成买单{skip_text}；"
                 f"{snapshot.get('initial_buildup_reason') or '—'}）"
             )
         else:

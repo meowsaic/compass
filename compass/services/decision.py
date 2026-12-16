@@ -999,6 +999,7 @@ def build_decision_snapshot(
         guardrail_triggered=guardrail_triggered,
         orders_blocked_reason=orders_blocked_reason,
         reserve_buy_fee_buffer=initial_buildup,
+        initial_buildup_cap=initial_buildup_cap_value if initial_buildup else None,
     )
     core_allocations = rebalance_result["core_allocations"]
     core_allocations["decision_equity_target"] = round(target, 6)
@@ -1047,8 +1048,9 @@ def build_decision_snapshot(
         reasons.append(
             f"[initial_buildup] 首次建仓规则允许但未生成订单：{orders_skipped_reason or '未满足下单条件'}"
         )
-    elif not buy_orders and orders_skipped_reason:
-        reasons.append(f"[orders] 未生成买单：{orders_skipped_reason}")
+    elif orders_skipped_reason:
+        label = "部分买单跳过" if buy_orders else "未生成买单"
+        reasons.append(f"[orders] {label}：{orders_skipped_reason}")
     if block_reason:
         reasons.append(f"[orders] 买入阻断：{block_reason}")
     if core_allocations.get("core_valuation_incomplete"):

@@ -112,6 +112,8 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
         initial_buildup = {}
     if not isinstance(initial_buildup, dict):
         raise PolicyError("initial_buildup: 必须是对象")
+    # 未配置 initial_buildup 时仍按默认 cap=0.40 校验：若 core_equity.min > 0.40 会因
+    # 首次建仓上限冲突直接 PolicyError；如需更高下限，请显式配置 initial_buildup.cap >= min。
     raw_cap = initial_buildup.get("cap", 0.40)
     try:
         buildup_cap = float(raw_cap)

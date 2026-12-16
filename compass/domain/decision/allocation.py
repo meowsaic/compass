@@ -42,10 +42,22 @@ def _within_weights(etfs: list[dict[str, Any]], rule: str) -> list[float]:
     return [value / total for value in raw]
 
 
-def allocate_core_weights(equity_target: float, policy: dict[str, Any]) -> dict[str, Any]:
-    """给定权益目标（0–80%），计算核心层 bucket 与 ETF 目标权重。"""
-    min_equity, max_equity = _core_bounds(policy)
-    target = _clamp(float(equity_target), min_equity, max_equity)
+def allocate_core_weights(
+    equity_target: float,
+    policy: dict[str, Any],
+    *,
+    initial_buildup_cap: float | None = None,
+) -> dict[str, Any]:
+    """给定权益目标（0–80%），计算核心层 bucket 与 ETF 目标权重。
+
+    分配层只向下封顶、不因 `core_equity.min` 抬高给定目标；首次建仓时上界取
+    `min(initial_buildup_cap, core_equity.max)`。
+    """
+    _min_equity, max_equity = _core_bounds(policy)
+    upper = max_equity
+    if initial_buildup_cap is not None:
+        upper = max(0.0, min(float(initial_buildup_cap), max_equity))
+    target = _clamp(float(equity_target), 0.0, upper)
     cfg = policy.get("core") or {}
 
     def bucket_cfg(bucket_id: str) -> dict[str, Any]:
@@ -250,10 +262,15 @@ def build_core_rebalance(
     guardrail_triggered: bool = False,
     orders_blocked_reason: str | None = None,
     reserve_buy_fee_buffer: bool = False,
+    initial_buildup_cap: float | None = None,
 ) -> dict[str, Any]:
     """生成 core_allocations 与持仓感知的调仓单。"""
     ts = pd.Timestamp(as_of).normalize()
-    requested_alloc = allocate_core_weights(equity_target, policy)
+    alloc_cap: float | None = None
+    if initial_buildup_cap is not None:
+        _, max_equity = _core_bounds(policy)
+        alloc_cap = max(0.0, min(float(initial_buildup_cap), max_equity))
+    requested_alloc = allocate_core_weights(equity_target, policy, initial_buildup_cap=alloc_cap)
     requested_target = float(requested_alloc["equity_target"])
     rebalance_cfg = policy.get("rebalance") or {}
     lot = int(rebalance_cfg.get("lot_size", 100))
@@ -372,9 +389,9 @@ def build_core_rebalance(
     investable_assets = max(0.0, total_assets - non_core_value)
     investable_ratio = (investable_assets / total_assets) if total_assets > 0 else requested_target
     effective_target = min(requested_target, investable_ratio) if total_assets > 0 else requested_target
-    alloc = allocate_core_weights(effective_target, policy)
+    alloc = allocate_core_weights(effective_target, policy, initial_buildup_cap=alloc_cap)
     for _ in range(5):
-        trial = allocate_core_weights(effective_target, policy)
+        trial = allocate_core_weights(effective_target, policy, initial_buildup_cap=alloc_cap)
         core_weight = sum(
             float(meta["target_weight"])
             for bucket_id, meta in trial["buckets"].items()
@@ -384,7 +401,7 @@ def build_core_rebalance(
             alloc = trial
             break
         effective_target = max(0.0, effective_target - (core_weight - investable_ratio))
-        alloc = allocate_core_weights(effective_target, policy)
+        alloc = allocate_core_weights(effective_target, policy, initial_buildup_cap=alloc_cap)
     core_etfs = list(alloc["etfs"])
     target_by_code = {str(item["code"]): float(item["target_weight"]) for item in core_etfs}
 
@@ -489,6 +506,8 @@ def build_core_rebalance(
         orders_blocked = False
     # 清算语义以执行目标（本函数 equity_target）为准，而不是决策目标
     execution_target = float(equity_target)
+    if alloc_cap is not None:
+        execution_target = min(max(0.0, execution_target), alloc_cap)
     # 非核心缺价：正常目标差额卖出停用；执行目标为 0 的全额清算或护栏触发的风险递减减仓仍放行
     allow_risk_reduction_sells = bool(execution_target <= EPS or guardrail_triggered)
     exposures: list[str] = []
@@ -939,6 +958,7 @@ def build_core_rebalance(
 
     core_allocations = {
         "equity_target": round(effective_target, 6),
+        "execution_target": round(execution_target, 6),
         "policy_equity_target": round(requested_target, 6),
         "effective_equity_target": round(effective_target, 6),
         "requested_equity_target": round(requested_target, 6),

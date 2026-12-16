@@ -2259,6 +2259,15 @@ def test_initial_buildup_cap_policy_validation() -> None:
     missing_cap["initial_buildup"] = {}
     assert load_decision_policy(missing_cap)["initial_buildup"] == {}
 
+    # 未配置 initial_buildup 时默认 cap=0.40，core_equity.min > 0.40 属预期冲突
+    default_conflict = _policy()
+    default_conflict.pop("initial_buildup")
+    default_conflict["core_equity"]["min"] = 0.5
+    with pytest.raises(PolicyError):
+        load_decision_policy(default_conflict)
+    default_conflict["initial_buildup"] = {"cap": 0.5}
+    assert load_decision_policy(default_conflict)["initial_buildup"]["cap"] == pytest.approx(0.5)
+
     # cap 与 core_equity.min 冲突必须直接拒绝
     conflict = _policy()
     conflict["core_equity"]["min"] = 0.5
@@ -2311,6 +2320,41 @@ def test_initial_buildup_min_equity_cannot_raise_cap(tmp_path) -> None:
     assert position["execution_target"] == pytest.approx(0.4)
     assert position["reentry"]["status"] == "initial_buildup"
     assert position["reentry"]["target"] == pytest.approx(0.4)
+
+    # 领域层直接调用也不能被 core_equity.min 抬到 0.5
+    prices = {"510300": 1.0, "563360": 1.0, "510500": 1.0, "512100": 1.0}
+    direct = build_core_rebalance(
+        0.4,
+        policy,
+        "2025-12-31",
+        cash=50000.0,
+        prices=prices,
+        reserve_buy_fee_buffer=True,
+        initial_buildup_cap=0.4,
+    )
+    alloc = direct["core_allocations"]
+    assert alloc["equity_target"] <= 0.4 + 1e-9
+    assert alloc["execution_target"] <= 0.4 + 1e-9
+    assert alloc["policy_equity_target"] <= 0.4 + 1e-9
+    buys = [order for order in direct["orders"] if order["side"] == "buy"]
+    assert buys
+    buy_notional = sum(order["notional"] for order in buys)
+    assert buy_notional <= 0.4 * 50000.0 + 1e-6
+    post_equity = buy_notional / (50000.0 - direct["rebalance"]["total_fees"])
+    assert post_equity <= 0.4 + 1e-9
+    # 即使调用方未传 initial_buildup_cap，分配层也不会因 min_equity 抬高给定目标
+    no_param = build_core_rebalance(
+        0.4,
+        policy,
+        "2025-12-31",
+        cash=50000.0,
+        prices=prices,
+        reserve_buy_fee_buffer=True,
+    )
+    assert no_param["core_allocations"]["equity_target"] <= 0.4 + 1e-9
+    assert no_param["core_allocations"]["execution_target"] <= 0.4 + 1e-9
+    no_param_buys = sum(o["notional"] for o in no_param["orders"] if o["side"] == "buy")
+    assert no_param_buys <= 0.4 * 50000.0 + 1e-6
 
 
 def test_initial_buildup_explicit_current_equity_blocks_rule(tmp_path) -> None:
@@ -2383,6 +2427,72 @@ def test_initial_buildup_stale_prices_explain_zero_orders(tmp_path, capsys) -> N
     human = capsys.readouterr().out
     assert "规则允许但未生成订单" in human
     assert "缺少有效价格" in human
+
+
+def test_initial_buildup_partial_prices_reports_skipped_codes(tmp_path, capsys) -> None:
+    from compass.cli import main
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    _add_quote(store, "510300", 4.0, "2025-12-31 15:00:00")
+    for code, price in (("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-20 15:00:00")  # 超龄
+    snap = build_decision_snapshot(store, as_of="2025-12-31", opening_cash=50000.0)
+    assert snap["initial_buildup"] is True
+    buys = [order for order in snap["orders"] if order["side"] == "buy"]
+    assert [order["code"] for order in buys] == ["510300"]
+    assert snap["initial_buildup_executed"] is True
+    skipped = snap["orders_skipped_reason"]
+    assert skipped and all(code in skipped for code in ("563360", "510500", "512100"))
+    assert any("部分买单跳过" in reason and "563360" in reason for reason in snap["reasons"])
+    json.dumps(snap, ensure_ascii=False, allow_nan=False)
+
+    main(
+        [
+            "--db",
+            str(store.path),
+            "decide",
+            "--json",
+            "--as-of",
+            "2025-12-31",
+            "--opening-cash",
+            "50000",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["initial_buildup_executed"] is True
+    assert "563360" in payload["orders_skipped_reason"]
+
+    main(["--db", str(store.path), "decide", "--as-of", "2025-12-31", "--opening-cash", "50000"])
+    human = capsys.readouterr().out
+    assert "部分买单跳过" in human
+    assert "563360" in human
+
+
+def test_initial_buildup_fee_buffer_exact_forty_percent_with_min_fee(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    policy = _policy()
+    policy["rebalance"]["fee_rate"] = 0.0003
+    policy["rebalance"]["min_fee"] = 10.0
+    store = _seed_decision_store(tmp_path)
+    for code in ("510300", "563360", "510500", "512100"):
+        _add_quote(store, code, 1.0, "2025-12-31 15:00:00")
+    snap = build_decision_snapshot(
+        store, as_of="2025-12-31", opening_cash=50000.0, policy=policy
+    )
+    assert snap["initial_buildup"] is True
+    assert snap["equity_target"] == pytest.approx(0.40)
+    assert snap["execution_target"] == pytest.approx(0.40)
+    assert snap["initial_buildup_executed"] is True
+    buys = [order for order in snap["orders"] if order["side"] == "buy"]
+    assert len(buys) == 4
+    fee_sum = sum(order["fee"] for order in buys)
+    assert fee_sum >= 40.0
+    buy_notional = sum(order["notional"] for order in buys)
+    assert buy_notional + fee_sum <= 0.40 * 50000.0 + 1e-6
+    post_equity = buy_notional / (50000.0 - fee_sum)
+    assert post_equity <= 0.40 + 1e-9
 
 
 def test_initial_buildup_requires_positive_reconstructable_cash(tmp_path) -> None:
