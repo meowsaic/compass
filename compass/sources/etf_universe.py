@@ -16,6 +16,7 @@ import pandas as pd
 from compass.config import Config
 from compass.logging import log
 from compass.sources.http import http_get, page_headers, throttle, with_retry
+from compass.sources.national_team import fetch_sse_scale
 from compass.storage.repositories import Store
 
 SHARE_COLUMNS = ["date", "code", "market", "name", "shares"]
@@ -210,7 +211,12 @@ def _tracking_batch(codes: list[str], workers: int = 8, rate: float = 8.0) -> di
 def sync_catalog(
     store: Store, config: Config, *, limit: int | None = None, force_profile: bool = False
 ) -> dict[str, Any]:
-    """刷新 ETF 目录并补查跟踪标的/基金概况；每次最多补 limit 只，避免首次刷新过久。"""
+    """刷新 ETF 目录并补查跟踪标的/基金概况；每次最多补 limit 只，避免首次刷新过久。
+
+    概况是抓取日快照：缺失的代码必补；已映射到配置宽基指数的代码按
+    ``national_team.universe.profile_refresh_days``（默认 1 天）自动续抓；
+    force_profile=True 时重抓全部目录。
+    """
     names = _exchange_catalog()
     store.market.upsert_etf_catalog(names.to_dict("records"))
     cap = int(limit if limit is not None else _cfg(config).get("catalog_limit", 300))
@@ -219,9 +225,28 @@ def sync_catalog(
     if catalog.empty:
         pending: list[str] = []
     else:
+        codes = catalog["code"].astype(str)
         missing_tracking = catalog["tracking"].astype(str).str.strip() == ""
-        missing_profile = ~catalog["code"].astype(str).isin(profile_last)
-        pending = catalog.loc[missing_tracking | missing_profile, "code"].astype(str).tolist()[:cap]
+        missing_profile = ~codes.isin(profile_last)
+        if force_profile:
+            pending_mask = pd.Series(True, index=catalog.index)
+        else:
+            mapped = match_indexes(catalog, config)
+            mapped_codes = set(mapped.loc[mapped["index"] != "", "code"].astype(str))
+            refresh_days = max(1, int(_cfg(config).get("profile_refresh_days", 1)))
+            cutoff = pd.Timestamp.today().normalize() - pd.Timedelta(days=refresh_days)
+            stale_mapped = pd.Series(
+                [
+                    code in mapped_codes
+                    and pd.Timestamp(profile_last[code]) < cutoff
+                    if code in profile_last
+                    else False
+                    for code in codes
+                ],
+                index=catalog.index,
+            )
+            pending_mask = missing_tracking | missing_profile | stale_mapped
+        pending = catalog.loc[pending_mask, "code"].astype(str).tolist()[:cap]
     workers = int(_cfg(config).get("catalog_workers", 8))
     rate = float(_cfg(config).get("catalog_rate", 8.0))
     fetched = _profile_batch(pending, workers, rate)
@@ -294,17 +319,8 @@ def sync_catalog(
 
 
 def _sse_day(date: pd.Timestamp) -> pd.DataFrame:
-    import akshare as ak
-
-    try:
-        raw = ak.fund_etf_scale_sse(date=date.strftime("%Y%m%d"))
-    except (KeyError, ValueError):
-        # 上交所尚未披露该日（result=[] 时 akshare 缺列抛 KeyError），按空结果重试。
-        return pd.DataFrame(columns=SHARE_COLUMNS)
-    if raw is None or raw.empty:
-        return pd.DataFrame(columns=SHARE_COLUMNS)
-    required = {"基金代码", "基金简称", "基金份额"}
-    if not required <= {str(c) for c in raw.columns}:
+    raw = fetch_sse_scale(date)
+    if raw.empty:
         return pd.DataFrame(columns=SHARE_COLUMNS)
     df = raw.rename(columns={"基金代码": "code", "基金简称": "name", "基金份额": "shares"})
     df = df[["code", "name", "shares"]].copy()
@@ -322,6 +338,10 @@ def _szse_range(start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
     )
     if raw is None or raw.empty:
         return pd.DataFrame(columns=SHARE_COLUMNS)
+    required = {"日期", "基金代码", "基金简称", "基金份额"}
+    missing = required - {str(c) for c in raw.columns}
+    if missing:
+        raise RuntimeError(f"[深交所ETF] 份额接口字段缺失：{sorted(missing)}")
     df = raw.rename(columns={"日期": "date", "基金代码": "code", "基金简称": "name", "基金份额": "shares"})
     df = df[["date", "code", "name", "shares"]].copy()
     df["code"] = _clean_code(df["code"])
@@ -569,17 +589,22 @@ def parse_nav_payload(payload: Any) -> pd.DataFrame:
     return frame.reset_index(drop=True)
 
 
+NAV_PAGE_SIZE = 5000
+NAV_MAX_PAGES = 50
+
+
 def _fetch_nav_one(code: str, *, rate: float = 5.0) -> pd.DataFrame:
     rows: list[dict[str, Any]] = []
+    total = 0
     page = 1
-    while page <= 5:
+    while page <= NAV_MAX_PAGES:
         throttle(rate)
         response = http_get(
             NAV_URL,
             params={
                 "FCODE": code,
                 "pageIndex": page,
-                "pageSize": 5000,
+                "pageSize": NAV_PAGE_SIZE,
                 "deviceid": "Wap",
                 "plat": "Wap",
                 "product": "EFund",
@@ -602,6 +627,9 @@ def _fetch_nav_one(code: str, *, rate: float = 5.0) -> pd.DataFrame:
         if not data or len(rows) >= total:
             break
         page += 1
+    if total and len(rows) < total:
+        # 不能静默截断历史：分页上限内未取完说明接口翻页异常，显式标记失败。
+        raise RuntimeError(f"[净值] {code} 分页未取完：{len(rows)}/{total}")
     return parse_nav_payload({"Datas": rows})
 
 
@@ -644,6 +672,19 @@ def fetch_navs(
     if not starts:
         return {"rows": 0, "codes": 0, "failed": []}
     last_by_code = {} if force else store.market.latest_dates(NAV_DATASET)
+    coverage = {} if force else store.market.coverage_map().get(NAV_DATASET, {})
+    profile_fields = store.market.latest_field_map().get(PROFILE_DATASET, {})
+    inception_by_code: dict[str, pd.Timestamp] = {}
+    for code, fields in profile_fields.items():
+        raw_inception = (fields.get("inception_date") or (None, None))[1]
+        if raw_inception is None:
+            continue
+        try:
+            day = pd.to_datetime(str(int(float(raw_inception))), format="%Y%m%d", errors="coerce")
+        except (TypeError, ValueError):
+            continue
+        if not pd.isna(day):
+            inception_by_code[str(code)] = day.normalize()
     latest_dates = [
         value
         for dataset in ("nt_prices", "nt_shares", "etf_universe_shares", "etf_universe_prices")
@@ -654,10 +695,32 @@ def fetch_navs(
         if latest_dates
         else pd.Timestamp.today().normalize() - pd.Timedelta(days=1)
     )
+
+    def needs_history(code: str) -> bool:
+        """判断已存在序列是否只存了最新几行而缺少历史。"""
+        info = coverage.get(code) or {}
+        rows = int(info.get("rows") or 0)
+        if rows == 0:
+            return True
+        field_count = max(1, int(info.get("fields") or 1))
+        if rows / field_count < 2:
+            return True
+        first_raw = info.get("first_date")
+        if not first_raw:
+            return True
+        expected_start = starts[code]
+        if code in inception_by_code:
+            expected_start = max(expected_start, inception_by_code[code])
+        # 成立日/配置起点后移 15 个自然日作为容错，超出说明历史未完整回补。
+        return pd.Timestamp(first_raw) > expected_start + pd.Timedelta(days=15)
+
     pending = [
         code
         for code in sorted(starts)
-        if force or code not in last_by_code or pd.Timestamp(last_by_code[code]) < target
+        if force
+        or code not in last_by_code
+        or pd.Timestamp(last_by_code[code]) < target
+        or needs_history(code)
     ]
     if not pending:
         log("[全市场ETF] 核心宽基净值已是最新，跳过")
@@ -704,11 +767,23 @@ def fetch_navs(
     return {"rows": rows, "codes": covered, "failed": failed}
 
 
-def refresh(store: Store, config: Config, *, force: bool = False, catalog_limit: int | None = None) -> dict[str, Any]:
+def refresh(
+    store: Store,
+    config: Config,
+    *,
+    force: bool = False,
+    catalog_limit: int | None = None,
+    force_profile: bool = False,
+) -> dict[str, Any]:
     """目录映射 -> 份额 -> 最新价 -> 核心宽基净值；单步失败隔离，状态如实返回。"""
     out: dict[str, Any] = {"counts": {}, "failed": {}}
     steps = (
-        ("catalog", lambda: sync_catalog(store, config, limit=catalog_limit)),
+        (
+            "catalog",
+            lambda: sync_catalog(
+                store, config, limit=catalog_limit, force_profile=force_profile or force
+            ),
+        ),
         ("shares", lambda: fetch_shares(store, config, force=force)),
         ("prices", lambda: fetch_latest_prices(store, config)),
         ("nav", lambda: fetch_navs(store, config, force=force)),

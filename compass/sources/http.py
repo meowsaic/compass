@@ -134,6 +134,16 @@ def with_retry(fn, *, attempts: int = 3, base_delay: float = 1.5):
     raise last
 
 
+def is_akshare_empty_table_error(exc: BaseException) -> bool:
+    """akshare 在接口返回空列表时对缺列 rename/索引抛出的 KeyError。
+
+    这只代表“接口返回空结果（如当日尚未披露）”，不是字段改名/结构错误。
+    其他 KeyError/ValueError/缺列必须继续上抛，不能静默当成空日。
+    """
+    text = str(exc)
+    return isinstance(exc, KeyError) and "None of [" in text and "are in the [columns]" in text
+
+
 def is_rate_limit(exc: BaseException) -> bool:
     """识别限流类错误：名称含 RateLimit、HTTP 429/403、Too Many Requests。"""
     text = f"{type(exc).__name__} {exc}"

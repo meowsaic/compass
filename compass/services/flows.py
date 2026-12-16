@@ -14,7 +14,11 @@ from compass.config import Config
 from compass.domain.fund_reports import disclosure_deadline
 from compass.services.flows_fund import fund_industry_view, fund_position_view  # noqa: F401
 from compass.services.frame_cache import cached_frame as _cached_frame
-from compass.sources.national_team import HOLDER_REPORTS_DATASET, classify_holder
+from compass.sources.national_team import (
+    HOLDER_REPORTS_DATASET,
+    classify_holder,
+    publish_value_to_date,
+)
 from compass.storage.repositories import Store
 
 MARGIN_METRICS = [
@@ -567,39 +571,74 @@ def national_team_view(
         ("nt_holders", today_str), store, store.market.load_nt_holders
     )
     reports_long = _cached_frame(
-        ("nt_holder_reports", today_str),
+        ("nt_holder_reports", "v2", today_str),
         store,
-        lambda: store.market.load_series(HOLDER_REPORTS_DATASET, with_release=True),
+        lambda: store.market.load_series(
+            HOLDER_REPORTS_DATASET, with_release=True, include_release_raw=True
+        ),
     )
     report_meta: dict[tuple[str, str], dict[str, Any]] = {}
     if not reports_long.empty:
         for (ref, day), sub in reports_long.groupby(["ref", "date"]):
             code_key = str(ref)
             period_key = str(pd.Timestamp(day).date())
-            releases = sub["available_date"].dropna()
-            available = pd.Timestamp(releases.iloc[0]).normalize() if len(releases) else pd.NaT
-            publish_vals = sub.loc[sub["field"] == "publish_date", "value"].dropna()
-            publish: pd.Timestamp | None = None
-            if len(publish_vals):
-                try:
-                    publish = pd.Timestamp(str(int(float(publish_vals.iloc[0])))).normalize()
-                except (TypeError, ValueError):
-                    publish = None
+            if "release_date" in sub.columns:
+                unique_releases = sorted(
+                    {
+                        pd.Timestamp(v).normalize()
+                        for v in pd.to_datetime(sub["release_date"].dropna())
+                    }
+                )
+            else:
+                unique_releases = []
+            release_values = unique_releases
+            release_max = release_values[-1] if release_values else None
+            publish_values = sorted(
+                {
+                    parsed
+                    for value in sub.loc[sub["field"] == "publish_date", "value"].dropna()
+                    if (parsed := publish_value_to_date(value))
+                }
+            )
+            publish = (
+                pd.Timestamp(publish_values[-1]).normalize() if len(publish_values) == 1 else None
+            )
+            conflict = len(release_values) > 1 or len(publish_values) > 1
+            if publish is not None:
+                # 实际公告日是权威值；写入端保证 release_date 与之一致。
+                available = publish
+                if release_max is not None and release_max != publish:
+                    conflict = True
+            elif release_max is not None:
+                available = release_max
+            else:
+                available = pd.Timestamp(disclosure_deadline(pd.Timestamp(day).date()))
             report_meta[(code_key, period_key)] = {
                 "publish_date": publish,
                 "available_date": available,
+                "metadata_conflict": conflict,
             }
 
     def holder_availability(code: str, period: Any) -> dict[str, Any]:
         report_date = pd.Timestamp(period).normalize()
         entry = report_meta.get((str(code), str(report_date.date())))
-        if entry and not pd.isna(entry.get("available_date")):
+        if entry:
             publish = entry.get("publish_date")
+            available = entry.get("available_date")
+            if pd.isna(available):
+                # 元数据 release_date 为 NULL：按法定披露截止日上界保守判定可用，
+                # 绝不能把 available_date=date 的兼容值当成报告期当日可用。
+                available = pd.Timestamp(disclosure_deadline(report_date.date()))
+                basis = "statutory_deadline"
+            else:
+                available = pd.Timestamp(available).normalize()
+                basis = "actual_publish_date" if publish is not None else "statutory_deadline"
             return {
                 "report_date": report_date,
                 "publish_date": publish,
-                "available_date": pd.Timestamp(entry["available_date"]).normalize(),
-                "availability_basis": "actual_publish_date" if publish is not None else "statutory_deadline",
+                "available_date": available,
+                "availability_basis": basis,
+                "metadata_conflict": bool(entry.get("metadata_conflict")),
             }
         # 没有元数据的旧库记录：按法定披露截止日上界保守判定可用，绝不提前使用。
         return {
@@ -607,10 +646,15 @@ def national_team_view(
             "publish_date": None,
             "available_date": pd.Timestamp(disclosure_deadline(report_date.date())),
             "availability_basis": "statutory_deadline",
+            "metadata_conflict": False,
         }
 
     meta = {i["code"]: i for i in items}
-    flow = _cached_frame(("flow_frame",), store, lambda: _flow_frame(shares, prices)).copy()
+    # 缓存键必须带判断时点：_flow_frame 的结果依赖截断到 as_of 的 shares/prices，
+    # 固定键会让不同 as_of 复用第一次计算的帧（内存与磁盘缓存同时受影响）。
+    flow = _cached_frame(
+        ("flow_frame", today_str), store, lambda: _flow_frame(shares, prices)
+    ).copy()
     flow["group"] = flow["code"].map(lambda c: meta.get(c, {}).get("group", "其他"))
     flow["kind"] = flow["code"].map(lambda c: meta.get(c, {}).get("kind", "broad"))
     split_days = int(flow["split"].sum()) if not flow.empty else 0
@@ -684,11 +728,17 @@ def national_team_view(
             if priced
             else None
         )
+        proxy_value = (
+            None if aggregate and (stale or len(priced) < len(present)) else value_total
+        )
         out: dict[str, Any] = {
             "as_of": str(as_of.date()),
             "shares_yi": None if aggregate and stale else shares_total,
             # 缺价的聚合市值只是“已计价部分”，不能冒充完整总量。
-            "value_yi": None if aggregate and (stale or len(priced) < len(present)) else value_total,
+            "value_yi": proxy_value,
+            # 显式别名：日频份额流代理口径的估算市值（最新份额 × 最新收盘价）。
+            "proxy_value_yi": proxy_value,
+            "value_basis": "daily_share_flow_proxy: latest_shares_x_latest_close",
             "etf_count": len(present),
             "priced_count": len(priced),
             "missing_price_count": len(present) - len(priced),
@@ -906,6 +956,9 @@ def national_team_view(
                 etf_shares = float(latest_shares[code]) if code in latest_shares else None
                 availability = holder_availability(code, periods[0])
                 publish = availability["publish_date"]
+                holding_value = None if not close else cur_shares * float(close) / 1e8
+                price_day = price_last.get(code)
+                share_day = shares_last.get(code)
                 holder_rows.append(
                     {
                         "code": code,
@@ -916,26 +969,38 @@ def national_team_view(
                         "publish_date": None if publish is None else str(publish.date()),
                         "available_date": str(availability["available_date"].date()),
                         "availability_basis": availability["availability_basis"],
+                        "metadata_consistent": not availability.get("metadata_conflict", False),
                         "basis": "confirmed_holding",
                         "is_confirmed_holding": True,
                         "nt_shares_yi": cur_shares / 1e8,
                         "nt_pct": float(cur["pct"].sum()),
                         "delta_yi": None if prev_shares is None else (cur_shares - prev_shares) / 1e8,
-                        "value_yi": None if not close else cur_shares * float(close) / 1e8,
+                        "value_yi": holding_value,
+                        "holding_value_yi": holding_value,
+                        "price_as_of": None if price_day is None else str(pd.Timestamp(price_day).date()),
+                        "value_basis": "report_period_nt_shares_x_latest_close",
                         "holders": "、".join(f"{r['holder']}({r['group']})" for _, r in cur.iterrows()),
                         "etf_shares_yi": None if etf_shares is None else etf_shares / 1e8,
+                        "latest_etf_shares_yi": None if etf_shares is None else etf_shares / 1e8,
+                        "latest_etf_shares_as_of": (
+                            None if share_day is None else str(pd.Timestamp(share_day).date())
+                        ),
+                        "etf_shares_basis": "latest_daily_etf_shares_not_report_period",
                         "must_reduce": bool(etf_shares is not None and cur_shares > etf_shares),
                     }
                 )
             holder_rows.sort(key=lambda r: -abs(r["nt_shares_yi"]))
 
-    holder_values = [r["value_yi"] for r in holder_rows if r["value_yi"] is not None]
+    holder_values = [r["holding_value_yi"] for r in holder_rows if r["holding_value_yi"] is not None]
     period_counts: dict[str, int] = {}
     for row in holder_rows:
         period_counts[row["period"]] = period_counts.get(row["period"], 0) + 1
+    available_dates = [r["available_date"] for r in holder_rows if r.get("available_date")]
     holder_total = {
         "shares_yi": sum(r["nt_shares_yi"] for r in holder_rows),
         "value_yi": sum(holder_values) if holder_values else None,
+        "holding_value_yi": sum(holder_values) if holder_values else None,
+        "value_basis": "report_period_nt_shares_x_latest_close",
         "etf_count": len(holder_rows),
         "priced_count": len(holder_values),
         "missing_price_count": len(holder_rows) - len(holder_values),
@@ -946,7 +1011,9 @@ def national_team_view(
         "mixed_periods": len(period_counts) > 1,
         "basis": "report_period",
         "is_confirmed_holding": True,
-        "available_as_of": holder_period or None,
+        # 报告期与“数据可用日”拆开：前者是数据所属期末，后者是信息可得时点。
+        "report_period_as_of": holder_period or None,
+        "available_as_of": max(available_dates) if available_dates else None,
         "publish_date_known_count": sum(1 for r in holder_rows if r["publish_date"]),
         "note": CONFIRMED_HOLDINGS_NOTE,
     }
@@ -992,6 +1059,8 @@ def national_team_view(
             "basis": "report_period",
             "is_confirmed_holding": True,
             "as_of": holder_period or None,
+            "report_period_as_of": holder_period or None,
+            "available_as_of": holder_total["available_as_of"],
             "etf_count": len(holder_rows),
             "publish_date_known_count": sum(1 for r in holder_rows if r["publish_date"]),
             "note": CONFIRMED_HOLDINGS_NOTE,

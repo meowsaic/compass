@@ -11,12 +11,18 @@ import pandas as pd
 from compass.config import Config
 from compass.domain.fund_reports import disclosure_deadline
 from compass.logging import log
-from compass.sources.http import http_get, with_retry
+from compass.sources.http import (
+    http_get,
+    is_akshare_empty_table_error,
+    throttle,
+    with_retry,
+)
 from compass.storage.repositories import Store
 
 SHARE_COLUMNS = ["date", "code", "market", "name", "shares"]
 HOLDER_COLUMNS = ["code", "period", "holder", "shares", "pct", "group"]
 HOLDER_REPORTS_DATASET = "nt_holder_reports"
+HOLDER_REPORT_FIELDS = ["top10_count", "nt_holder_count", "nt_shares", "nt_pct", "publish_date"]
 # 单只标的掉队时最多自动回补的日历天数；更早的长期空档需要显式 --backfill-shares，
 # 否则一个长期停更的代码会让每次刷新都重放数百个请求。
 MAX_GAP_DAYS = 20
@@ -27,9 +33,22 @@ HOLDER_API = (
 )
 HOLDER_PAGE = "https://stock.finance.sina.com.cn/fundInfo/view/FundInfo_JJCYR.php"
 ANNOUNCEMENT_API = "https://api.fund.eastmoney.com/f10/JJGG"
+ANNOUNCEMENT_PAGE_SIZE = 100
+ANNOUNCEMENT_MAX_PAGES = 20
+ANNOUNCEMENT_RATE = 5.0
 # 持有人数据来自半年报/年报前十大持有人；同一报告期末的季报不含十大持有人，
-# 不能拿来当可用日，因此只匹配年度/中期报告标题。
-_PERIOD_TITLE = re.compile(r"(\d{4})年(年度|中期)报告")
+# 不能拿来当可用日，因此只匹配年度/中期/半年度报告标题。
+# 标题可能写作“2025年年度报告”“2025年度报告”“二0二五年年度报告”“二〇二六年中期报告”。
+_PERIOD_TITLE = re.compile(
+    r"([0-9０-９〇零○Oo一二三四五六七八九]{4})\s*年?\s*(年度|半年度|中期)报告"
+)
+_CN_YEAR_DIGITS = {
+    "0": "0", "０": "0", "〇": "0", "零": "0", "○": "0", "O": "0", "o": "0",
+    "一": "1", "二": "2", "三": "3", "四": "4", "五": "5",
+    "六": "6", "七": "7", "八": "8", "九": "9",
+    "１": "1", "２": "2", "３": "3", "４": "4", "５": "5",
+    "６": "6", "７": "7", "８": "8", "９": "9",
+}
 
 NT_KEYWORDS = [
     ("中央汇金资产管理", "汇金资管"),
@@ -119,19 +138,32 @@ def fetch_prices(store: Store, config: Config, *, force: bool = False) -> tuple[
     return total, failed
 
 
-def _sse_shares(date: pd.Timestamp, codes: set[str]) -> pd.DataFrame:
+def fetch_sse_scale(date: pd.Timestamp) -> pd.DataFrame:
+    """上交所 ETF 份额原始表。
+
+    仅把 akshare 对空 result 抛出的缺列 KeyError 识别为“当日未披露”并返回空表；
+    其他异常与真实字段缺失一律上抛，避免字段改名被静默当成空日。
+    """
     import akshare as ak
 
     try:
         raw = ak.fund_etf_scale_sse(date=date.strftime("%Y%m%d"))
-    except (KeyError, ValueError):
-        # 当日尚未披露（如上交所 result=[]）时 akshare 会因缺列抛 KeyError；
-        # 语义是“盘前/未披露”的空结果，交给调用方留待下次重试，不算抓取失败。
-        return pd.DataFrame(columns=SHARE_COLUMNS)
+    except Exception as exc:  # noqa: BLE001
+        if is_akshare_empty_table_error(exc):
+            return pd.DataFrame()
+        raise
     if raw is None or raw.empty:
-        return pd.DataFrame(columns=SHARE_COLUMNS)
+        return pd.DataFrame()
     required = {"基金代码", "基金简称", "基金份额"}
-    if not required <= {str(c) for c in raw.columns}:
+    missing = required - {str(c) for c in raw.columns}
+    if missing:
+        raise RuntimeError(f"[上交所ETF] 份额接口字段缺失：{sorted(missing)}")
+    return raw
+
+
+def _sse_shares(date: pd.Timestamp, codes: set[str]) -> pd.DataFrame:
+    raw = fetch_sse_scale(date)
+    if raw.empty:
         return pd.DataFrame(columns=SHARE_COLUMNS)
     df = raw.rename(columns={"基金代码": "code", "基金简称": "name", "基金份额": "shares"})[
         ["code", "name", "shares"]
@@ -153,6 +185,10 @@ def _szse_shares(start: pd.Timestamp, end: pd.Timestamp, codes: set[str]) -> pd.
     )
     if raw is None or raw.empty:
         return pd.DataFrame(columns=SHARE_COLUMNS)
+    required = {"日期", "基金代码", "基金简称", "基金份额"}
+    missing = required - {str(c) for c in raw.columns}
+    if missing:
+        raise RuntimeError(f"[深交所ETF] 份额接口字段缺失：{sorted(missing)}")
     df = raw.rename(columns={"日期": "date", "基金代码": "code", "基金简称": "name", "基金份额": "shares"})[
         ["date", "code", "name", "shares"]
     ].copy()
@@ -315,13 +351,38 @@ def _holder_rows(code: str, period: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _parse_year(token: str) -> int | None:
+    """把年份 token（阿拉伯数字或二0二五/二〇二五等中文数字）归一为整数。"""
+    digits: list[str] = []
+    for ch in str(token or ""):
+        if "0" <= ch <= "9":
+            digits.append(ch)
+        elif ch in _CN_YEAR_DIGITS:
+            digits.append(_CN_YEAR_DIGITS[ch])
+        elif ch in "０１２３４５６７８９":
+            digits.append(str("０１２３４５６７８９".index(ch)))
+        else:
+            return None
+    if len(digits) != 4:
+        return None
+    year = int("".join(digits))
+    return year if 1990 <= year <= 2100 else None
+
+
 def parse_report_period(title: str) -> str | None:
-    """从基金年度/中期报告标题解析报告期末日；季报与其他公告返回 None。"""
+    """从基金年度/中期/半年度报告标题解析报告期末日；季报与其他公告返回 None。"""
     match = _PERIOD_TITLE.search(str(title or ""))
     if not match:
         return None
-    year, kind = match.groups()
+    year = _parse_year(match.group(1))
+    if year is None:
+        return None
+    kind = match.group(2)
     return f"{year}-12-31" if kind == "年度" else f"{year}-06-30"
+
+
+def _is_standard_period(period: Any) -> bool:
+    return str(period)[5:10] in ("06-30", "12-31")
 
 
 def parse_report_publish_dates(payload: Any, periods: list[str] | None = None) -> dict[str, str]:
@@ -344,34 +405,74 @@ def parse_report_publish_dates(payload: Any, periods: list[str] | None = None) -
 
 
 def _holder_publish_dates(code: str, periods: list[str]) -> dict[str, str]:
-    """获取指定报告期的实际公告日；最多翻 4 页，找不到的期数不猜测。"""
+    """获取指定报告期的实际公告日；持续翻页直到目标标准期齐全或列表结束。
+
+    找不到的标准报告期由调用方显式记为失败（不回退法定截止日而不告警）；
+    非标准期（如基金转型临时披露日）没有对应定期报告，不期待公告日。
+    """
     out: dict[str, str] = {}
-    for page in range(1, 5):
+    standard_target = {str(p) for p in periods if _is_standard_period(p)}
+    if not periods:
+        return out
+    for page in range(1, ANNOUNCEMENT_MAX_PAGES + 1):
+        throttle(ANNOUNCEMENT_RATE)
         response = http_get(
             ANNOUNCEMENT_API,
-            params={"fundcode": code, "pageIndex": page, "pageSize": 100, "type": 3},
+            params={"fundcode": code, "pageIndex": page, "pageSize": ANNOUNCEMENT_PAGE_SIZE, "type": 3},
             headers={"Referer": f"https://fundf10.eastmoney.com/jjgg_{code}.html"},
             timeout=20,
             retries=2,
         )
         payload = response.json() or {}
+        err_code = payload.get("ErrCode")
+        if err_code not in (0, None):
+            raise RuntimeError(f"公告接口错误 ErrCode={err_code}: {payload.get('ErrMsg') or ''}")
         rows = payload.get("Data") or []
         out.update(parse_report_publish_dates(payload, periods))
-        if not rows or len(rows) < 100 or all(p in out for p in periods):
+        remaining = standard_target - set(out)
+        if not rows or len(rows) < ANNOUNCEMENT_PAGE_SIZE or not remaining:
             break
+    return out
+
+
+def publish_value_to_date(value: Any) -> str | None:
+    """库内 publish_date 字段（YYYYMMDD 数值或日期串）-> YYYY-MM-DD；非法值返回 None。"""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return None
+    try:
+        numeric = int(float(value))
+    except (TypeError, ValueError):
+        day = pd.to_datetime(value, errors="coerce")
+    else:
+        day = pd.to_datetime(str(numeric), format="%Y%m%d", errors="coerce")
+    return None if pd.isna(day) else str(day.date())
+
+
+def _stored_publish_dates(store: Store) -> dict[str, dict[str, str]]:
+    """读取已落库的实际公告日映射：{code: {period: YYYY-MM-DD}}。"""
+    long = store.market.load_series(HOLDER_REPORTS_DATASET, fields=["publish_date"])
+    out: dict[str, dict[str, str]] = {}
+    if long.empty:
+        return out
+    for _, row in long.iterrows():
+        day = publish_value_to_date(row["value"])
+        if not day:
+            continue
+        out.setdefault(str(row["ref"]), {})[str(pd.Timestamp(row["date"]).date())] = day
     return out
 
 
 def _report_meta_frame(
     rows: list[dict[str, Any]], period: str, publish_date: str | None
 ) -> pd.DataFrame:
-    """报告期 -> 可用日/汇总元数据；release_date 为最早可用日（实际公告日优先）。"""
+    """报告期 -> 可用日/汇总元数据；release_date 与 publish_date 成对一致。
+
+    实际公告日已知时 release_date=publish_date；未知时 release_date 退化为法定
+    披露截止日上界且不写 publish_date，避免二者矛盾。
+    """
     period_ts = pd.Timestamp(period)
-    available = (
-        pd.Timestamp(publish_date)
-        if publish_date
-        else pd.Timestamp(disclosure_deadline(period_ts.date()))
-    )
+    actual = pd.Timestamp(publish_date).normalize() if publish_date else None
+    available = actual if actual is not None else pd.Timestamp(disclosure_deadline(period_ts.date()))
     recognized = [r for r in rows if classify_holder(str(r.get("holder") or ""))]
     nt_shares = sum(float(r["shares"]) for r in recognized if pd.notna(r.get("shares")))
     nt_pct = sum(float(r["pct"]) for r in recognized if pd.notna(r.get("pct")))
@@ -385,7 +486,7 @@ def _report_meta_frame(
                 "nt_shares": nt_shares,
                 "nt_pct": nt_pct,
                 "publish_date": (
-                    int(pd.Timestamp(publish_date).strftime("%Y%m%d")) if publish_date else float("nan")
+                    int(actual.strftime("%Y%m%d")) if actual is not None else float("nan")
                 ),
             }
         ]
@@ -395,13 +496,19 @@ def _report_meta_frame(
 def fetch_holders(store: Store, config: Config, *, force: bool = False) -> tuple[int, list[str]]:
     """定期报告前十大持有人；只补抓数据库里没有的 (代码, 报告期)。
 
-    同时写入 ``nt_holder_reports``：date=报告期末，release_date=实际公告日（取不到时
-    退化为法定披露截止日上界，并在 notes 明示），避免把报告期直接当成可用日。
+    - 公告实际公告日优先取东财公告接口；接口失败或解析不到标准报告期公告日时
+      保留库内已有实际公告日，不降级覆盖，并把缺失的标准报告期记为失败。
+    - 持有人响应行数少于库内同报告期行数时视为疑似截断：按 holder 主键差量合并，
+      不删除旧行；只有完整响应才整期替换。
     """
     items = pool(config)
     periods_wanted = int(_cfg(config).get("holder_periods", 6))
     cached = store.market.load_nt_holders()
     have = set(zip(cached["code"], cached["period"], strict=True)) if not cached.empty else set()
+    existing_counts = (
+        cached.groupby(["code", "period"]).size().to_dict() if not cached.empty else {}
+    )
+    stored_publish = _stored_publish_dates(store)
     name_of = {str(item["code"]): str(item.get("name") or "") for item in items}
     rows: list[dict[str, Any]] = []
     failed: list[str] = []
@@ -419,13 +526,24 @@ def fetch_holders(store: Store, config: Config, *, force: bool = False) -> tuple
             failed.append(f"{code}(无报告期)")
             continue
         wanted[code] = periods
+        announcement_ok = True
         try:
             pub = _holder_publish_dates(code, periods)
         except Exception as exc:  # noqa: BLE001
             pub = {}
+            announcement_ok = False
             failed.append(f"{code}@announcement({type(exc).__name__})")
+            log(f"[国家队] {code} 公告日抓取失败：{type(exc).__name__}（保留已有元数据）")
         for period, day in pub.items():
             publish_map[(code, period)] = day
+        if announcement_ok:
+            missing_standard = [
+                p for p in periods if _is_standard_period(p) and p not in pub
+            ]
+            for period in missing_standard:
+                failed.append(f"{code}@{period}(公告日缺失)")
+            if missing_standard:
+                log(f"[国家队] {code} 有 {len(missing_standard)} 个标准报告期未解析到公告日")
         for period in periods:
             if not force and (code, period) in have:
                 continue
@@ -441,11 +559,23 @@ def fetch_holders(store: Store, config: Config, *, force: bool = False) -> tuple
             time.sleep(0.03)
     total = 0
     if rows:
-        fresh = pd.DataFrame(rows)[HOLDER_COLUMNS]
-        total = store.market.upsert_nt_holders(fresh, replace=True)
-    # 报告期元数据：旧库已有 nt_holders 但缺元数据时也按同口径回填（不联网）。
+        fresh = pd.DataFrame(rows)[HOLDER_COLUMNS].drop_duplicates(
+            ["code", "period", "holder"], keep="last"
+        )
+        replace_keys: set[tuple[str, str]] = set()
+        for (code, period), group in fresh.groupby(["code", "period"]):
+            key = (str(code), str(period))
+            existing = int(existing_counts.get(key, 0))
+            if len(group) >= existing:
+                replace_keys.add(key)
+            else:
+                failed.append(f"{code}@{period}(疑似部分响应 {len(group)}<{existing})")
+                log(f"[国家队] {code}@{period} 仅返回 {len(group)}/<{existing} 行，按差量合并，不删除旧行")
+        total = store.market.upsert_nt_holders(fresh, replace_keys=replace_keys)
+    # 报告期元数据：保留已有实际公告日，只覆盖为本次拿到的公告日；release_date 与
+    # publish_date 成对写入。整代码替换保证旧库中不一致的字段被清理。
     all_holders = store.market.load_nt_holders()
-    if not all_holders.empty and wanted:
+    if not all_holders.empty:
         store.market.register_dataset(
             HOLDER_REPORTS_DATASET,
             "ETF定期报告持有人可用日与汇总",
@@ -454,28 +584,38 @@ def fetch_holders(store: Store, config: Config, *, force: bool = False) -> tuple
             frequency="半年 / 年度",
             notes=(
                 "date=报告期末；release_date=最早可用日：优先取东财公告接口的实际公告日，"
-                "取不到时退化为法定披露截止日上界；publish_date 仅在实际公告日已知时写入（YYYYMMDD）"
+                "取不到时退化为法定披露截止日上界；publish_date 仅在实际公告日已知时写入（YYYYMMDD），"
+                "与 release_date 成对一致；公告接口失败时保留已有实际公告日"
             ),
         )
-        for code, periods in wanted.items():
-            for period in periods:
-                sub = all_holders[
-                    (all_holders["code"].astype(str) == code)
-                    & (all_holders["period"].astype(str) == period)
-                ]
-                if sub.empty:
-                    continue
-                frame = _report_meta_frame(
-                    sub.to_dict("records"), period, publish_map.get((code, period))
+        merged_publish: dict[str, dict[str, str]] = {
+            code: dict(periods) for code, periods in stored_publish.items()
+        }
+        for (code, period), day in publish_map.items():
+            merged_publish.setdefault(code, {})[period] = day
+        for code in sorted(set(all_holders["code"].astype(str))):
+            sub_code = all_holders[all_holders["code"].astype(str) == code]
+            frames: list[pd.DataFrame] = []
+            for period, group in sub_code.groupby("period"):
+                period_s = str(period)
+                frames.append(
+                    _report_meta_frame(
+                        group.to_dict("records"),
+                        period_s,
+                        merged_publish.get(code, {}).get(period_s),
+                    )
                 )
-                store.market.upsert_series(
-                    HOLDER_REPORTS_DATASET,
-                    code,
-                    frame,
-                    ["top10_count", "nt_holder_count", "nt_shares", "nt_pct", "publish_date"],
-                    name=name_of.get(code, ""),
-                    meta={"release_date_basis": "actual_publish_date_if_known_else_statutory_deadline"},
-                )
+            if not frames:
+                continue
+            frame = pd.concat(frames, ignore_index=True)
+            store.market.replace_series(
+                HOLDER_REPORTS_DATASET,
+                code,
+                frame,
+                HOLDER_REPORT_FIELDS,
+                name=name_of.get(code, ""),
+                meta={"release_date_basis": "actual_publish_date_if_known_else_statutory_deadline"},
+            )
     if not rows:
         log("[国家队] 持有人无新增")
         return total, failed

@@ -26,7 +26,7 @@ DATASETS: dict[str, dict[str, Any]] = {
     "etf_universe_shares": {"title": "全市场同指数 ETF 份额", "provider": "沪深交易所", "frequency": "daily", "unit": "份", "max_age": 10, "critical": False, "fields": ["shares"]},
     "etf_universe_prices": {"title": "全市场同指数 ETF 最新价", "provider": "新浪财经", "frequency": "daily", "unit": "元", "max_age": 10, "critical": False, "fields": ["close"]},
     "etf_profile": {"title": "ETF 基金概况快照（成立日/规模/费率）", "provider": "天天基金 F10", "frequency": "snapshot", "unit": "亿元 / % / YYYYMMDD", "max_age": None, "critical": False, "fields": []},
-    "etf_nav": {"title": "宽基 ETF 日频净值", "provider": "东方财富", "frequency": "daily", "unit": "元", "max_age": 10, "critical": False, "fields": ["nav"]},
+    "etf_nav": {"title": "宽基 ETF 日频净值", "provider": "东方财富", "frequency": "daily", "unit": "元", "max_age": 10, "critical": False, "fields": ["nav", "acc_nav"]},
     "cs_index_long": {"title": "中证指数长历史", "provider": "历史归档 / 中证指数", "frequency": "daily", "unit": "点 / 倍", "max_age": 45, "critical": False, "fields": ["close", "pe"]},
     # 综合赔率输入：只检查新鲜度（不阻断决策），字段缺失由 research odds 的覆盖率报告暴露。
     "lg_valuation": {"title": "全A估值（乐咕）", "provider": "乐咕乐股", "frequency": "daily/monthly", "unit": "倍 / 比例 / %", "max_age": 15, "critical": False, "fields": ["pb_median", "broken_net_ratio", "dy", "pe_ttm_median"]},
