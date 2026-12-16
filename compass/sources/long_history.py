@@ -9,7 +9,12 @@ import pandas as pd
 from compass.config import Config
 from compass.domain.universes import cs_codes_from_config
 from compass.logging import log
-from compass.sources.csindex import CSINDEX_HOST_INTERVAL, REQUIRED_FIELDS, _extract_pe
+from compass.sources.csindex import (
+    CSINDEX_HEADERS,
+    CSINDEX_HOST_INTERVAL,
+    REQUIRED_FIELDS,
+    _extract_pe,
+)
 from compass.sources.http import http_get
 from compass.sources.kline import fetch_daily as fetch_kline_daily
 from compass.sources.legulegu import load_lg_pe
@@ -23,10 +28,13 @@ ETF_REAL_DATASET = "etf_real"
 ODDS_INDEXES = ("000985",)
 
 
-def _cs_long(code: str) -> pd.DataFrame:
+def _cs_long(code: str, *, start: str = "20050101") -> pd.DataFrame:
     url = "https://www.csindex.com.cn/csindex-home/perf/index-perf"
-    params = {"indexCode": code, "startDate": "20050101", "endDate": "20991231"}
-    r = http_get(url, params=params, timeout=60, retries=4, host_interval=CSINDEX_HOST_INTERVAL)
+    params = {"indexCode": code, "startDate": start, "endDate": "20991231"}
+    r = http_get(
+        url, params=params, timeout=60, retries=4,
+        headers=CSINDEX_HEADERS, host_interval=CSINDEX_HOST_INTERVAL,
+    )
     r.encoding = r.apparent_encoding or "utf-8"
     rows = (r.json() or {}).get("data") or []
     df = pd.DataFrame(rows)
@@ -156,8 +164,17 @@ def configured_cs_codes(config: Config | dict | None = None) -> list[str]:
 
 
 def refresh_cs_long(store: Store, code: str) -> int:
-    """刷新单个中证指数长历史；失败直接抛出，由调用方记失败状态。"""
-    df = _cs_long(code)
+    """刷新单个中证指数长历史；失败直接抛出，由调用方记失败状态。
+
+    已有历史时只拉取最近一段做增量覆盖，避免每天重复下载 20 年全量数据：
+    全量查询体量大又频繁，容易被中证官网 WAF 以 403 限流。
+    """
+    latest = store.market.latest_date(CS_LONG_DATASET, code)
+    if latest:
+        start = (pd.Timestamp(latest) - pd.Timedelta(days=7)).strftime("%Y%m%d")
+        df = _cs_long(code, start=start)
+    else:
+        df = _cs_long(code)
     store.market.register_dataset(CS_LONG_DATASET, "中证指数长历史", "input", provider="中证指数")
     return store.market.upsert_series(CS_LONG_DATASET, code, df, ["close", "pe", "amount"], name=code)
 

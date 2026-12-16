@@ -58,6 +58,11 @@ def main(store: Store | None = None, config: dict | None = None) -> dict[str, An
     _log("加载长周期面板...")
     store = store or Store()
     panels = _load_panels(store, cfg)
+    if panels.ret.index.min() > pd.Timestamp(start):
+        raise RuntimeError(
+            f"[长周期] 申万月度面板起点 {panels.ret.index.min().date()} 晚于 {start}；"
+            "请先运行 python -m compass update 回补完整月度历史"
+        )
     pe = stress.load_lg_pe(store=store)
     p_static, first_cs, filled_rows = stress.patch_panels(panels, pe, "static_pe")
     _log(

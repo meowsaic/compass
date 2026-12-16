@@ -164,6 +164,15 @@ def core_steps(
         RefreshStep("sw_weekly", lambda: sw.refresh_weekly(store)),
         RefreshStep("sw_daily", lambda: sw.refresh_daily(store)),
     ]
+    # 长历史放前面：cs_index 会在其已覆盖近期数据时直接切片复用，
+    # 避免同一批中证指数在一轮里重复请求官网接口触发 403 限流。
+    # 代码列表从配置派生，避免新增中证标的被漏抓。
+    for code in cs_codes_from_config(config.raw):
+        steps.append(RefreshStep(f"cs_index_long/{code}", lambda c=code: long_history.refresh_cs_long(store, c)))
+    # 综合赔率的权益主口径是全A（中证全指 000985），与配置里的持仓指数分开抓，
+    # 避免新增标的改变面板/回测口径。
+    for code in long_history.ODDS_INDEXES:
+        steps.append(RefreshStep(f"cs_index_long/{code}", lambda c=code: long_history.refresh_cs_long(store, c)))
     for code in config.cs_codes:
         steps.append(RefreshStep(f"cs_index/{code}", lambda c=code: csindex.refresh_history(store, c)))
         steps.append(RefreshStep(f"cs_dividend/{code}", lambda c=code: csindex.refresh_dividend(store, c)))
@@ -175,14 +184,6 @@ def core_steps(
             lambda: load_lg_pe(refresh=True, store=store, raise_on_failure=True),
         )
     )
-    # 长历史是回测、周频净值与 ERP 历史的输入，必须与日常更新同频，
-    # 否则尾部会一直落后到 max_age 才被发现。代码列表从配置派生，避免新增中证标的被漏抓。
-    for code in cs_codes_from_config(config.raw):
-        steps.append(RefreshStep(f"cs_index_long/{code}", lambda c=code: long_history.refresh_cs_long(store, c)))
-    # 综合赔率的权益主口径是全A（中证全指 000985），与配置里的持仓指数分开抓，
-    # 避免新增标的改变面板/回测口径。
-    for code in long_history.ODDS_INDEXES:
-        steps.append(RefreshStep(f"cs_index_long/{code}", lambda c=code: long_history.refresh_cs_long(store, c)))
     steps.append(RefreshStep("lg_valuation", lambda: refresh_all_a_valuation(store), label="全A估值"))
     steps.append(RefreshStep("macro_cn", lambda: macro_cn.refresh(store), label="GDP"))
     steps.append(RefreshStep("market_monthly", lambda: market_monthly.refresh(store), label="股市月报"))

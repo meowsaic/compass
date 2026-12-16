@@ -1,8 +1,14 @@
 {
-  "generated_at": "2026-12-15 22:35:18",
+  "generated_at": "2026-12-16 14:18:11",
   "data_as_of": "2026-12-15",
   "frequency": "daily",
   "min_periods": 756,
+  "horizons": {
+    "6m": 126,
+    "12m": 252,
+    "24m": 504
+  },
+  "price_source": "中证全指 000985 日收盘",
   "config_version": "6.0.0",
   "caliber_mode": "point_in_time",
   "evaluable": true,
@@ -151,8 +157,8 @@
       "release_lag": "1-2 个月",
       "page": "p.2 摘要第六、p.7-8",
       "caliber": "proxy",
-      "repo_source": "东财新成立基金募集份额（近三年，权益类）",
-      "reason": "接口仅保留近三年成立记录；权益类=股票型+混合型，原文未指明口径，历史长度显著短于其他输入"
+      "repo_source": "东财 F10 逐只成立日期/规模（全历史回补，按基金全称去重）+ 东财新成立基金（近三年增量）",
+      "reason": "权益类=股票型+混合型；历史由 F10 逐只回补，同一基金 A/C 多份额按全称去重为基金口径"
     },
     {
       "key": "l1_margin_yoy",
@@ -239,8 +245,8 @@
     {
       "scope": "*",
       "risk": "再平衡时点：信号与收益窗口重叠",
-      "mitigation": "信号取月末 t 的可得值，前瞻收益取 t+1…t+h，二者不重叠；重叠样本另行标注、不做朴素显著性（显著性仍需 block bootstrap，未实现）",
-      "residual": "已消除"
+      "mitigation": "信号取 t 时可得值，前瞻收益取 t→t+h；重叠样本另行标注，并给出块自举 p 值",
+      "residual": "已消除（块自举已实现；仍属描述性统计）"
     },
     {
       "scope": "v1_macro_pe_deviation",
@@ -281,14 +287,14 @@
     {
       "scope": "s1_breadth",
       "risk": "52 周高点若含未来数据、或宽度分位用全样本",
-      "mitigation": "52 周高点只用 t 及以前收盘；宽度分位走扩展窗口；宽度用当日全市场快照聚合",
-      "residual": "仍不可用（历史区间为空，自部署日起积累）"
+      "mitigation": "52 周高点只用 t 及以前收盘；宽度分位走扩展窗口；宽度用全市场快照聚合，历史段用逐股日K回补",
+      "residual": "已消除（历史回补为当前存续股票口径，存在幸存者偏差）"
     },
     {
       "scope": "s2_concentration",
       "risk": "横截面成交额只有当前快照",
-      "mitigation": "只允许逐日积累，不提供历史回填路径",
-      "residual": "仍不可用（历史不可回补，自部署日起积累）"
+      "mitigation": "实时快照优先；历史段用逐股日K聚合回补（成交额前 5% 占比）",
+      "residual": "已消除（历史回补为当前存续股票口径，存在幸存者偏差）"
     },
     {
       "scope": "s3_turnover",
@@ -299,8 +305,8 @@
     {
       "scope": "s4_fund_issuance",
       "risk": "幸存者偏差：只用今天存续的基金回看会高估历史发行",
-      "mitigation": "按成立日期归月并保留已清盘；月底数据次月才可用",
-      "residual": "仍不可用（接口仅保留近三年，历史起点受限）"
+      "mitigation": "F10 逐只取成立日期/规模并按基金全称去重，保留全历史；日常增量仍走成立日接口",
+      "residual": "已消除（F10 仅能覆盖仍在库基金，历史早期可能漏掉已清盘基金）"
     },
     {
       "scope": "l1_margin_yoy",
@@ -350,25 +356,25 @@
       "gdp_ttm": 0
     },
     "aligned": {
-      "cn10y": "T+0，当日可得",
-      "margin_balance": "交易所 T+1，按 1 天保守滞后",
-      "guarantee_ratio": "交易所 T+1，按 1 天保守滞后",
-      "index_drawdown": "收盘价滚动252日高点，T+0",
+      "cn10y": "T+0，按可用日对齐到交易日",
+      "margin_balance": "交易所 T+1，按可用日对齐到交易日",
+      "guarantee_ratio": "交易所 T+1，按可用日对齐到交易日",
       "equity_ret_all_a": "日收益",
+      "index_drawdown": "收盘价滚动252日高点，T+0",
       "amount_all_a": "日成交额",
-      "pe_all_a_index": "中证全指整体法 PE-TTM，2011-06 起",
-      "pb_median": "日频：全市场 PB 中位数；历史段用乐咕月频",
-      "broken_net": "全A 破净率（%），T+1",
-      "dy_all_a": "全A 股息率，T+1",
-      "pe_all_a": "日频：全市场 PE 中位数；历史段用乐咕月频",
-      "gdp_yoy": "按 release_date 对齐（季度末+20天保守规则）",
-      "gdp_ttm": "按 release_date 对齐（季度末+20天保守规则）",
-      "total_mcap": "日频：逐股总市值合计；历史段用沪深月报（release_date 对齐）",
-      "turnover": "日频：21 日滚动成交额/流通市值；历史段用沪深月报（月成交额/市价总值）",
-      "bond_ret": "日收益",
-      "fund_issuance": "shares_equity，按成立日归月，T+1",
-      "breadth_pct": "实时快照优先；历史段用逐股回补（存续股票口径，有幸存者偏差）",
-      "concentration": "实时快照优先；历史段用逐股回补（成交额为量×收盘价近似）"
+      "pe_all_a": "月频值按发布日 asof 到交易日",
+      "pb_median": "月频值按发布日 asof 到交易日",
+      "broken_net": "日频值 T+1 对齐到交易日",
+      "dy_all_a": "日频值 T+1 对齐到交易日",
+      "gdp_yoy": "按 release_date 对齐",
+      "gdp_ttm": "按 release_date 对齐",
+      "total_mcap": "按 release_date 对齐（月末+35天）",
+      "turnover": "高频成交额 ÷ 月报总市值（发布日对齐，分母月度）",
+      "bond_ret": "日收益 T+1",
+      "fund_issuance": "成立日口径（T+1），21 交易日滚动求和",
+      "breadth_pct": "实时快照优先；历史段为逐股回补（存续股票口径）",
+      "concentration": "成交额前5%占比；实时快照优先，历史段逐股回补",
+      "amount_total": "日成交额"
     }
   },
   "coverage": {
@@ -529,16 +535,16 @@
         "caliber": "exact",
         "status": "可用",
         "page": "p.2 摘要第六、p.8",
-        "valid_months": 4100,
+        "valid_months": 4099,
         "total_months": 5333,
-        "coverage": 0.7687980498781174,
-        "first": "2010-01-27",
+        "coverage": 0.7686105381586349,
+        "first": "2010-01-28",
         "last": "2026-12-15",
         "gaps": [
           {
             "start": "2005-01-01",
-            "end": "2010-01-26",
-            "periods": 1233
+            "end": "2010-01-27",
+            "periods": 1234
           }
         ],
         "reason": "历史段按当前存续股票回补，存在幸存者偏差；实时快照为全市场口径，二者不混用"
@@ -550,16 +556,16 @@
         "caliber": "proxy",
         "status": "可用",
         "page": "p.2 摘要第六、p.7-8",
-        "valid_months": 4100,
+        "valid_months": 4099,
         "total_months": 5333,
-        "coverage": 0.7687980498781174,
-        "first": "2010-01-27",
+        "coverage": 0.7686105381586349,
+        "first": "2010-01-28",
         "last": "2026-12-15",
         "gaps": [
           {
             "start": "2005-01-01",
-            "end": "2010-01-26",
-            "periods": 1233
+            "end": "2010-01-27",
+            "periods": 1234
           }
         ],
         "reason": "原文未给集中度公式，本仓库固定为「成交额前5%个股占比」；历史段回补有幸存者偏差"
@@ -571,16 +577,16 @@
         "caliber": "proxy",
         "status": "可用",
         "page": "p.2 摘要第六、p.7-8",
-        "valid_months": 3790,
+        "valid_months": 3810,
         "total_months": 5333,
-        "coverage": 0.7106694168385524,
-        "first": "2011-05-13",
+        "coverage": 0.7144196512282017,
+        "first": "2011-04-14",
         "last": "2026-12-15",
         "gaps": [
           {
             "start": "2005-01-01",
-            "end": "2011-05-12",
-            "periods": 1543
+            "end": "2011-04-13",
+            "periods": 1523
           }
         ],
         "reason": "分母非自由流通市值，换手率水平偏低；月频与日频量纲已对齐（均为月度换手率）"
@@ -592,19 +598,19 @@
         "caliber": "proxy",
         "status": "可用",
         "page": "p.2 摘要第六、p.7-8",
-        "valid_months": 186,
+        "valid_months": 4555,
         "total_months": 5333,
-        "coverage": 0.03487717982373898,
-        "first": "2026-03-16",
+        "coverage": 0.8541158822426401,
+        "first": "2008-03-21",
         "last": "2026-12-15",
         "gaps": [
           {
             "start": "2005-01-01",
-            "end": "2026-03-13",
-            "periods": 5147
+            "end": "2008-03-20",
+            "periods": 778
           }
         ],
-        "reason": "接口仅保留近三年成立记录；权益类=股票型+混合型，原文未指明口径，历史长度显著短于其他输入"
+        "reason": "权益类=股票型+混合型；历史由 F10 逐只回补，同一基金 A/C 多份额按全称去重为基金口径"
       },
       {
         "key": "l1_margin_yoy",
@@ -613,16 +619,16 @@
         "caliber": "exact",
         "status": "可用",
         "page": "p.2 摘要第七、p.9-10",
-        "valid_months": 2442,
+        "valid_months": 3051,
         "total_months": 5333,
-        "coverage": 0.45790361897618603,
-        "first": "2016-11-28",
+        "coverage": 0.5720982561410088,
+        "first": "2014-06-03",
         "last": "2026-12-15",
         "gaps": [
           {
             "start": "2005-01-01",
-            "end": "2016-11-25",
-            "periods": 2891
+            "end": "2014-05-30",
+            "periods": 2282
           }
         ],
         "reason": "2012-09 之前无数据；2010/2014/2023 口径扩容处同比会跳变"
@@ -655,16 +661,21 @@
         "caliber": "proxy",
         "status": "可用",
         "page": "p.2 摘要第八、p.10",
-        "valid_months": 3821,
+        "valid_months": 3064,
         "total_months": 5333,
-        "coverage": 0.7164822801425089,
-        "first": "2011-03-28",
+        "coverage": 0.5745359084942809,
+        "first": "2011-03-29",
         "last": "2026-12-15",
         "gaps": [
           {
             "start": "2005-01-01",
-            "end": "2011-03-25",
-            "periods": 1512
+            "end": "2011-03-28",
+            "periods": 1513
+          },
+          {
+            "start": "2018-06-19",
+            "end": "2021-07-26",
+            "periods": 756
           }
         ],
         "reason": "股票端为中证全指、非万得全A；债券端为中债-新综合财富指数（原文未指明债券标的）"
@@ -693,9 +704,9 @@
     ]
   },
   "evaluation_window": {
-    "composite_periods": 186,
+    "composite_periods": 1938,
     "period_unit": "交易日",
-    "truncated_start": "2026-03-16",
+    "truncated_start": "2015-11-17",
     "truncated_end": "2026-12-15",
     "panel_start": "2005-01-01",
     "panel_end": "2026-12-15"
@@ -749,9 +760,9 @@
         "s4_fund_issuance"
       ],
       "complete": false,
-      "months": 186,
-      "ratio": 0.03487717982373898,
-      "first": "2026-03-16",
+      "months": 3810,
+      "ratio": 0.7144196512282017,
+      "first": "2011-04-14",
       "last": "2026-12-15"
     },
     "leverage": {
@@ -764,9 +775,9 @@
         "l2_guarantee_ratio"
       ],
       "complete": false,
-      "months": 2442,
-      "ratio": 0.45790361897618603,
-      "first": "2016-11-28",
+      "months": 2694,
+      "ratio": 0.5051565722857678,
+      "first": "2015-11-17",
       "last": "2026-12-15"
     },
     "risk": {
@@ -779,21 +790,415 @@
         "r2_equity_vol_3y"
       ],
       "complete": false,
-      "months": 3821,
-      "ratio": 0.7164822801425089,
-      "first": "2011-03-28",
+      "months": 3064,
+      "ratio": 0.5745359084942809,
+      "first": "2011-03-29",
       "last": "2026-12-15"
     }
   },
   "thresholds": {
     "point_in_time": {
       "caliber": "point_in_time",
-      "kind": "percentile_only",
-      "periods": 186,
-      "first": "2026-03-16",
+      "kind": "full_evaluation",
+      "periods": 1938,
+      "first": "2015-11-17",
       "last": "2026-12-15",
-      "zones": {},
-      "note": "有效交易日 186 < 756，不计算分位"
+      "period_unit": "交易日",
+      "zones": {
+        "6m": {
+          "count": 1057,
+          "all_mean": 0.018998414517856176,
+          "all_median": -0.009692088526881304,
+          "all_positive": 0.4720908230842006,
+          "bottom_count": 564,
+          "bottom_mean": 0.016040514197752688,
+          "bottom_median": -0.01606844125744855,
+          "bottom_positive": 0.425531914893617,
+          "bottom_min": -0.21319844370618868,
+          "bottom_p10": -0.09279196694038945,
+          "bottom_max": 0.332189176629631,
+          "top_count": 217,
+          "top_mean": -0.0011461424693300336,
+          "top_median": 0.016038174078234047,
+          "top_positive": 0.5345622119815668,
+          "top_min": -0.28764116197956047,
+          "top_max": 0.2362965645674886,
+          "bottom_path": {
+            "count": 564,
+            "drawdown_median": -0.1201645018179458,
+            "drawdown_p10": -0.20317195038620892,
+            "drawdown_worst": -0.23442165620523625,
+            "runup_median": 0.058798133626347115,
+            "runup_worst": 0.3902929288539265
+          },
+          "top_path": {
+            "count": 217,
+            "drawdown_median": -0.05318679228621703,
+            "drawdown_p10": -0.2418949690763205,
+            "drawdown_worst": -0.28764116197956047,
+            "runup_median": 0.10902425707823116,
+            "runup_worst": 0.2518756444280843
+          }
+        },
+        "12m": {
+          "count": 931,
+          "all_mean": 0.06155744356938607,
+          "all_median": 0.03690275264476606,
+          "all_positive": 0.5488721804511278,
+          "bottom_count": 564,
+          "bottom_mean": 0.054174909363082065,
+          "bottom_median": 0.013189472088866006,
+          "bottom_positive": 0.5283687943262412,
+          "bottom_min": -0.2857020396155727,
+          "bottom_p10": -0.1492446569146618,
+          "bottom_max": 0.5952882471486152,
+          "top_count": 91,
+          "top_mean": -0.029809107589690756,
+          "top_median": -0.04780187004050829,
+          "top_positive": 0.4175824175824176,
+          "top_min": -0.2067205595999756,
+          "top_max": 0.1843815938106097,
+          "bottom_path": {
+            "count": 564,
+            "drawdown_median": -0.1335607821109397,
+            "drawdown_p10": -0.21624302491323616,
+            "drawdown_worst": -0.291183021041968,
+            "runup_median": 0.11090318706159108,
+            "runup_worst": 0.5968759137402391
+          },
+          "top_path": {
+            "count": 91,
+            "drawdown_median": -0.04780187004050829,
+            "drawdown_p10": -0.19338407019154913,
+            "drawdown_worst": -0.21436449226630805,
+            "runup_median": 0.16642914332861758,
+            "runup_worst": 0.3233648595963132
+          }
+        },
+        "24m": {
+          "count": 679,
+          "all_mean": 0.12646847273783904,
+          "all_median": 0.041466626486627245,
+          "all_positive": 0.5891016200294551,
+          "bottom_count": 550,
+          "bottom_mean": 0.15670949794092778,
+          "bottom_median": 0.1666909631279473,
+          "bottom_positive": 0.64,
+          "bottom_min": -0.30086673807190667,
+          "bottom_p10": -0.22340197148602997,
+          "bottom_max": 0.6966809132738923,
+          "top_count": 0,
+          "top_mean": null,
+          "top_median": null,
+          "top_positive": null,
+          "top_min": null,
+          "top_max": null,
+          "bottom_path": {
+            "count": 550,
+            "drawdown_median": -0.2113932498275088,
+            "drawdown_p10": -0.29588062078914,
+            "drawdown_worst": -0.3454453593081631,
+            "runup_median": 0.2183223870851455,
+            "runup_worst": 0.8163734842887564
+          },
+          "top_path": {
+            "count": 0
+          }
+        }
+      },
+      "latest": 0.5663713602448247,
+      "latest_zone": 0.75,
+      "latest_rank": 0.846749226006192,
+      "latest_q25": 0.4019094335113035,
+      "latest_q75": 0.539125751929719,
+      "zone_counts": {
+        "bottom": 575,
+        "top": 281,
+        "neutral": 327,
+        "valid": 1183
+      },
+      "episodes": [
+        {
+          "kind": "bottom",
+          "start": "2022-01-26",
+          "end": "2023-01-30",
+          "periods": 241,
+          "forward_return": -0.06960297677626048
+        },
+        {
+          "kind": "bottom",
+          "start": "2023-02-02",
+          "end": "2023-02-02",
+          "periods": 1,
+          "forward_return": -0.2295051541608346
+        },
+        {
+          "kind": "bottom",
+          "start": "2023-02-09",
+          "end": "2023-02-09",
+          "periods": 1,
+          "forward_return": -0.18857662154463828
+        },
+        {
+          "kind": "bottom",
+          "start": "2023-05-18",
+          "end": "2023-05-18",
+          "periods": 1,
+          "forward_return": -0.1339930468121746
+        },
+        {
+          "kind": "bottom",
+          "start": "2023-05-23",
+          "end": "2023-05-30",
+          "periods": 6,
+          "forward_return": -0.1402848619392114
+        },
+        {
+          "kind": "bottom",
+          "start": "2023-06-06",
+          "end": "2023-06-09",
+          "periods": 4,
+          "forward_return": -0.14172335837144623
+        },
+        {
+          "kind": "bottom",
+          "start": "2023-06-13",
+          "end": "2023-06-13",
+          "periods": 1,
+          "forward_return": -0.16980662926658863
+        },
+        {
+          "kind": "bottom",
+          "start": "2023-06-27",
+          "end": "2023-07-03",
+          "periods": 5,
+          "forward_return": -0.17781132982072434
+        },
+        {
+          "kind": "bottom",
+          "start": "2023-07-06",
+          "end": "2023-07-12",
+          "periods": 5,
+          "forward_return": -0.16764532693155
+        },
+        {
+          "kind": "bottom",
+          "start": "2023-07-18",
+          "end": "2023-07-25",
+          "periods": 6,
+          "forward_return": -0.17128269817811548
+        },
+        {
+          "kind": "bottom",
+          "start": "2023-07-27",
+          "end": "2023-07-28",
+          "periods": 2,
+          "forward_return": -0.19770500529185664
+        },
+        {
+          "kind": "bottom",
+          "start": "2023-08-14",
+          "end": "2024-09-30",
+          "periods": 275,
+          "forward_return": -0.21091997945299878
+        },
+        {
+          "kind": "bottom",
+          "start": "2024-10-14",
+          "end": "2024-10-15",
+          "periods": 2,
+          "forward_return": 0.27725612429825164
+        },
+        {
+          "kind": "bottom",
+          "start": "2025-01-03",
+          "end": "2025-01-15",
+          "periods": 9,
+          "forward_return": 0.3867529492916395
+        },
+        {
+          "kind": "bottom",
+          "start": "2025-04-10",
+          "end": "2025-04-11",
+          "periods": 2,
+          "forward_return": 0.37180600550807497
+        },
+        {
+          "kind": "bottom",
+          "start": "2025-04-21",
+          "end": "2025-04-21",
+          "periods": 1,
+          "forward_return": 0.39911456849671567
+        },
+        {
+          "kind": "bottom",
+          "start": "2025-04-29",
+          "end": "2025-04-30",
+          "periods": 2,
+          "forward_return": 0.39323602292086113
+        },
+        {
+          "kind": "top",
+          "start": "2025-07-14",
+          "end": "2025-07-14",
+          "periods": 1,
+          "forward_return": 0.11790782773559094
+        },
+        {
+          "kind": "top",
+          "start": "2025-07-18",
+          "end": "2025-07-21",
+          "periods": 2,
+          "forward_return": 0.10608067782680575
+        },
+        {
+          "kind": "top",
+          "start": "2025-07-23",
+          "end": "2026-07-27",
+          "periods": 245,
+          "forward_return": 0.13973020042640605
+        },
+        {
+          "kind": "top",
+          "start": "2026-07-29",
+          "end": "2026-07-30",
+          "periods": 2
+        },
+        {
+          "kind": "top",
+          "start": "2026-08-05",
+          "end": "2026-08-24",
+          "periods": 14
+        },
+        {
+          "kind": "top",
+          "start": "2026-08-28",
+          "end": "2026-09-14",
+          "periods": 12
+        },
+        {
+          "kind": "top",
+          "start": "2026-09-17",
+          "end": "2026-09-21",
+          "periods": 3
+        },
+        {
+          "kind": "top",
+          "start": "2026-09-23",
+          "end": "2026-09-24",
+          "periods": 2
+        },
+        {
+          "kind": "bottom",
+          "start": "2026-11-03",
+          "end": "2026-11-03",
+          "periods": 1
+        },
+        {
+          "kind": "bottom",
+          "start": "2026-11-23",
+          "end": "2026-11-24",
+          "periods": 2
+        },
+        {
+          "kind": "bottom",
+          "start": "2026-11-26",
+          "end": "2026-11-27",
+          "periods": 2
+        },
+        {
+          "kind": "bottom",
+          "start": "2026-12-08",
+          "end": "2026-12-15",
+          "periods": 6
+        }
+      ],
+      "subsamples": {
+        "first_60pct": {
+          "start": "2015-11-17",
+          "end": "2023-09-27",
+          "count": 407,
+          "all_mean": -0.09747026337846443,
+          "all_median": -0.09730068057393237,
+          "all_positive": 0.10319410319410319,
+          "bottom_count": 306,
+          "bottom_mean": -0.07617878057434756,
+          "bottom_median": -0.0707957657134829,
+          "bottom_positive": 0.13725490196078433,
+          "bottom_min": -0.2857020396155727,
+          "bottom_p10": -0.18500661572551597,
+          "bottom_max": 0.13770232598758514,
+          "top_count": 0,
+          "top_mean": null,
+          "top_median": null,
+          "top_positive": null,
+          "top_min": null,
+          "top_max": null
+        },
+        "last_40pct": {
+          "start": "2023-09-28",
+          "end": "2026-12-15",
+          "count": 524,
+          "all_mean": 0.18507705564529284,
+          "all_median": 0.17446225282675443,
+          "all_positive": 0.8950381679389313,
+          "bottom_count": 258,
+          "bottom_mean": 0.2087804485911963,
+          "bottom_median": 0.1494318144214981,
+          "bottom_positive": 0.9922480620155039,
+          "bottom_min": -0.013409394486621151,
+          "bottom_p10": 0.05366078799172791,
+          "bottom_max": 0.5952882471486152,
+          "top_count": 91,
+          "top_mean": -0.029809107589690756,
+          "top_median": -0.04780187004050829,
+          "top_positive": 0.4175824175824176,
+          "top_min": -0.2067205595999756,
+          "top_max": 0.1843815938106097
+        }
+      },
+      "bootstrap": {
+        "horizon": "12m",
+        "count": 931,
+        "bottom_count": 564,
+        "observed_excess": -0.007382534206304005,
+        "null_mean": -0.002405821000694235,
+        "p_value_one_sided": 0.5681063122923588,
+        "reps": 300,
+        "block": 252
+      },
+      "holdout": {
+        "cutoff": "2023-09-28",
+        "train_periods": 1162,
+        "test_periods": 776,
+        "q25": 0.4127236875815301,
+        "q75": 0.5169932304837674,
+        "zone_counts": {
+          "bottom": 346,
+          "top": 284,
+          "neutral": 146
+        },
+        "horizon": "12m",
+        "stats": {
+          "count": 524,
+          "all_mean": 0.18507705564529284,
+          "all_median": 0.17446225282675443,
+          "all_positive": 0.8950381679389313,
+          "bottom_count": 320,
+          "bottom_mean": 0.23155633481575308,
+          "bottom_median": 0.21065408158154553,
+          "bottom_positive": 0.99375,
+          "bottom_min": -0.013409394486621151,
+          "bottom_p10": 0.060612168025730884,
+          "bottom_max": 0.5952882471486152,
+          "top_count": 85,
+          "top_mean": -0.04063054043499379,
+          "top_median": -0.08004708857144349,
+          "top_positive": 0.3764705882352941,
+          "top_min": -0.2067205595999756,
+          "top_max": 0.1843815938106097
+        }
+      }
     }
   },
   "latest_readings": {
@@ -802,19 +1207,19 @@
       "v1_macro_pe_deviation": {
         "name": "宏观估值偏离度",
         "dim": "valuation",
-        "score": 0.48344509639564126,
+        "score": 0.5846605196982397,
         "date": "2026-12-15"
       },
       "v2_buffett": {
         "name": "巴菲特指标",
         "dim": "valuation",
-        "score": 0.19763779527559056,
+        "score": 0.49265091863517063,
         "date": "2026-12-15"
       },
       "v3_pb_median": {
         "name": "全A PB 中位数",
         "dim": "valuation",
-        "score": 0.8132075471698114,
+        "score": 0.8026415094339623,
         "date": "2026-12-15"
       },
       "v4_broken_net": {
@@ -826,7 +1231,7 @@
       "b1_erp_spread": {
         "name": "ERP 股债利差",
         "dim": "equity_bond",
-        "score": 0.6204564666103127,
+        "score": 0.7235841081994928,
         "date": "2026-12-15"
       },
       "b2_dy_spread": {
@@ -844,25 +1249,25 @@
       "s2_concentration": {
         "name": "成交集中度",
         "dim": "sentiment",
-        "score": 0.41318228630278064,
+        "score": 0.41429748660898225,
         "date": "2026-12-15"
       },
       "s3_turnover": {
         "name": "换手率",
         "dim": "sentiment",
-        "score": 0.39229922992299227,
+        "score": 0.30777656078860893,
         "date": "2026-12-15"
       },
       "s4_fund_issuance": {
         "name": "基金发行量",
         "dim": "sentiment",
-        "score": 0.9659936238044633,
+        "score": 0.8225988700564972,
         "date": "2026-12-15"
       },
       "l1_margin_yoy": {
         "name": "两融余额同比",
         "dim": "leverage",
-        "score": 0.5692837034720051,
+        "score": 0.10588544403573308,
         "date": "2026-12-15"
       },
       "l2_guarantee_ratio": {
@@ -874,7 +1279,7 @@
       "r1_vol_spread": {
         "name": "股债年度波动差",
         "dim": "risk",
-        "score": 0.6800699300699301,
+        "score": 0.6203194553548049,
         "date": "2026-12-15"
       },
       "r2_equity_vol_3y": {
@@ -885,22 +1290,22 @@
       }
     },
     "dimensions_strict": {
-      "valuation": 0.5985210052816625,
-      "equity_bond": 0.6516916479393027,
-      "sentiment": 0.567868785007559,
-      "leverage": 0.6837430404863649,
-      "risk": 0.5003277972027973
+      "valuation": 0.6949366325132449,
+      "equity_bond": 0.7032554687338928,
+      "sentiment": 0.5111682293635221,
+      "leverage": 0.452043910768229,
+      "risk": 0.47045255984523465
     },
     "dimensions_partial": {
-      "valuation": 0.5985210052816625,
-      "equity_bond": 0.6516916479393027,
-      "sentiment": 0.567868785007559,
-      "leverage": 0.6837430404863649,
-      "risk": 0.5003277972027973
+      "valuation": 0.6949366325132449,
+      "equity_bond": 0.7032554687338928,
+      "sentiment": 0.5111682293635221,
+      "leverage": 0.452043910768229,
+      "risk": 0.47045255984523465
     },
-    "composite_strict": 0.6004304551835373,
+    "composite_strict": 0.5663713602448247,
     "composite_strict_date": "2026-12-15",
-    "composite_partial": 0.6004304551835373,
+    "composite_partial": 0.5663713602448246,
     "composite_partial_date": "2026-12-15"
   },
   "partial_reference": {
@@ -910,7 +1315,7 @@
     "period_unit": "交易日",
     "first": "2008-02-25",
     "last": "2026-12-15",
-    "latest": 0.6004304551835373,
+    "latest": 0.5663713602448246,
     "latest_dimensions_used": 5,
     "min_legs": 2,
     "legs_used": {
@@ -940,15 +1345,15 @@
       ]
     },
     "dimension_count_distribution": {
-      "1": 474,
-      "2": 279,
-      "3": 1009,
-      "4": 118,
-      "5": 2694
+      "1": 19,
+      "2": 734,
+      "3": 770,
+      "4": 239,
+      "5": 2812
     },
     "dimension_count_breaks": [
       {
-        "date": "2010-01-27",
+        "date": "2008-03-21",
         "from": 1,
         "to": 2
       },
@@ -958,12 +1363,12 @@
         "to": 3
       },
       {
-        "date": "2015-05-25",
+        "date": "2014-06-03",
         "from": 3,
         "to": 4
       },
       {
-        "date": "2015-11-17",
+        "date": "2015-05-25",
         "from": 4,
         "to": 5
       }
@@ -975,15 +1380,15 @@
       "first": "2008-02-25",
       "last": "2026-12-15",
       "zones": {},
-      "latest": 0.6004304551835373,
-      "latest_rank": 0.7560122431132488,
-      "latest_q25": 0.45853936677213003,
-      "latest_q75": 0.5988792853248678,
-      "latest_zone": 0.75,
+      "latest": 0.5663713602448246,
+      "latest_rank": 0.6781810231744644,
+      "latest_q25": 0.41765320514706217,
+      "latest_q75": 0.5907150403042203,
+      "latest_zone": 0.5,
       "zone_counts": {
-        "bottom": 616,
-        "top": 1412,
-        "neutral": 1791
+        "bottom": 433,
+        "top": 1276,
+        "neutral": 2110
       },
       "note": "日频只给扩展分位与分区；前瞻收益评估仍用月频（收益面板为月频）"
     }
@@ -992,65 +1397,376 @@
     {
       "min_months": 24,
       "detrend_window": 60,
-      "composite_periods": 438,
-      "latest_score": 0.5749305299464373,
+      "composite_periods": 2190,
+      "latest_score": 0.5438396148121745,
       "coverage_latest": 1.0
     },
     {
       "min_months": 24,
       "detrend_window": 84,
-      "composite_periods": 438,
-      "latest_score": 0.5996327603976013,
+      "composite_periods": 2190,
+      "latest_score": 0.5661479723632877,
       "coverage_latest": 1.0
     },
     {
       "min_months": 24,
       "detrend_window": 120,
-      "composite_periods": 438,
-      "latest_score": 0.5766369218138938,
+      "composite_periods": 1534,
+      "latest_score": 0.5524956531867203,
       "coverage_latest": 1.0
     },
     {
       "min_months": 36,
       "detrend_window": 60,
-      "composite_periods": 186,
-      "latest_score": 0.5757282247323735,
+      "composite_periods": 1938,
+      "latest_score": 0.5440630026937114,
       "coverage_latest": 1.0
     },
     {
       "min_months": 36,
       "detrend_window": 84,
-      "composite_periods": 186,
-      "latest_score": 0.6004304551835373,
+      "composite_periods": 1938,
+      "latest_score": 0.5663713602448247,
       "coverage_latest": 1.0
     },
     {
       "min_months": 36,
       "detrend_window": 120,
-      "composite_periods": 186,
-      "latest_score": 0.57743461659983,
+      "composite_periods": 1306,
+      "latest_score": 0.5527190410682573,
       "coverage_latest": 1.0
     },
     {
       "min_months": 48,
       "detrend_window": 60,
-      "composite_periods": 0,
-      "latest_score": null,
-      "coverage_latest": 0.8
+      "composite_periods": 1686,
+      "latest_score": 0.5492505804269333,
+      "coverage_latest": 1.0
     },
     {
       "min_months": 48,
       "detrend_window": 84,
-      "composite_periods": 0,
-      "latest_score": null,
-      "coverage_latest": 0.8
+      "composite_periods": 1686,
+      "latest_score": 0.5715589379780466,
+      "coverage_latest": 1.0
     },
     {
       "min_months": 48,
       "detrend_window": 120,
-      "composite_periods": 0,
-      "latest_score": null,
-      "coverage_latest": 0.8
+      "composite_periods": 1306,
+      "latest_score": 0.5579066188014792,
+      "coverage_latest": 1.0
+    }
+  ],
+  "sensitivity_extended": [
+    {
+      "min_months": 24,
+      "detrend_window": 60,
+      "vol_window": 24,
+      "composite_periods": 2442,
+      "latest_score": 0.5481602525460423,
+      "latest_rank": 0.8746928746928747,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 60,
+      "vol_window": 36,
+      "composite_periods": 2190,
+      "latest_score": 0.5438396148121745,
+      "latest_rank": 0.85662100456621,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 60,
+      "vol_window": 60,
+      "composite_periods": 1686,
+      "latest_score": 0.5494620779011197,
+      "latest_rank": 0.8730723606168446,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 84,
+      "vol_window": 24,
+      "composite_periods": 2442,
+      "latest_score": 0.5704686100971554,
+      "latest_rank": 0.8816543816543817,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 84,
+      "vol_window": 36,
+      "composite_periods": 2190,
+      "latest_score": 0.5661479723632877,
+      "latest_rank": 0.8648401826484018,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 84,
+      "vol_window": 60,
+      "composite_periods": 1686,
+      "latest_score": 0.5717704354522328,
+      "latest_rank": 0.8801897983392646,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 120,
+      "vol_window": 24,
+      "composite_periods": 1786,
+      "latest_score": 0.556816290920588,
+      "latest_rank": 0.8437849944008958,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 120,
+      "vol_window": 36,
+      "composite_periods": 1534,
+      "latest_score": 0.5524956531867203,
+      "latest_rank": 0.8135593220338984,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 120,
+      "vol_window": 60,
+      "composite_periods": 1030,
+      "latest_score": 0.5581181162756654,
+      "latest_rank": 0.7961165048543689,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 60,
+      "vol_window": 24,
+      "composite_periods": 2190,
+      "latest_score": 0.5483836404275793,
+      "latest_rank": 0.8593607305936073,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 60,
+      "vol_window": 36,
+      "composite_periods": 1938,
+      "latest_score": 0.5440630026937114,
+      "latest_rank": 0.8374613003095975,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 60,
+      "vol_window": 60,
+      "composite_periods": 1434,
+      "latest_score": 0.5496854657826566,
+      "latest_rank": 0.8507670850767085,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 84,
+      "vol_window": 24,
+      "composite_periods": 2190,
+      "latest_score": 0.5706919979786924,
+      "latest_rank": 0.8662100456621005,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 84,
+      "vol_window": 36,
+      "composite_periods": 1938,
+      "latest_score": 0.5663713602448247,
+      "latest_rank": 0.846749226006192,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 84,
+      "vol_window": 60,
+      "composite_periods": 1434,
+      "latest_score": 0.5719938233337698,
+      "latest_rank": 0.8577405857740585,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 120,
+      "vol_window": 24,
+      "composite_periods": 1558,
+      "latest_score": 0.557039678802125,
+      "latest_rank": 0.8228498074454429,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 120,
+      "vol_window": 36,
+      "composite_periods": 1306,
+      "latest_score": 0.5527190410682573,
+      "latest_rank": 0.7833078101071975,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 120,
+      "vol_window": 60,
+      "composite_periods": 802,
+      "latest_score": 0.5583415041572024,
+      "latest_rank": 0.7418952618453866,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 60,
+      "vol_window": 24,
+      "composite_periods": 1938,
+      "latest_score": 0.553571218160801,
+      "latest_rank": 0.8323013415892673,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 60,
+      "vol_window": 36,
+      "composite_periods": 1686,
+      "latest_score": 0.5492505804269333,
+      "latest_rank": 0.8048635824436536,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 60,
+      "vol_window": 60,
+      "composite_periods": 1182,
+      "latest_score": 0.5548730435158784,
+      "latest_rank": 0.8138747884940778,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 84,
+      "vol_window": 24,
+      "composite_periods": 1938,
+      "latest_score": 0.5758795757119143,
+      "latest_rank": 0.8441692466460269,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 84,
+      "vol_window": 36,
+      "composite_periods": 1686,
+      "latest_score": 0.5715589379780466,
+      "latest_rank": 0.8155397390272835,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 84,
+      "vol_window": 60,
+      "composite_periods": 1182,
+      "latest_score": 0.5771814010669917,
+      "latest_rank": 0.8223350253807107,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 120,
+      "vol_window": 24,
+      "composite_periods": 1558,
+      "latest_score": 0.5622272565353469,
+      "latest_rank": 0.8145057766367138,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 120,
+      "vol_window": 36,
+      "composite_periods": 1306,
+      "latest_score": 0.5579066188014792,
+      "latest_rank": 0.7725880551301685,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 120,
+      "vol_window": 60,
+      "composite_periods": 802,
+      "latest_score": 0.5635290818904243,
+      "latest_rank": null,
+      "coverage_latest": 1.0
+    }
+  ],
+  "leave_one_dim_out": [
+    {
+      "dropped": "valuation",
+      "label": "估值（宏观+市场）",
+      "periods": 1938,
+      "latest_score": 0.5342300421777196,
+      "latest_rank": 0.8183694530443757
+    },
+    {
+      "dropped": "equity_bond",
+      "label": "股债比价",
+      "periods": 1938,
+      "latest_score": 0.5321503331225577,
+      "latest_rank": 0.891124871001032
+    },
+    {
+      "dropped": "sentiment",
+      "label": "交易结构情绪（负向）",
+      "periods": 1938,
+      "latest_score": 0.5801721429651503,
+      "latest_rank": 0.847265221878225
+    },
+    {
+      "dropped": "leverage",
+      "label": "杠杆程度",
+      "periods": 2038,
+      "latest_score": 0.5949532226139735,
+      "latest_rank": 0.7718351324828263
+    },
+    {
+      "dropped": "risk",
+      "label": "风险比价",
+      "periods": 2694,
+      "latest_score": 0.5903510603447222,
+      "latest_rank": 0.8311061618411284
+    }
+  ],
+  "threshold_sensitivity": [
+    {
+      "top_q": 0.25,
+      "bottom_q": 0.75,
+      "bottom_share": 0.48605240912933223,
+      "top_share": 0.2375316990701606,
+      "latest_zone": 0.75,
+      "latest_q_low": 0.4019094335113035,
+      "latest_q_high": 0.539125751929719
+    },
+    {
+      "top_q": 0.2,
+      "bottom_q": 0.8,
+      "bottom_share": 0.4437869822485207,
+      "top_share": 0.22147083685545224,
+      "latest_zone": 0.75,
+      "latest_q_low": 0.39044838884840016,
+      "latest_q_high": 0.5503930951080734
+    },
+    {
+      "top_q": 0.3,
+      "bottom_q": 0.7,
+      "bottom_share": 0.5376162299239222,
+      "top_share": 0.25274725274725274,
+      "latest_zone": 0.75,
+      "latest_q_low": 0.41427116189298335,
+      "latest_q_high": 0.5235188426308193
     }
   ],
   "input_reasons": {}

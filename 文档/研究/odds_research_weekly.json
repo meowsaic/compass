@@ -1,0 +1,1759 @@
+{
+  "generated_at": "2026-12-16 14:18:10",
+  "data_as_of": "2026-12-15",
+  "frequency": "weekly",
+  "min_periods": 156,
+  "horizons": {
+    "6m": 26,
+    "12m": 52,
+    "24m": 104
+  },
+  "price_source": "中证全指 000985 日收盘",
+  "config_version": "6.0.0",
+  "caliber_mode": "point_in_time",
+  "evaluable": true,
+  "note": "默认口径为 point_in_time：阈值/标准化/权重只用决策日及之前可得的数据；缺数据的指标返回 NaN，不用代理填充；代理版本见 odds_proxy.py。",
+  "params": {
+    "min_months": 36,
+    "detrend_window": 84,
+    "vol_window": 36
+  },
+  "data_dir": null,
+  "spec": [
+    {
+      "key": "v1_macro_pe_deviation",
+      "dim": "valuation",
+      "name": "宏观估值偏离度",
+      "formula": "万得全A P/E-TTM − 名义GDP同比（百分点）",
+      "direction": -1,
+      "frequency": "月",
+      "source": "原文：WIND",
+      "release_lag": "PE 日频 T+0；GDP 季后约 15-20 天出初值、年度核算后修订",
+      "page": "p.1 摘要第四、p.5",
+      "caliber": "proxy",
+      "repo_source": "乐咕全A PE-TTM 中位数（2005-）＋ 国家统计局名义 GDP 同比（2006-）",
+      "reason": "PE 取全A中位数而非万得全A整体法（整体法 2011-06 才可回补，样本不足）；名义GDP由单季现价差分计算，发布日按季后20天保守规则"
+    },
+    {
+      "key": "v2_buffett",
+      "dim": "valuation",
+      "name": "巴菲特指标",
+      "formula": "全A总市值 / 名义GDP，先扩展窗口剔趋势（残差=原值−累计均值）再取分位",
+      "direction": -1,
+      "frequency": "月",
+      "source": "原文：WIND",
+      "release_lag": "总市值 T+1；GDP 同 v1",
+      "page": "p.1 摘要第四、p.5",
+      "caliber": "proxy",
+      "repo_source": "沪深两市月度市价总值（2008-）＋ 名义 GDP TTM",
+      "reason": "总市值为沪深合计、不含北交所，且是含限售的市价总值；月报滞后约1个月，按 release_date 对齐"
+    },
+    {
+      "key": "v3_pb_median",
+      "dim": "valuation",
+      "name": "全A PB 中位数",
+      "formula": "全市场个股 PB 的横截面中位数",
+      "direction": -1,
+      "frequency": "日→月",
+      "source": "原文：WIND；需全市场个股 PB 横截面",
+      "release_lag": "T+1（收盘后快照）",
+      "page": "p.1 摘要第四、p.5-6",
+      "caliber": "exact",
+      "repo_source": "乐咕全A个股 PB 中位数（2005-，日频/月末）",
+      "reason": "与原文同为全A个股 PB 横截面中位数；数据源非 WIND，但口径同义"
+    },
+    {
+      "key": "v4_broken_net",
+      "dim": "valuation",
+      "name": "全A 破净率",
+      "formula": "PB<1 的个股数 / 全部A股数",
+      "direction": 1,
+      "frequency": "日→月",
+      "source": "原文：WIND；需全市场个股 PB 横截面",
+      "release_lag": "T+1",
+      "page": "p.1 摘要第四、p.6",
+      "caliber": "exact",
+      "repo_source": "乐咕全A破净率（2005-，日频）",
+      "reason": "PB<1 个股数/全部A股数，与原文同义；只取 2005 以来日频聚合值"
+    },
+    {
+      "key": "b1_erp_spread",
+      "dim": "equity_bond",
+      "name": "ERP 股债利差",
+      "formula": "1/万得全A P/E-TTM − 10Y国债，滚动84月剔趋势后取分位",
+      "direction": 1,
+      "frequency": "月",
+      "source": "原文：WIND（全A PE）＋中债10Y",
+      "release_lag": "PE T+0；10Y T+0",
+      "page": "p.1 摘要第五、p.6-7",
+      "caliber": "proxy",
+      "repo_source": "乐咕全A PE-TTM 中位数（2005-）＋ 10Y 国债",
+      "reason": "PE 为中位数口径、非万得全A整体法，ERP 水平不可与原文比较；滚动 84 月剔趋势后只比时序位置"
+    },
+    {
+      "key": "b2_dy_spread",
+      "dim": "equity_bond",
+      "name": "股息率股债利差",
+      "formula": "全A近12个月股息率 − 10Y国债，滚动84月剔趋势后取分位",
+      "direction": 1,
+      "frequency": "月",
+      "source": "原文：WIND",
+      "release_lag": "T+1",
+      "page": "p.1 摘要第五、p.6-7",
+      "caliber": "exact",
+      "repo_source": "乐咕全A股息率（2005-，日频）＋ 10Y 国债",
+      "reason": "全A近12个月股息率口径与原文一致；日频取月末值，滚动 84 月剔趋势"
+    },
+    {
+      "key": "s1_breadth",
+      "dim": "sentiment",
+      "name": "市场宽度（条件触发）",
+      "formula": "指数距52周高点≤−10% 且宽度分位≥0.85→1.0；距高点≥−5% 且宽度分位≤0.15→0.0；其余 0.5",
+      "direction": -1,
+      "frequency": "日→月",
+      "source": "原文：WIND；需全市场涨跌家数与全A指数",
+      "release_lag": "T+1",
+      "page": "p.2 摘要第六、p.8",
+      "caliber": "exact",
+      "repo_source": "全市场快照（实时）＋ 逐股日K历史回补（近 N 年，存续股票）",
+      "reason": "历史段按当前存续股票回补，存在幸存者偏差；实时快照为全市场口径，二者不混用"
+    },
+    {
+      "key": "s2_concentration",
+      "dim": "sentiment",
+      "name": "成交集中度",
+      "formula": "成交额向前排个股/板块的集中度（如头部成交额占比）",
+      "direction": -1,
+      "frequency": "日→月",
+      "source": "原文：WIND；需个股成交额横截面",
+      "release_lag": "T+1",
+      "page": "p.2 摘要第六、p.7-8",
+      "caliber": "proxy",
+      "repo_source": "全市场快照（实时）＋ 逐股日K历史回补（成交额为量×收盘价近似）",
+      "reason": "原文未给集中度公式，本仓库固定为「成交额前5%个股占比」；历史段回补有幸存者偏差"
+    },
+    {
+      "key": "s3_turnover",
+      "dim": "sentiment",
+      "name": "换手率",
+      "formula": "全A成交额 / 流通（或市价）市值；月频=月成交额/月市值，日频=21日滚动成交额/流通市值",
+      "direction": -1,
+      "frequency": "日→月",
+      "source": "原文：WIND；交易所月报与全市场快照可部分替代",
+      "release_lag": "月报滞后约1个月；日频快照 T+1",
+      "page": "p.2 摘要第六、p.7-8",
+      "caliber": "proxy",
+      "repo_source": "月频：沪深股市月报（月成交额/市价总值）；日频：全市场快照 21 日滚动成交额/流通市值",
+      "reason": "分母非自由流通市值，换手率水平偏低；月频与日频量纲已对齐（均为月度换手率）"
+    },
+    {
+      "key": "s4_fund_issuance",
+      "dim": "sentiment",
+      "name": "基金发行量",
+      "formula": "新成立基金发行份额（月度）",
+      "direction": -1,
+      "frequency": "月",
+      "source": "原文：WIND；中基协/东财可部分替代",
+      "release_lag": "1-2 个月",
+      "page": "p.2 摘要第六、p.7-8",
+      "caliber": "proxy",
+      "repo_source": "东财 F10 逐只成立日期/规模（全历史回补，按基金全称去重）+ 东财新成立基金（近三年增量）",
+      "reason": "权益类=股票型+混合型；历史由 F10 逐只回补，同一基金 A/C 多份额按全称去重为基金口径"
+    },
+    {
+      "key": "l1_margin_yoy",
+      "dim": "leverage",
+      "name": "两融余额同比",
+      "formula": "两融余额（沪深京合计）同比增速",
+      "direction": -1,
+      "frequency": "日→月",
+      "source": "原文：WIND；本仓库：东方财富两融日频",
+      "release_lag": "T+1",
+      "page": "p.2 摘要第七、p.9-10",
+      "caliber": "exact",
+      "repo_source": "margin.margin_balance（2012-09 起）",
+      "reason": "2012-09 之前无数据；2010/2014/2023 口径扩容处同比会跳变"
+    },
+    {
+      "key": "l2_guarantee_ratio",
+      "dim": "leverage",
+      "name": "两融维持担保比例",
+      "formula": "两融平均维持担保比例（%）",
+      "direction": -1,
+      "frequency": "日→月",
+      "source": "原文：WIND；本仓库：东方财富两融日频",
+      "release_lag": "T+1",
+      "page": "p.2 摘要第七、p.9-10",
+      "caliber": "exact",
+      "repo_source": "margin.avg_guarantee_ratio（2012-09 起）",
+      "reason": "2012-09 之前无数据"
+    },
+    {
+      "key": "r1_vol_spread",
+      "dim": "risk",
+      "name": "股债年度波动差",
+      "formula": "股票年化波动率 − 债券年化波动率",
+      "direction": 1,
+      "frequency": "月（由日频收益滚动）",
+      "source": "原文：WIND（原文未指明债券标的）",
+      "release_lag": "T+0",
+      "page": "p.2 摘要第八、p.10",
+      "caliber": "proxy",
+      "repo_source": "中证全指（000985）＋ 中债-新综合指数",
+      "reason": "股票端为中证全指、非万得全A；债券端为中债-新综合财富指数（原文未指明债券标的）"
+    },
+    {
+      "key": "r2_equity_vol_3y",
+      "dim": "risk",
+      "name": "股票年化波动率（3Y）",
+      "formula": "股票指数月度收益的 36 个月滚动年化标准差",
+      "direction": -1,
+      "frequency": "月",
+      "source": "原文：WIND（未指明指数，假设为沪深300）",
+      "release_lag": "T+0",
+      "page": "p.2 摘要第八、p.10",
+      "caliber": "proxy",
+      "repo_source": "中证全指（000985）日收益",
+      "reason": "原文未指明指数；中证全指是现有可回补的全A口径，与万得全A仍有差异，只在时序分位上使用"
+    }
+  ],
+  "audit": [
+    {
+      "scope": "*",
+      "risk": "全样本分位/标准化：用整段历史算均值、标准差、分位",
+      "mitigation": "细分指标一律扩展窗口：`_expanding_z` + `_expanding_ecdf`，t 时只用 ≤t 的观测；分区阈值默认走 `pit_thresholds`（扩展分位）",
+      "residual": "已消除"
+    },
+    {
+      "scope": "*",
+      "risk": "winsorization / 去极值：若用全样本分位截尾会带入未来信息",
+      "mitigation": "本实现不做 winsorization；极端值只通过经验分布函数的秩位置体现",
+      "residual": "已消除"
+    },
+    {
+      "scope": "*",
+      "risk": "全样本权重拟合",
+      "mitigation": "五维权重固定 20%、维度内等权，不拟合；参数敏感性只调窗口，不调权重",
+      "residual": "已消除"
+    },
+    {
+      "scope": "*",
+      "risk": "分区阈值用全样本 P25/P75（原文做法）",
+      "mitigation": "默认不计算；仅 `mode=article_replication` 时生成，字段带 `lookahead_warning`，且不参与任何评估结论（默认路径已消除）",
+      "residual": "已消除"
+    },
+    {
+      "scope": "*",
+      "risk": "再平衡时点：信号与收益窗口重叠",
+      "mitigation": "信号取 t 时可得值，前瞻收益取 t→t+h；重叠样本另行标注，并给出块自举 p 值",
+      "residual": "已消除（块自举已实现；仍属描述性统计）"
+    },
+    {
+      "scope": "v1_macro_pe_deviation",
+      "risk": "GDP 属修订数据：初值、核实值、最终值不同",
+      "mitigation": "GDP 按 release_date（季度末+20天保守规则）对齐；PE 取乐咕全A中位数，月末 PIT",
+      "residual": "依赖保守滞后（发布日按季度末+20天规则，非官方日历）"
+    },
+    {
+      "scope": "v2_buffett",
+      "risk": "GDP 修订 + 总市值口径（含限售）随披露变化",
+      "mitigation": "GDP 同 v1；总市值按 market_monthly.release_date（月末+35天）对齐",
+      "residual": "依赖保守滞后（月报月末+35天）；总市值含限售"
+    },
+    {
+      "scope": "v3_pb_median",
+      "risk": "横截面指标若只取当前快照回填，会引入幸存者偏差",
+      "mitigation": "使用乐咕按历史逐日统计的全A中位数（非今日快照回填），不自行重建截面",
+      "residual": "已消除（数据源为历史统计值）"
+    },
+    {
+      "scope": "v4_broken_net",
+      "risk": "同上（PB 横截面）",
+      "mitigation": "同上：使用乐咕历史破净率统计，不用今日快照回填",
+      "residual": "已消除（数据源为历史统计值）"
+    },
+    {
+      "scope": "b1_erp_spread",
+      "risk": "84 个月滚动均值若用居中窗口会看未来",
+      "mitigation": "`_rolling_detrend` 用尾部窗口（`rolling` 默认右对齐），t 时只用 t-83…t",
+      "residual": "已消除（窗口内需满 84 个月，前 7 年不可用）"
+    },
+    {
+      "scope": "b2_dy_spread",
+      "risk": "同上 + 股息率按年度披露、有滞后",
+      "mitigation": "滚动尾部窗口 + 保守滞后 1 天；全A股息率口径已确认",
+      "residual": "已消除（口径近似已登记）"
+    },
+    {
+      "scope": "s1_breadth",
+      "risk": "52 周高点若含未来数据、或宽度分位用全样本",
+      "mitigation": "52 周高点只用 t 及以前收盘；宽度分位走扩展窗口；宽度用全市场快照聚合，历史段用逐股日K回补",
+      "residual": "已消除（历史回补为当前存续股票口径，存在幸存者偏差）"
+    },
+    {
+      "scope": "s2_concentration",
+      "risk": "横截面成交额只有当前快照",
+      "mitigation": "实时快照优先；历史段用逐股日K聚合回补（成交额前 5% 占比）",
+      "residual": "已消除（历史回补为当前存续股票口径，存在幸存者偏差）"
+    },
+    {
+      "scope": "s3_turnover",
+      "risk": "月报滞后 1 个月，若按所属月入库会提前使用",
+      "mitigation": "按 release_date（月末+35天）对齐，不用所属月",
+      "residual": "已消除（按 release_date 对齐；口径为市价总值）"
+    },
+    {
+      "scope": "s4_fund_issuance",
+      "risk": "幸存者偏差：只用今天存续的基金回看会高估历史发行",
+      "mitigation": "F10 逐只取成立日期/规模并按基金全称去重，保留全历史；日常增量仍走成立日接口",
+      "residual": "已消除（F10 仅能覆盖仍在库基金，历史早期可能漏掉已清盘基金）"
+    },
+    {
+      "scope": "l1_margin_yoy",
+      "risk": "两融 T+1 披露；口径扩容处同比跳变",
+      "mitigation": "按 1 天保守滞后；口径断点（2010/2014/2023）单独登记，不跨断点解读同比",
+      "residual": "依赖保守滞后"
+    },
+    {
+      "scope": "l2_guarantee_ratio",
+      "risk": "两融 T+1 披露",
+      "mitigation": "按 1 天保守滞后",
+      "residual": "依赖保守滞后"
+    },
+    {
+      "scope": "r1_vol_spread",
+      "risk": "滚动波动率若用居中窗口会看未来",
+      "mitigation": "尾部 36 个月窗口；债券端用中债-新综合指数收益（不用收益率变动冒名）",
+      "residual": "已消除（尾部窗口；指数口径近似已登记）"
+    },
+    {
+      "scope": "r2_equity_vol_3y",
+      "risk": "同上 + 指数口径（全A vs 沪深300）",
+      "mitigation": "尾部窗口；股票端固定中证全指（全A口径）",
+      "residual": "已消除（口径近似已登记）"
+    }
+  ],
+  "pit_rules": {
+    "lag_days": {
+      "cn10y": 0,
+      "margin_balance": 1,
+      "guarantee_ratio": 1,
+      "total_mcap": 0,
+      "pb_median": 0,
+      "broken_net": 1,
+      "dy_all_a": 1,
+      "breadth_pct": 1,
+      "index_drawdown": 0,
+      "concentration": 1,
+      "turnover": 0,
+      "fund_issuance": 1,
+      "equity_ret_all_a": 0,
+      "bond_ret": 1,
+      "pe_all_a": 0,
+      "pe_all_a_index": 0,
+      "amount_all_a": 0,
+      "gdp_yoy": 0,
+      "gdp_ttm": 0
+    },
+    "aligned": {
+      "cn10y": "T+0，按可用日对齐到周",
+      "margin_balance": "交易所 T+1，按可用日对齐到周",
+      "guarantee_ratio": "交易所 T+1，按可用日对齐到周",
+      "equity_ret_all_a": "日收益按周复利",
+      "index_drawdown": "收盘价滚动252日高点，T+0",
+      "amount_all_a": "日成交额按周求和",
+      "pe_all_a": "月频值按发布日 asof 到周",
+      "pb_median": "月频值按发布日 asof 到周",
+      "broken_net": "日频值 T+1 对齐到周",
+      "dy_all_a": "日频值 T+1 对齐到周",
+      "gdp_yoy": "按 release_date 对齐",
+      "gdp_ttm": "按 release_date 对齐",
+      "total_mcap": "按 release_date 对齐（月末+35天）",
+      "turnover": "高频成交额 ÷ 月报总市值（发布日对齐，分母月度）",
+      "bond_ret": "日收益 T+1 按周复利",
+      "fund_issuance": "成立日口径（T+1），4 周滚动求和",
+      "breadth_pct": "实时快照优先；历史段为逐股回补（存续股票口径），周频取周内均值",
+      "concentration": "成交额前5%占比；实时快照优先，历史段逐股回补，周频取周内均值",
+      "amount_total": "日成交额按周求和"
+    }
+  },
+  "coverage": {
+    "indicators_total": 14,
+    "usable": 14,
+    "missing": 0,
+    "usable_keys": [
+      "v1_macro_pe_deviation",
+      "v2_buffett",
+      "v3_pb_median",
+      "v4_broken_net",
+      "b1_erp_spread",
+      "b2_dy_spread",
+      "s1_breadth",
+      "s2_concentration",
+      "s3_turnover",
+      "s4_fund_issuance",
+      "l1_margin_yoy",
+      "l2_guarantee_ratio",
+      "r1_vol_spread",
+      "r2_equity_vol_3y"
+    ],
+    "missing_keys": [],
+    "declared_exact_usable": 6,
+    "declared_proxy_usable": 8,
+    "composite_latest": 1.0,
+    "rows": [
+      {
+        "key": "v1_macro_pe_deviation",
+        "dim": "valuation",
+        "name": "宏观估值偏离度",
+        "caliber": "proxy",
+        "status": "可用",
+        "page": "p.1 摘要第四、p.5",
+        "valid_months": 850,
+        "total_months": 1119,
+        "coverage": 0.7596067917783735,
+        "first": "2010-05-21",
+        "last": "2026-12-15",
+        "gaps": [
+          {
+            "start": "2005-01-07",
+            "end": "2010-05-14",
+            "periods": 269
+          }
+        ],
+        "reason": "PE 取全A中位数而非万得全A整体法（整体法 2011-06 才可回补，样本不足）；名义GDP由单季现价差分计算，发布日按季后20天保守规则"
+      },
+      {
+        "key": "v2_buffett",
+        "dim": "valuation",
+        "name": "巴菲特指标",
+        "caliber": "proxy",
+        "status": "可用",
+        "page": "p.1 摘要第四、p.5",
+        "valid_months": 651,
+        "total_months": 1119,
+        "coverage": 0.5817694369973191,
+        "first": "2014-04-11",
+        "last": "2026-12-15",
+        "gaps": [
+          {
+            "start": "2005-01-07",
+            "end": "2014-04-04",
+            "periods": 468
+          }
+        ],
+        "reason": "总市值为沪深合计、不含北交所，且是含限售的市价总值；月报滞后约1个月，按 release_date 对齐"
+      },
+      {
+        "key": "v3_pb_median",
+        "dim": "valuation",
+        "name": "全A PB 中位数",
+        "caliber": "exact",
+        "status": "可用",
+        "page": "p.1 摘要第四、p.5-6",
+        "valid_months": 957,
+        "total_months": 1119,
+        "coverage": 0.8552278820375335,
+        "first": "2008-04-11",
+        "last": "2026-12-15",
+        "gaps": [
+          {
+            "start": "2005-01-07",
+            "end": "2008-04-03",
+            "periods": 162
+          }
+        ],
+        "reason": "与原文同为全A个股 PB 横截面中位数；数据源非 WIND，但口径同义"
+      },
+      {
+        "key": "v4_broken_net",
+        "dim": "valuation",
+        "name": "全A 破净率",
+        "caliber": "exact",
+        "status": "可用",
+        "page": "p.1 摘要第四、p.6",
+        "valid_months": 963,
+        "total_months": 1119,
+        "coverage": 0.8605898123324397,
+        "first": "2008-02-29",
+        "last": "2026-12-15",
+        "gaps": [
+          {
+            "start": "2005-01-07",
+            "end": "2008-02-22",
+            "periods": 156
+          }
+        ],
+        "reason": "PB<1 个股数/全部A股数，与原文同义；只取 2005 以来日频聚合值"
+      },
+      {
+        "key": "b1_erp_spread",
+        "dim": "equity_bond",
+        "name": "ERP 股债利差",
+        "caliber": "proxy",
+        "status": "可用",
+        "page": "p.1 摘要第五、p.6-7",
+        "valid_months": 596,
+        "total_months": 1119,
+        "coverage": 0.5326184092940125,
+        "first": "2015-04-30",
+        "last": "2026-12-15",
+        "gaps": [
+          {
+            "start": "2005-01-07",
+            "end": "2015-04-24",
+            "periods": 523
+          }
+        ],
+        "reason": "PE 为中位数口径、非万得全A整体法，ERP 水平不可与原文比较；滚动 84 月剔趋势后只比时序位置"
+      },
+      {
+        "key": "b2_dy_spread",
+        "dim": "equity_bond",
+        "name": "股息率股债利差",
+        "caliber": "exact",
+        "status": "可用",
+        "page": "p.1 摘要第五、p.6-7",
+        "valid_months": 600,
+        "total_months": 1119,
+        "coverage": 0.5361930294906166,
+        "first": "2015-04-03",
+        "last": "2026-12-15",
+        "gaps": [
+          {
+            "start": "2005-01-07",
+            "end": "2015-03-27",
+            "periods": 519
+          }
+        ],
+        "reason": "全A近12个月股息率口径与原文一致；日频取月末值，滚动 84 月剔趋势"
+      },
+      {
+        "key": "s1_breadth",
+        "dim": "sentiment",
+        "name": "市场宽度（条件触发）",
+        "caliber": "exact",
+        "status": "可用",
+        "page": "p.2 摘要第六、p.8",
+        "valid_months": 867,
+        "total_months": 1119,
+        "coverage": 0.774798927613941,
+        "first": "2010-01-15",
+        "last": "2026-12-15",
+        "gaps": [
+          {
+            "start": "2005-01-07",
+            "end": "2010-01-08",
+            "periods": 252
+          }
+        ],
+        "reason": "历史段按当前存续股票回补，存在幸存者偏差；实时快照为全市场口径，二者不混用"
+      },
+      {
+        "key": "s2_concentration",
+        "dim": "sentiment",
+        "name": "成交集中度",
+        "caliber": "proxy",
+        "status": "可用",
+        "page": "p.2 摘要第六、p.7-8",
+        "valid_months": 867,
+        "total_months": 1119,
+        "coverage": 0.774798927613941,
+        "first": "2010-01-15",
+        "last": "2026-12-15",
+        "gaps": [
+          {
+            "start": "2005-01-07",
+            "end": "2010-01-08",
+            "periods": 252
+          }
+        ],
+        "reason": "原文未给集中度公式，本仓库固定为「成交额前5%个股占比」；历史段回补有幸存者偏差"
+      },
+      {
+        "key": "s3_turnover",
+        "dim": "sentiment",
+        "name": "换手率",
+        "caliber": "proxy",
+        "status": "可用",
+        "page": "p.2 摘要第六、p.7-8",
+        "valid_months": 806,
+        "total_months": 1119,
+        "coverage": 0.7202859696157283,
+        "first": "2011-03-25",
+        "last": "2026-12-15",
+        "gaps": [
+          {
+            "start": "2005-01-07",
+            "end": "2011-03-18",
+            "periods": 313
+          }
+        ],
+        "reason": "分母非自由流通市值，换手率水平偏低；月频与日频量纲已对齐（均为月度换手率）"
+      },
+      {
+        "key": "s4_fund_issuance",
+        "dim": "sentiment",
+        "name": "基金发行量",
+        "caliber": "proxy",
+        "status": "可用",
+        "page": "p.2 摘要第六、p.7-8",
+        "valid_months": 960,
+        "total_months": 1119,
+        "coverage": 0.8579088471849866,
+        "first": "2008-03-21",
+        "last": "2026-12-15",
+        "gaps": [
+          {
+            "start": "2005-01-07",
+            "end": "2008-03-14",
+            "periods": 159
+          }
+        ],
+        "reason": "权益类=股票型+混合型；历史由 F10 逐只回补，同一基金 A/C 多份额按全称去重为基金口径"
+      },
+      {
+        "key": "l1_margin_yoy",
+        "dim": "leverage",
+        "name": "两融余额同比",
+        "caliber": "exact",
+        "status": "可用",
+        "page": "p.2 摘要第七、p.9-10",
+        "valid_months": 649,
+        "total_months": 1119,
+        "coverage": 0.579982126899017,
+        "first": "2014-04-25",
+        "last": "2026-12-15",
+        "gaps": [
+          {
+            "start": "2005-01-07",
+            "end": "2014-04-18",
+            "periods": 470
+          }
+        ],
+        "reason": "2012-09 之前无数据；2010/2014/2023 口径扩容处同比会跳变"
+      },
+      {
+        "key": "l2_guarantee_ratio",
+        "dim": "leverage",
+        "name": "两融维持担保比例",
+        "caliber": "exact",
+        "status": "可用",
+        "page": "p.2 摘要第七、p.9-10",
+        "valid_months": 573,
+        "total_months": 1119,
+        "coverage": 0.5120643431635389,
+        "first": "2015-10-09",
+        "last": "2026-12-15",
+        "gaps": [
+          {
+            "start": "2005-01-07",
+            "end": "2015-09-30",
+            "periods": 546
+          }
+        ],
+        "reason": "2012-09 之前无数据"
+      },
+      {
+        "key": "r1_vol_spread",
+        "dim": "risk",
+        "name": "股债年度波动差",
+        "caliber": "proxy",
+        "status": "可用",
+        "page": "p.2 摘要第八、p.10",
+        "valid_months": 808,
+        "total_months": 1119,
+        "coverage": 0.7220732797140303,
+        "first": "2011-03-11",
+        "last": "2026-12-15",
+        "gaps": [
+          {
+            "start": "2005-01-07",
+            "end": "2011-03-04",
+            "periods": 311
+          }
+        ],
+        "reason": "股票端为中证全指、非万得全A；债券端为中债-新综合财富指数（原文未指明债券标的）"
+      },
+      {
+        "key": "r2_equity_vol_3y",
+        "dim": "risk",
+        "name": "股票年化波动率（3Y）",
+        "caliber": "proxy",
+        "status": "可用",
+        "page": "p.2 摘要第八、p.10",
+        "valid_months": 808,
+        "total_months": 1119,
+        "coverage": 0.7220732797140303,
+        "first": "2011-03-11",
+        "last": "2026-12-15",
+        "gaps": [
+          {
+            "start": "2005-01-07",
+            "end": "2011-03-04",
+            "periods": 311
+          }
+        ],
+        "reason": "原文未指明指数；中证全指是现有可回补的全A口径，与万得全A仍有差异，只在时序分位上使用"
+      }
+    ]
+  },
+  "evaluation_window": {
+    "composite_periods": 573,
+    "period_unit": "周",
+    "truncated_start": "2015-10-09",
+    "truncated_end": "2026-12-15",
+    "panel_start": "2005-01-07",
+    "panel_end": "2026-12-15"
+  },
+  "dimensions": {
+    "valuation": {
+      "legs": [
+        "v1_macro_pe_deviation",
+        "v2_buffett",
+        "v3_pb_median",
+        "v4_broken_net"
+      ],
+      "available_legs": [
+        "v1_macro_pe_deviation",
+        "v2_buffett",
+        "v3_pb_median",
+        "v4_broken_net"
+      ],
+      "complete": false,
+      "months": 651,
+      "ratio": 0.5817694369973191,
+      "first": "2014-04-11",
+      "last": "2026-12-15"
+    },
+    "equity_bond": {
+      "legs": [
+        "b1_erp_spread",
+        "b2_dy_spread"
+      ],
+      "available_legs": [
+        "b1_erp_spread",
+        "b2_dy_spread"
+      ],
+      "complete": false,
+      "months": 596,
+      "ratio": 0.5326184092940125,
+      "first": "2015-04-30",
+      "last": "2026-12-15"
+    },
+    "sentiment": {
+      "legs": [
+        "s1_breadth",
+        "s2_concentration",
+        "s3_turnover",
+        "s4_fund_issuance"
+      ],
+      "available_legs": [
+        "s1_breadth",
+        "s2_concentration",
+        "s3_turnover",
+        "s4_fund_issuance"
+      ],
+      "complete": false,
+      "months": 806,
+      "ratio": 0.7202859696157283,
+      "first": "2011-03-25",
+      "last": "2026-12-15"
+    },
+    "leverage": {
+      "legs": [
+        "l1_margin_yoy",
+        "l2_guarantee_ratio"
+      ],
+      "available_legs": [
+        "l1_margin_yoy",
+        "l2_guarantee_ratio"
+      ],
+      "complete": false,
+      "months": 573,
+      "ratio": 0.5120643431635389,
+      "first": "2015-10-09",
+      "last": "2026-12-15"
+    },
+    "risk": {
+      "legs": [
+        "r1_vol_spread",
+        "r2_equity_vol_3y"
+      ],
+      "available_legs": [
+        "r1_vol_spread",
+        "r2_equity_vol_3y"
+      ],
+      "complete": false,
+      "months": 808,
+      "ratio": 0.7220732797140303,
+      "first": "2011-03-11",
+      "last": "2026-12-15"
+    }
+  },
+  "thresholds": {
+    "point_in_time": {
+      "caliber": "point_in_time",
+      "kind": "full_evaluation",
+      "periods": 573,
+      "first": "2015-10-09",
+      "last": "2026-12-15",
+      "period_unit": "周",
+      "zones": {
+        "6m": {
+          "count": 392,
+          "all_mean": 0.030445895863437388,
+          "all_median": 0.02208272030256042,
+          "all_positive": 0.5688775510204082,
+          "bottom_count": 149,
+          "bottom_mean": 0.053451761804623424,
+          "bottom_median": 0.03626365190988157,
+          "bottom_positive": 0.6174496644295302,
+          "bottom_min": -0.15795444668597136,
+          "bottom_p10": -0.06820127853946098,
+          "bottom_max": 0.3682825198835238,
+          "top_count": 74,
+          "top_mean": 0.009629492587442067,
+          "top_median": 0.029250356301590452,
+          "top_positive": 0.6351351351351351,
+          "top_min": -0.2676278712282212,
+          "top_max": 0.2223815906622706,
+          "bottom_path": {
+            "count": 149,
+            "drawdown_median": -0.06141244366508403,
+            "drawdown_p10": -0.16258634924720378,
+            "drawdown_worst": -0.1971370640194956,
+            "runup_median": 0.09685759872187916,
+            "runup_worst": 0.3857847907282992
+          },
+          "top_path": {
+            "count": 74,
+            "drawdown_median": -0.04235955325708213,
+            "drawdown_p10": -0.2020611124068688,
+            "drawdown_worst": -0.26987704886503683,
+            "runup_median": 0.09268339495638289,
+            "runup_worst": 0.23168167964519104
+          }
+        },
+        "12m": {
+          "count": 366,
+          "all_mean": 0.06868943509273415,
+          "all_median": 0.06479233128812267,
+          "all_positive": 0.6010928961748634,
+          "bottom_count": 149,
+          "bottom_mean": 0.11939790422580318,
+          "bottom_median": 0.11424347552739045,
+          "bottom_positive": 0.7449664429530202,
+          "bottom_min": -0.26116881638995604,
+          "bottom_p10": -0.08822196562939237,
+          "bottom_max": 0.5644122951888391,
+          "top_count": 48,
+          "top_mean": 0.014280762550926791,
+          "top_median": 0.03779986647476752,
+          "top_positive": 0.6666666666666666,
+          "top_min": -0.19189289065466875,
+          "top_max": 0.15834058309388133,
+          "bottom_path": {
+            "count": 149,
+            "drawdown_median": -0.08434288709150772,
+            "drawdown_p10": -0.18131533106351233,
+            "drawdown_worst": -0.26116881638995604,
+            "runup_median": 0.1714601230979098,
+            "runup_worst": 0.5644122951888391
+          },
+          "top_path": {
+            "count": 48,
+            "drawdown_median": -0.0386634031919002,
+            "drawdown_p10": -0.15740569971137924,
+            "drawdown_worst": -0.19189289065466875,
+            "runup_median": 0.11211585097532906,
+            "runup_worst": 0.2782318582512304
+          }
+        },
+        "24m": {
+          "count": 314,
+          "all_mean": 0.10868126575304038,
+          "all_median": 0.03853268958116296,
+          "all_positive": 0.5382165605095541,
+          "bottom_count": 144,
+          "bottom_mean": 0.27024883984285064,
+          "bottom_median": 0.3350481003325453,
+          "bottom_positive": 0.7638888888888888,
+          "bottom_min": -0.28126619607603154,
+          "bottom_p10": -0.13092373133570107,
+          "bottom_max": 0.6911297700138097,
+          "top_count": 26,
+          "top_mean": -0.09489749101650428,
+          "top_median": -0.10552104527448375,
+          "top_positive": 0.038461538461538464,
+          "top_min": -0.16986690262876525,
+          "top_max": 0.001143339130636578,
+          "bottom_path": {
+            "count": 144,
+            "drawdown_median": -0.14106661157385691,
+            "drawdown_p10": -0.2581991182522543,
+            "drawdown_worst": -0.3034179259366139,
+            "runup_median": 0.4135349734345263,
+            "runup_worst": 0.7743980616280586
+          },
+          "top_path": {
+            "count": 26,
+            "drawdown_median": -0.1698179268636123,
+            "drawdown_p10": -0.2077243732499643,
+            "drawdown_worst": -0.23485604084718836,
+            "runup_median": 0.09893124965026423,
+            "runup_worst": 0.16241799782165844
+          }
+        }
+      },
+      "latest": 0.6191880646464315,
+      "latest_zone": 0.75,
+      "latest_rank": 0.9336823734729494,
+      "latest_q25": 0.40752335227588804,
+      "latest_q75": 0.5453486062960256,
+      "zone_counts": {
+        "bottom": 150,
+        "top": 87,
+        "neutral": 181,
+        "valid": 418
+      },
+      "episodes": [
+        {
+          "kind": "bottom",
+          "start": "2018-10-26",
+          "end": "2019-03-15",
+          "periods": 20,
+          "forward_return": 0.2235656406544908
+        },
+        {
+          "kind": "bottom",
+          "start": "2019-04-30",
+          "end": "2019-05-10",
+          "periods": 2,
+          "forward_return": 0.021524073542280586
+        },
+        {
+          "kind": "bottom",
+          "start": "2019-05-24",
+          "end": "2019-08-30",
+          "periods": 15,
+          "forward_return": 0.09430450581037042
+        },
+        {
+          "kind": "bottom",
+          "start": "2019-09-30",
+          "end": "2019-09-30",
+          "periods": 1,
+          "forward_return": 0.26220814350797284
+        },
+        {
+          "kind": "bottom",
+          "start": "2019-11-29",
+          "end": "2019-12-06",
+          "periods": 2,
+          "forward_return": 0.32935755270915257
+        },
+        {
+          "kind": "bottom",
+          "start": "2020-04-03",
+          "end": "2020-04-17",
+          "periods": 3,
+          "forward_return": 0.30153790338159703
+        },
+        {
+          "kind": "bottom",
+          "start": "2020-04-30",
+          "end": "2020-04-30",
+          "periods": 1,
+          "forward_return": 0.25256080644505396
+        },
+        {
+          "kind": "top",
+          "start": "2020-07-10",
+          "end": "2020-07-10",
+          "periods": 1,
+          "forward_return": 0.05488139229943956
+        },
+        {
+          "kind": "top",
+          "start": "2020-07-24",
+          "end": "2020-09-25",
+          "periods": 10,
+          "forward_return": 0.1285666473853131
+        },
+        {
+          "kind": "top",
+          "start": "2020-10-16",
+          "end": "2020-10-16",
+          "periods": 1,
+          "forward_return": 0.05832503779080467
+        },
+        {
+          "kind": "top",
+          "start": "2020-11-06",
+          "end": "2020-12-25",
+          "periods": 8,
+          "forward_return": 0.051349936208969105
+        },
+        {
+          "kind": "top",
+          "start": "2021-01-08",
+          "end": "2021-02-05",
+          "periods": 5,
+          "forward_return": 0.001207662888054184
+        },
+        {
+          "kind": "top",
+          "start": "2021-02-26",
+          "end": "2021-02-26",
+          "periods": 1,
+          "forward_return": -0.0271998889219196
+        },
+        {
+          "kind": "bottom",
+          "start": "2022-01-28",
+          "end": "2022-01-28",
+          "periods": 1,
+          "forward_return": -0.06495483646601574
+        },
+        {
+          "kind": "bottom",
+          "start": "2022-03-11",
+          "end": "2022-06-24",
+          "periods": 16,
+          "forward_return": -0.03577859457976296
+        },
+        {
+          "kind": "bottom",
+          "start": "2022-08-05",
+          "end": "2022-08-12",
+          "periods": 2,
+          "forward_return": -0.08917851454707759
+        },
+        {
+          "kind": "bottom",
+          "start": "2022-09-02",
+          "end": "2023-01-20",
+          "periods": 20,
+          "forward_return": -0.07401282531267461
+        },
+        {
+          "kind": "bottom",
+          "start": "2023-05-26",
+          "end": "2023-05-26",
+          "periods": 1,
+          "forward_return": -0.13406017848254737
+        },
+        {
+          "kind": "bottom",
+          "start": "2023-07-21",
+          "end": "2023-07-21",
+          "periods": 1,
+          "forward_return": -0.1743496844425152
+        },
+        {
+          "kind": "bottom",
+          "start": "2023-08-18",
+          "end": "2024-10-11",
+          "periods": 59,
+          "forward_return": -0.17698652131118842
+        },
+        {
+          "kind": "bottom",
+          "start": "2025-01-03",
+          "end": "2025-01-10",
+          "periods": 2,
+          "forward_return": 0.3086365163869187
+        },
+        {
+          "kind": "bottom",
+          "start": "2025-01-27",
+          "end": "2025-02-07",
+          "periods": 2,
+          "forward_return": 0.351095588505117
+        },
+        {
+          "kind": "bottom",
+          "start": "2025-04-30",
+          "end": "2025-04-30",
+          "periods": 1,
+          "forward_return": 0.39974715008142625
+        },
+        {
+          "kind": "top",
+          "start": "2025-07-18",
+          "end": "2026-07-24",
+          "periods": 53,
+          "forward_return": 0.11286872975961026
+        },
+        {
+          "kind": "top",
+          "start": "2026-08-07",
+          "end": "2026-09-24",
+          "periods": 8
+        },
+        {
+          "kind": "bottom",
+          "start": "2026-12-15",
+          "end": "2026-12-15",
+          "periods": 1
+        }
+      ],
+      "subsamples": {
+        "first_60pct": {
+          "start": "2015-10-09",
+          "end": "2022-06-17",
+          "count": 188,
+          "all_mean": 0.0707757837953786,
+          "all_median": 0.06463337543061898,
+          "all_positive": 0.6223404255319149,
+          "bottom_count": 60,
+          "bottom_mean": 0.1578052088012962,
+          "bottom_median": 0.17810524673869588,
+          "bottom_positive": 0.8666666666666667,
+          "bottom_min": -0.06495483646601574,
+          "bottom_p10": -0.015224643094154486,
+          "bottom_max": 0.36761902843488525,
+          "top_count": 26,
+          "top_mean": 0.052092863512118275,
+          "top_median": 0.05660321504512211,
+          "top_positive": 0.8461538461538461,
+          "top_min": -0.03733547974649054,
+          "top_max": 0.13768162811844875
+        },
+        "last_40pct": {
+          "start": "2022-06-24",
+          "end": "2026-12-15",
+          "count": 178,
+          "all_mean": 0.06648587578881751,
+          "all_median": 0.06749660530953028,
+          "all_positive": 0.5786516853932584,
+          "bottom_count": 89,
+          "bottom_mean": 0.09350533934344832,
+          "bottom_median": 0.08680448979784572,
+          "bottom_positive": 0.6629213483146067,
+          "bottom_min": -0.26116881638995604,
+          "bottom_p10": -0.1334540375664764,
+          "bottom_max": 0.5644122951888391,
+          "top_count": 22,
+          "top_mean": -0.030406265857754054,
+          "top_median": -0.03574444667417559,
+          "top_positive": 0.45454545454545453,
+          "top_min": -0.19189289065466875,
+          "top_max": 0.15834058309388133
+        }
+      },
+      "bootstrap": {
+        "horizon": "12m",
+        "count": 366,
+        "bottom_count": 149,
+        "observed_excess": 0.050708469133069034,
+        "null_mean": 0.0038715325250152947,
+        "p_value_one_sided": 0.16279069767441862,
+        "reps": 300,
+        "block": 52
+      },
+      "holdout": {
+        "cutoff": "2022-06-24",
+        "train_periods": 343,
+        "test_periods": 230,
+        "q25": 0.4087851088760208,
+        "q75": 0.5196474543192569,
+        "zone_counts": {
+          "bottom": 114,
+          "top": 59,
+          "neutral": 57
+        },
+        "horizon": "12m",
+        "stats": {
+          "count": 178,
+          "all_mean": 0.06648587578881751,
+          "all_median": 0.06749660530953028,
+          "all_positive": 0.5786516853932584,
+          "bottom_count": 107,
+          "bottom_mean": 0.11222396754225254,
+          "bottom_median": 0.10912966367822441,
+          "bottom_positive": 0.6822429906542056,
+          "bottom_min": -0.26116881638995604,
+          "bottom_p10": -0.13909200101950558,
+          "bottom_max": 0.5644122951888391,
+          "top_count": 20,
+          "top_mean": -0.047007358086204036,
+          "top_median": -0.0612378125172105,
+          "top_positive": 0.4,
+          "top_min": -0.19189289065466875,
+          "top_max": 0.1392414210139996
+        }
+      }
+    }
+  },
+  "latest_readings": {
+    "as_of": "2026-12-15",
+    "indicators": {
+      "v1_macro_pe_deviation": {
+        "name": "宏观估值偏离度",
+        "dim": "valuation",
+        "score": 0.5850746268656717,
+        "date": "2026-12-15"
+      },
+      "v2_buffett": {
+        "name": "巴菲特指标",
+        "dim": "valuation",
+        "score": 0.4950372208436724,
+        "date": "2026-12-15"
+      },
+      "v3_pb_median": {
+        "name": "全A PB 中位数",
+        "dim": "valuation",
+        "score": 0.7976618705035972,
+        "date": "2026-12-15"
+      },
+      "v4_broken_net": {
+        "name": "全A 破净率",
+        "dim": "valuation",
+        "score": 0.8989266547406082,
+        "date": "2026-12-15"
+      },
+      "b1_erp_spread": {
+        "name": "ERP 股债利差",
+        "dim": "equity_bond",
+        "score": 0.7283621837549934,
+        "date": "2026-12-15"
+      },
+      "b2_dy_spread": {
+        "name": "股息率股债利差",
+        "dim": "equity_bond",
+        "score": 0.6701986754966888,
+        "date": "2026-12-15"
+      },
+      "s1_breadth": {
+        "name": "市场宽度（条件触发）",
+        "dim": "sentiment",
+        "score": 1.0,
+        "date": "2026-12-15"
+      },
+      "s2_concentration": {
+        "name": "成交集中度",
+        "dim": "sentiment",
+        "score": 0.2465753424657534,
+        "date": "2026-12-15"
+      },
+      "s3_turnover": {
+        "name": "换手率",
+        "dim": "sentiment",
+        "score": 0.8844953173777316,
+        "date": "2026-12-15"
+      },
+      "s4_fund_issuance": {
+        "name": "基金发行量",
+        "dim": "sentiment",
+        "score": 0.8618834080717489,
+        "date": "2026-12-15"
+      },
+      "l1_margin_yoy": {
+        "name": "两融余额同比",
+        "dim": "leverage",
+        "score": 0.10696517412935325,
+        "date": "2026-12-15"
+      },
+      "l2_guarantee_ratio": {
+        "name": "两融维持担保比例",
+        "dim": "leverage",
+        "score": 0.7994505494505495,
+        "date": "2026-12-15"
+      },
+      "r1_vol_spread": {
+        "name": "股债年度波动差",
+        "dim": "risk",
+        "score": 0.6863966770508827,
+        "date": "2026-12-15"
+      },
+      "r2_equity_vol_3y": {
+        "name": "股票年化波动率（3Y）",
+        "dim": "risk",
+        "score": 0.31568016614745587,
+        "date": "2026-12-15"
+      }
+    },
+    "dimensions_strict": {
+      "valuation": 0.6941750932383873,
+      "equity_bond": 0.699280429625841,
+      "sentiment": 0.7482385169788085,
+      "leverage": 0.45320786178995137,
+      "risk": 0.5010384215991692
+    },
+    "dimensions_partial": {
+      "valuation": 0.6941750932383873,
+      "equity_bond": 0.699280429625841,
+      "sentiment": 0.7482385169788085,
+      "leverage": 0.45320786178995137,
+      "risk": 0.5010384215991692
+    },
+    "composite_strict": 0.6191880646464315,
+    "composite_strict_date": "2026-12-15",
+    "composite_partial": 0.6191880646464314,
+    "composite_partial_date": "2026-12-15"
+  },
+  "partial_reference": {
+    "caliber": "partial_reference",
+    "note": "非原文口径：维度内按可得腿等权、维度间按有效维度等权；仅作参考，禁止与原文数值比较",
+    "periods": 963,
+    "period_unit": "周",
+    "first": "2008-02-29",
+    "last": "2026-12-15",
+    "latest": 0.6191880646464314,
+    "latest_dimensions_used": 5,
+    "min_legs": 2,
+    "legs_used": {
+      "valuation": [
+        "v1_macro_pe_deviation",
+        "v2_buffett",
+        "v3_pb_median",
+        "v4_broken_net"
+      ],
+      "equity_bond": [
+        "b1_erp_spread",
+        "b2_dy_spread"
+      ],
+      "sentiment": [
+        "s1_breadth",
+        "s2_concentration",
+        "s3_turnover",
+        "s4_fund_issuance"
+      ],
+      "leverage": [
+        "l1_margin_yoy",
+        "l2_guarantee_ratio"
+      ],
+      "risk": [
+        "r1_vol_spread",
+        "r2_equity_vol_3y"
+      ]
+    },
+    "dimension_count_distribution": {
+      "1": 3,
+      "2": 152,
+      "3": 159,
+      "4": 49,
+      "5": 600
+    },
+    "dimension_count_breaks": [
+      {
+        "date": "2008-03-21",
+        "from": 1,
+        "to": 2
+      },
+      {
+        "date": "2011-03-11",
+        "from": 2,
+        "to": 3
+      },
+      {
+        "date": "2014-04-25",
+        "from": 3,
+        "to": 4
+      },
+      {
+        "date": "2015-04-03",
+        "from": 4,
+        "to": 5
+      }
+    ],
+    "percentile": {
+      "caliber": "point_in_time",
+      "kind": "percentile_only",
+      "periods": 963,
+      "first": "2008-02-29",
+      "last": "2026-12-15",
+      "zones": {},
+      "latest": 0.6191880646464314,
+      "latest_rank": 0.8535825545171339,
+      "latest_q25": 0.4168134477700772,
+      "latest_q75": 0.5871691320495656,
+      "latest_zone": 0.75,
+      "zone_counts": {
+        "bottom": 93,
+        "top": 279,
+        "neutral": 436
+      },
+      "note": "日频只给扩展分位与分区；前瞻收益评估仍用月频（收益面板为月频）"
+    }
+  },
+  "sensitivity": [
+    {
+      "min_months": 24,
+      "detrend_window": 60,
+      "composite_periods": 625,
+      "latest_score": 0.5946325748720308,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 84,
+      "composite_periods": 625,
+      "latest_score": 0.6187951779632223,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 120,
+      "composite_periods": 492,
+      "latest_score": 0.6044174102434665,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 60,
+      "composite_periods": 573,
+      "latest_score": 0.59502546155524,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 84,
+      "composite_periods": 573,
+      "latest_score": 0.6191880646464315,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 120,
+      "composite_periods": 440,
+      "latest_score": 0.6048102969266758,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 60,
+      "composite_periods": 521,
+      "latest_score": 0.5998491973300325,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 84,
+      "composite_periods": 521,
+      "latest_score": 0.6240118004212241,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 120,
+      "composite_periods": 388,
+      "latest_score": 0.6096340327014682,
+      "coverage_latest": 1.0
+    }
+  ],
+  "sensitivity_extended": [
+    {
+      "min_months": 24,
+      "detrend_window": 60,
+      "vol_window": 24,
+      "composite_periods": 625,
+      "latest_score": 0.5952130678920985,
+      "latest_rank": 0.9104,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 60,
+      "vol_window": 36,
+      "composite_periods": 625,
+      "latest_score": 0.5946325748720308,
+      "latest_rank": 0.912,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 60,
+      "vol_window": 60,
+      "composite_periods": 625,
+      "latest_score": 0.594657719422977,
+      "latest_rank": 0.9168,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 84,
+      "vol_window": 24,
+      "composite_periods": 625,
+      "latest_score": 0.6193756709832899,
+      "latest_rank": 0.9376,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 84,
+      "vol_window": 36,
+      "composite_periods": 625,
+      "latest_score": 0.6187951779632223,
+      "latest_rank": 0.9408,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 84,
+      "vol_window": 60,
+      "composite_periods": 625,
+      "latest_score": 0.6188203225141684,
+      "latest_rank": 0.9408,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 120,
+      "vol_window": 24,
+      "composite_periods": 492,
+      "latest_score": 0.6049979032635342,
+      "latest_rank": 0.8963414634146342,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 120,
+      "vol_window": 36,
+      "composite_periods": 492,
+      "latest_score": 0.6044174102434665,
+      "latest_rank": 0.9024390243902439,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 24,
+      "detrend_window": 120,
+      "vol_window": 60,
+      "composite_periods": 492,
+      "latest_score": 0.6044425547944127,
+      "latest_rank": 0.9044715447154471,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 60,
+      "vol_window": 24,
+      "composite_periods": 573,
+      "latest_score": 0.5956059545753077,
+      "latest_rank": 0.900523560209424,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 60,
+      "vol_window": 36,
+      "composite_periods": 573,
+      "latest_score": 0.59502546155524,
+      "latest_rank": 0.900523560209424,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 60,
+      "vol_window": 60,
+      "composite_periods": 573,
+      "latest_score": 0.5950506061061862,
+      "latest_rank": 0.9040139616055847,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 84,
+      "vol_window": 24,
+      "composite_periods": 573,
+      "latest_score": 0.6197685576664992,
+      "latest_rank": 0.9267015706806283,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 84,
+      "vol_window": 36,
+      "composite_periods": 573,
+      "latest_score": 0.6191880646464315,
+      "latest_rank": 0.9336823734729494,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 84,
+      "vol_window": 60,
+      "composite_periods": 573,
+      "latest_score": 0.6192132091973777,
+      "latest_rank": 0.9319371727748691,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 120,
+      "vol_window": 24,
+      "composite_periods": 440,
+      "latest_score": 0.6053907899467434,
+      "latest_rank": 0.884090909090909,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 120,
+      "vol_window": 36,
+      "composite_periods": 440,
+      "latest_score": 0.6048102969266758,
+      "latest_rank": 0.8909090909090909,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 36,
+      "detrend_window": 120,
+      "vol_window": 60,
+      "composite_periods": 440,
+      "latest_score": 0.6048354414776219,
+      "latest_rank": 0.8909090909090909,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 60,
+      "vol_window": 24,
+      "composite_periods": 521,
+      "latest_score": 0.6004296903501002,
+      "latest_rank": 0.8771593090211133,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 60,
+      "vol_window": 36,
+      "composite_periods": 521,
+      "latest_score": 0.5998491973300325,
+      "latest_rank": 0.8771593090211133,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 60,
+      "vol_window": 60,
+      "composite_periods": 521,
+      "latest_score": 0.5998743418809787,
+      "latest_rank": 0.8848368522072937,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 84,
+      "vol_window": 24,
+      "composite_periods": 521,
+      "latest_score": 0.6245922934412917,
+      "latest_rank": 0.9078694817658349,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 84,
+      "vol_window": 36,
+      "composite_periods": 521,
+      "latest_score": 0.6240118004212241,
+      "latest_rank": 0.9155470249520153,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 84,
+      "vol_window": 60,
+      "composite_periods": 521,
+      "latest_score": 0.6240369449721702,
+      "latest_rank": 0.9155470249520153,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 120,
+      "vol_window": 24,
+      "composite_periods": 388,
+      "latest_score": 0.6102145257215359,
+      "latest_rank": 0.9123711340206185,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 120,
+      "vol_window": 36,
+      "composite_periods": 388,
+      "latest_score": 0.6096340327014682,
+      "latest_rank": 0.9149484536082474,
+      "coverage_latest": 1.0
+    },
+    {
+      "min_months": 48,
+      "detrend_window": 120,
+      "vol_window": 60,
+      "composite_periods": 388,
+      "latest_score": 0.6096591772524144,
+      "latest_rank": 0.9175257731958762,
+      "coverage_latest": 1.0
+    }
+  ],
+  "leave_one_dim_out": [
+    {
+      "dropped": "valuation",
+      "label": "估值（宏观+市场）",
+      "periods": 573,
+      "latest_score": 0.6004413074984425,
+      "latest_rank": 0.9685863874345549
+    },
+    {
+      "dropped": "equity_bond",
+      "label": "股债比价",
+      "periods": 573,
+      "latest_score": 0.5991649734015791,
+      "latest_rank": 0.9790575916230366
+    },
+    {
+      "dropped": "sentiment",
+      "label": "交易结构情绪（负向）",
+      "periods": 573,
+      "latest_score": 0.5869254515633372,
+      "latest_rank": 0.8115183246073299
+    },
+    {
+      "dropped": "leverage",
+      "label": "杠杆程度",
+      "periods": 596,
+      "latest_score": 0.6606831153605515,
+      "latest_rank": 0.9060402684563759
+    },
+    {
+      "dropped": "risk",
+      "label": "风险比价",
+      "periods": 573,
+      "latest_score": 0.648725475408247,
+      "latest_rank": 0.9336823734729494
+    }
+  ],
+  "threshold_sensitivity": [
+    {
+      "top_q": 0.25,
+      "bottom_q": 0.75,
+      "bottom_share": 0.3588516746411483,
+      "top_share": 0.20813397129186603,
+      "latest_zone": 0.75,
+      "latest_q_low": 0.40752335227588804,
+      "latest_q_high": 0.5453486062960256
+    },
+    {
+      "top_q": 0.2,
+      "bottom_q": 0.8,
+      "bottom_share": 0.2799043062200957,
+      "top_share": 0.18899521531100477,
+      "latest_zone": 0.75,
+      "latest_q_low": 0.3948475933567365,
+      "latest_q_high": 0.5618723807973464
+    },
+    {
+      "top_q": 0.3,
+      "bottom_q": 0.7,
+      "bottom_share": 0.4258373205741627,
+      "top_share": 0.23205741626794257,
+      "latest_zone": 0.75,
+      "latest_q_low": 0.42290941937033494,
+      "latest_q_high": 0.5320331823564257
+    }
+  ],
+  "input_reasons": {}
+}

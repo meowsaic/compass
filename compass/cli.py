@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -529,6 +530,31 @@ def cmd_data(args: argparse.Namespace) -> None:
                 f"股票 {result['codes']} 只，失败 {result['failed']} 只"
             )
         return
+    if action == "backfill-fund-history":
+        from compass.sources import fund_issuance
+
+        result = fund_issuance.backfill_daily_history(
+            store,
+            workers=int(getattr(args, "workers", 6) or 6),
+            rate=float(getattr(args, "rate", 10.0) or 10.0),
+        )
+        if _json_output(args):
+            _print_json(result)
+        else:
+            print(
+                f"基金历史回补完成：{result['rows']} 个成立日，"
+                f"{result['first']} ~ {result['last']}，基金 {result['funds']} 只"
+            )
+        return
+    if action == "backfill-margin-history":
+        from compass.sources import margin
+
+        count = margin.backfill_pre_2012(store)
+        if _json_output(args):
+            _print_json({"rows": count})
+        else:
+            print(f"两融 2010-03 ~ 2012-09 回补完成：{count} 行")
+        return
     if action == "prune-runs":
         keep = args.keep if getattr(args, "keep", None) is not None else _config(args).artifact_runs_keep
         result = store.artifacts.prune_runs(keep, dry_run=bool(getattr(args, "dry_run", False)))
@@ -776,6 +802,20 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--limit", type=int, default=None, help="只处理前 N 只股票（调试/抽样用）")
     q.add_argument("--json", action="store_true")
     q.set_defaults(func=cmd_data)
+    q = dsub.add_parser(
+        "backfill-fund-history",
+        help="回补权益类基金成立日/成立规模全历史（逐只 F10，带断点续跑，约 15-25 分钟）",
+    )
+    q.add_argument("--workers", type=int, default=6)
+    q.add_argument("--rate", type=float, default=10.0, help="每秒请求数上限")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_data)
+    q = dsub.add_parser(
+        "backfill-margin-history",
+        help="用交易所公开汇总回补 2010-03 ~ 2012-09 的两融余额",
+    )
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_data)
     q = dsub.add_parser("repair-sw", help="审计/补全申万历史缺失估值字段")
     q.add_argument("--fill", action="store_true")
     q.add_argument("--json", action="store_true")
@@ -855,9 +895,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--freq",
-        choices=["monthly", "daily"],
+        choices=["monthly", "weekly", "daily"],
         default="monthly",
-        help="odds 频率：monthly（默认，原文口径）/ daily（交易日重算，窗口按月×21 换算）",
+        help="odds 频率：monthly（默认，原文口径）/ weekly / daily（按对应窗口换算）",
     )
     p.set_defaults(func=cmd_research)
 
@@ -874,7 +914,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _silence_sw_tls_warning() -> None:
+    """akshare 仅对申万宏源站点关闭证书校验，其 urllib3 警告会刷屏；只屏蔽该主机。"""
+    from urllib3.exceptions import InsecureRequestWarning
+
+    warnings.filterwarnings(
+        "ignore",
+        message=r"Unverified HTTPS request is being made to host 'www\.swsresearch\.com'\.",
+        category=InsecureRequestWarning,
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
+    _silence_sw_tls_warning()
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "cmd", None):

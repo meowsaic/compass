@@ -52,14 +52,26 @@ PARAM_GRID: dict[str, list[int]] = {
     "detrend_window": [60, 84, 120],
 }
 
-# 频率换算：原文窗口以月为单位（36 月=3 年、84 月=7 年），日频按 21 个交易日/月
-# 等价换算；年化因子与同比期数同步切换。
+# 频率换算：原文窗口以月为单位（36 月=3 年、84 月=7 年），周频按 52/12 周/月、
+# 日频按 21 交易日/月等价换算；年化因子、同比期数、前瞻持有期同步切换。
 FREQ_MONTHLY = "monthly"
+FREQ_WEEKLY = "weekly"
 FREQ_DAILY = "daily"
-FREQ_SCALE = {FREQ_MONTHLY: 1, FREQ_DAILY: 21}
-FREQ_ANNUALIZE = {FREQ_MONTHLY: 12, FREQ_DAILY: 252}
-FREQ_YOY = {FREQ_MONTHLY: 12, FREQ_DAILY: 252}
-FREQS = (FREQ_MONTHLY, FREQ_DAILY)
+FREQ_SCALE = {FREQ_MONTHLY: 1.0, FREQ_WEEKLY: 52.0 / 12.0, FREQ_DAILY: 21.0}
+FREQ_ANNUALIZE = {FREQ_MONTHLY: 12, FREQ_WEEKLY: 52, FREQ_DAILY: 252}
+FREQ_YOY = {FREQ_MONTHLY: 12, FREQ_WEEKLY: 52, FREQ_DAILY: 252}
+FREQS = (FREQ_MONTHLY, FREQ_WEEKLY, FREQ_DAILY)
+# 前瞻持有期：6/12/24 个月在周/日频下换算为对应期数
+FREQ_HORIZONS: dict[str, dict[str, int]] = {
+    FREQ_MONTHLY: {"6m": 6, "12m": 12, "24m": 24},
+    FREQ_WEEKLY: {"6m": 26, "12m": 52, "24m": 104},
+    FREQ_DAILY: {"6m": 126, "12m": 252, "24m": 504},
+}
+PARAM_LABEL = {
+    "min_months": "最小样本(月)",
+    "detrend_window": "剔趋势窗口(月)",
+    "vol_window": "波动窗口(月)",
+}
 
 # 没有发布日字段时的保守滞后（自然日）。取值原则：取公开披露规则的上限，宁晚不早。
 LAG_DAYS: dict[str, int] = {
@@ -254,8 +266,8 @@ SPEC: tuple[Indicator, ...] = (
         release_lag="1-2 个月",
         page="p.2 摘要第六、p.7-8",
         caliber="proxy",
-        repo_source="东财新成立基金募集份额（近三年，权益类）",
-        reason="接口仅保留近三年成立记录；权益类=股票型+混合型，原文未指明口径，历史长度显著短于其他输入",
+        repo_source="东财 F10 逐只成立日期/规模（全历史回补，按基金全称去重）+ 东财新成立基金（近三年增量）",
+        reason="权益类=股票型+混合型；历史由 F10 逐只回补，同一基金 A/C 多份额按全称去重为基金口径",
     ),
     Indicator(
         key="l1_margin_yoy",
@@ -367,9 +379,8 @@ AUDIT: tuple[LookAheadRisk, ...] = (
     LookAheadRisk(
         "*",
         "再平衡时点：信号与收益窗口重叠",
-        "信号取月末 t 的可得值，前瞻收益取 t+1…t+h，二者不重叠；"
-        "重叠样本另行标注、不做朴素显著性（显著性仍需 block bootstrap，未实现）",
-        "已消除",
+        "信号取 t 时可得值，前瞻收益取 t→t+h；重叠样本另行标注，并给出块自举 p 值",
+        "已消除（块自举已实现；仍属描述性统计）",
     ),
     LookAheadRisk(
         "v1_macro_pe_deviation",
@@ -410,14 +421,14 @@ AUDIT: tuple[LookAheadRisk, ...] = (
     LookAheadRisk(
         "s1_breadth",
         "52 周高点若含未来数据、或宽度分位用全样本",
-        "52 周高点只用 t 及以前收盘；宽度分位走扩展窗口；宽度用当日全市场快照聚合",
-        "仍不可用（历史区间为空，自部署日起积累）",
+        "52 周高点只用 t 及以前收盘；宽度分位走扩展窗口；宽度用全市场快照聚合，历史段用逐股日K回补",
+        "已消除（历史回补为当前存续股票口径，存在幸存者偏差）",
     ),
     LookAheadRisk(
         "s2_concentration",
         "横截面成交额只有当前快照",
-        "只允许逐日积累，不提供历史回填路径",
-        "仍不可用（历史不可回补，自部署日起积累）",
+        "实时快照优先；历史段用逐股日K聚合回补（成交额前 5% 占比）",
+        "已消除（历史回补为当前存续股票口径，存在幸存者偏差）",
     ),
     LookAheadRisk(
         "s3_turnover",
@@ -428,8 +439,8 @@ AUDIT: tuple[LookAheadRisk, ...] = (
     LookAheadRisk(
         "s4_fund_issuance",
         "幸存者偏差：只用今天存续的基金回看会高估历史发行",
-        "按成立日期归月并保留已清盘；月底数据次月才可用",
-        "仍不可用（接口仅保留近三年，历史起点受限）",
+        "F10 逐只取成立日期/规模并按基金全称去重，保留全历史；日常增量仍走成立日接口",
+        "已消除（F10 仅能覆盖仍在库基金，历史早期可能漏掉已清盘基金）",
     ),
     LookAheadRisk(
         "l1_margin_yoy",
@@ -492,6 +503,130 @@ def _daily_index(store: Store, panels: Panels) -> pd.DatetimeIndex:
     return _monthly_index(panels)
 
 
+def _weekly_index(store: Store, panels: Panels) -> pd.DatetimeIndex:
+    """周频日历：每个自然周最后一个交易日（W-FRI）；缺失时回退日频日历。"""
+    daily = pd.DatetimeIndex(_daily_index(store, panels)).sort_values().unique()
+    if len(daily) == 0:
+        return daily
+    s = pd.Series(daily, index=daily)
+    last = s.groupby(s.index.to_period("W-FRI")).max().sort_values()
+    return pd.DatetimeIndex(last.to_numpy()).unique()
+
+
+def _bucket_align(
+    raw: pd.Series | None,
+    calendar: pd.DatetimeIndex,
+    *,
+    lag_days: int = 0,
+    agg: str = "last",
+) -> pd.Series:
+    """把原始观测按「可用日」落到目标日历的区间里（PIT 对齐）。
+
+    - 观测日 + lag_days 得到可用日；可用日落在 (上一个日历日, 当日历日] 内即计入；
+    - `last` 取区间内最后一个观测，`mean` 取均值，`sum` 求和；
+    - 日历日开始前没有观测返回 NaN，不做前向填充到更早日期。
+    """
+    out = pd.Series(np.nan, index=calendar, dtype=float)
+    if raw is None or len(raw) == 0 or len(calendar) == 0:
+        return out
+    s = pd.to_numeric(raw, errors="coerce").dropna()
+    if s.empty:
+        return out
+    s = s.copy()
+    s.index = pd.to_datetime(s.index)
+    s = s.sort_index()
+    avail = s.index + pd.Timedelta(days=int(lag_days))
+    pos = calendar.searchsorted(avail, side="left")
+    mask = pos < len(calendar)
+    if not mask.any():
+        return out
+    pos = pos[mask]
+    vals = s.to_numpy(dtype=float)[mask]
+    if agg == "sum":
+        grouped = pd.Series(vals).groupby(pos).sum()
+        out.iloc[grouped.index.to_numpy()] = grouped.to_numpy()
+    elif agg == "mean":
+        grouped = pd.Series(vals).groupby(pos).mean()
+        out.iloc[grouped.index.to_numpy()] = grouped.to_numpy()
+    else:
+        out.iloc[pos] = vals
+    return out
+
+
+def _compound_bucket(
+    raw_ret: pd.Series | None,
+    calendar: pd.DatetimeIndex,
+    *,
+    lag_days: int = 0,
+) -> pd.Series:
+    """把高频收益按可用日复利到目标日历区间（如日收益→周收益/月收益）。"""
+    out = pd.Series(np.nan, index=calendar, dtype=float)
+    if raw_ret is None or len(raw_ret) == 0 or len(calendar) == 0:
+        return out
+    s = pd.to_numeric(raw_ret, errors="coerce").dropna()
+    if s.empty:
+        return out
+    s = s.copy()
+    s.index = pd.to_datetime(s.index)
+    s = s.sort_index()
+    avail = s.index + pd.Timedelta(days=int(lag_days))
+    pos = calendar.searchsorted(avail, side="left")
+    mask = pos < len(calendar)
+    if not mask.any():
+        return out
+    pos = pos[mask]
+    vals = (1.0 + s.to_numpy(dtype=float)[mask])
+    grouped = pd.Series(vals).groupby(pos).prod() - 1.0
+    out.iloc[grouped.index.to_numpy()] = grouped.to_numpy()
+    return out
+
+
+def _flow_rolling(
+    raw: pd.Series | None,
+    calendar: pd.DatetimeIndex,
+    *,
+    lag_days: int,
+    window: int,
+    release_dates: pd.Series | None = None,
+) -> pd.Series:
+    """日频流量（基金发行）按可用日归集后做滚动求和，抑制单日脉冲。
+
+    数据覆盖开始前保持 NaN；覆盖期内无成立的日期按 0 计。
+    """
+    out = pd.Series(np.nan, index=calendar, dtype=float)
+    if raw is None or len(raw) == 0 or len(calendar) == 0:
+        return out
+    s = pd.to_numeric(raw, errors="coerce").dropna()
+    if s.empty:
+        return out
+    s = s.copy()
+    s.index = pd.to_datetime(s.index)
+    s = s.sort_index()
+    if release_dates is not None:
+        rel = pd.to_datetime(release_dates, errors="coerce")
+        rel = rel.reindex(s.index)
+        avail = rel.fillna(s.index + pd.Timedelta(days=int(lag_days)))
+    else:
+        avail = s.index + pd.Timedelta(days=int(lag_days))
+    # 早于日历起点的历史流量不并入第一个日历点，避免把多年流量堆到首期
+    keep_start = pd.DatetimeIndex(avail) >= calendar[0]
+    if not keep_start.any():
+        return out
+    s = s[keep_start]
+    avail = pd.DatetimeIndex(avail)[keep_start]
+    pos = calendar.searchsorted(pd.DatetimeIndex(avail), side="left")
+    mask = pos < len(calendar)
+    if not mask.any():
+        return out
+    pos = pos[mask]
+    vals = s.to_numpy(dtype=float)[mask]
+    grouped = pd.Series(vals).groupby(pos).sum()
+    base = pd.Series(0.0, index=calendar, dtype=float)
+    base.iloc[: int(pos.min())] = np.nan
+    base.iloc[grouped.index.to_numpy()] = grouped.to_numpy()
+    return base.rolling(window, min_periods=window).sum()
+
+
 def _daily_series(frame: pd.DataFrame, column: str) -> pd.Series:
     """取日频原序列（date → value），不做任何聚合。"""
     if frame is None or frame.empty or column not in frame.columns:
@@ -499,6 +634,18 @@ def _daily_series(frame: pd.DataFrame, column: str) -> pd.Series:
     index = pd.to_datetime(frame["date"] if "date" in frame.columns else frame.index)
     values = pd.to_numeric(frame[column], errors="coerce")
     return pd.Series(values.to_numpy(), index=pd.DatetimeIndex(index)).dropna().sort_index()
+
+
+def _frame_series(frame: pd.DataFrame | None, column: str) -> pd.Series:
+    """从 load_frame 的索引/列结构里取原始序列（date → value）。"""
+    if frame is None or frame.empty or column not in frame.columns:
+        return pd.Series(dtype=float)
+    work = frame.reset_index()
+    date_col = "date" if "date" in work.columns else work.columns[0]
+    values = pd.to_numeric(work[column], errors="coerce")
+    index = pd.to_datetime(work[date_col], errors="coerce")
+    out = pd.Series(values.to_numpy(), index=pd.DatetimeIndex(index)).dropna().sort_index()
+    return out[~out.index.duplicated(keep="last")]
 
 
 def _monthly_series(raw: pd.Series) -> pd.Series:
@@ -581,26 +728,290 @@ def load_inputs(
 ) -> RawInputs:
     """按数据集逐个探测；缺失即记原因，不做跨源临时替代。
 
+    月频走原文口径的月末对齐；周频/日频走「可用日分桶」：日频源按滞后落到
+    周/日区间，低频源（GDP/月报/PE 中位数）按发布日 asof，基金发行按成立日
+    明细做滚动 1 个月求和（周频 4 周、日频 21 交易日），避免月频滞后。
+    """
+    if freq not in FREQS:
+        raise ValueError(f"未知频率 {freq!r}，只允许 {FREQS}")
+    if freq != FREQ_MONTHLY:
+        return _load_high_freq_inputs(store, panels, freq, data_dir=data_dir)
+    return _load_monthly_inputs(store, panels, data_dir=data_dir)
+
+
+def _load_high_freq_inputs(
+    store: Store,
+    panels: Panels,
+    freq: str,
+    *,
+    data_dir: str | None = None,
+) -> RawInputs:
+    """周频/日频输入：全部按「t 时可得」落到目标日历。"""
+    daily = freq == FREQ_DAILY
+    calendar = _daily_index(store, panels) if daily else _weekly_index(store, panels)
+    inputs = RawInputs(calendar=calendar)
+    unit = "交易日" if daily else "周"
+    flow_window = 21 if daily else 4
+
+    def set_level(key: str, raw: pd.Series | None, *, lag: int | None = None, agg: str = "last") -> None:
+        if raw is None or len(raw) == 0:
+            return
+        lag_days = LAG_DAYS.get(key, 1) if lag is None else lag
+        aligned = _bucket_align(raw, calendar, lag_days=lag_days, agg=agg).ffill()
+        if aligned.notna().any():
+            inputs.series[key] = aligned
+            inputs.reasons.pop(key, None)
+
+    # 10Y 国债
+    treasury = panels.treasury.copy() if panels.treasury is not None else pd.DataFrame()
+    if not treasury.empty and "cn10y" in treasury.columns:
+        treasury["date"] = pd.to_datetime(treasury["date"])
+        raw = pd.Series(
+            pd.to_numeric(treasury["cn10y"], errors="coerce").to_numpy(),
+            index=pd.DatetimeIndex(treasury["date"]),
+        ).dropna()
+        set_level("cn10y", raw, lag=0)
+        inputs.pit["cn10y"] = f"T+0，按可用日对齐到{unit}"
+    else:
+        inputs.reasons["cn10y"] = "panels.treasury 缺 cn10y"
+
+    # 两融（日频，2012-09 起；更早仅融资融券余额回补）
+    margin = store.market.load_frame("margin", "")
+    if not margin.empty:
+        set_level("margin_balance", _frame_series(margin, "margin_balance"), lag=1)
+        set_level("guarantee_ratio", _frame_series(margin, "avg_guarantee_ratio"), lag=1)
+        inputs.pit["margin_balance"] = f"交易所 T+1，按可用日对齐到{unit}"
+        inputs.pit["guarantee_ratio"] = f"交易所 T+1，按可用日对齐到{unit}"
+    else:
+        inputs.reasons["margin_balance"] = "margin 数据集为空"
+        inputs.reasons["guarantee_ratio"] = "margin 数据集为空"
+
+    # 全A 指数（中证全指 000985）
+    equity = store.market.load_frame("cs_index_long", ref="000985")
+    if equity.empty:
+        for key in ("equity_ret_all_a", "index_drawdown"):
+            inputs.reasons[key] = "cs_index_long/000985 为空"
+    else:
+        close = _frame_series(equity, "close")
+        if len(close) > 0:
+            drawdown = close / close.rolling(252, min_periods=252).max() - 1.0
+            set_level("index_drawdown", drawdown, lag=0)
+            rets = close.pct_change()
+            if daily:
+                aligned_ret = _bucket_align(rets, calendar, lag_days=0, agg="last")
+            else:
+                aligned_ret = _compound_bucket(rets, calendar, lag_days=0)
+            inputs.series["equity_ret_all_a"] = aligned_ret
+            inputs.pit["equity_ret_all_a"] = "日收益" if daily else "日收益按周复利"
+            inputs.pit["index_drawdown"] = "收盘价滚动252日高点，T+0"
+            inputs.reasons.pop("equity_ret_all_a", None)
+            inputs.reasons.pop("index_drawdown", None)
+        amount = _frame_series(equity, "amount")
+        if len(amount) > 0:
+            inputs.series["amount_all_a"] = _bucket_align(
+                amount, calendar, lag_days=0, agg="last" if daily else "sum"
+            )
+            inputs.pit["amount_all_a"] = "日成交额" if daily else "日成交额按周求和"
+        pe_index = _frame_series(equity, "pe")
+        if len(pe_index) > 0:
+            set_level("pe_all_a_index", pe_index, lag=0)
+
+    # 乐咕全A估值：PE/PB 中位数为月频，按可用日 asof；破净率/股息率为日频
+    lg = store.market.load_frame("lg_valuation", ref="all_a")
+    if lg.empty:
+        for key in ("pb_median", "broken_net", "dy_all_a", "pe_all_a"):
+            inputs.reasons[key] = "lg_valuation/all_a 为空"
+    else:
+        set_level("pe_all_a", _frame_series(lg, "pe_ttm_median"), lag=0)
+        set_level("pb_median", _frame_series(lg, "pb_median"), lag=0)
+        broken = _frame_series(lg, "broken_net_ratio") * 100.0
+        set_level("broken_net", broken, lag=1)
+        set_level("dy_all_a", _frame_series(lg, "dy"), lag=1)
+        for key in ("pe_all_a", "pb_median", "broken_net", "dy_all_a"):
+            if key in inputs.series:
+                inputs.reasons.pop(key, None)
+                inputs.pit[key] = (
+                    "月频值按发布日 asof 到" + unit if key in ("pe_all_a", "pb_median")
+                    else f"日频值 T+1 对齐到{unit}"
+                )
+
+    # 季度 GDP：发布日 PIT
+    gdp_long = store.market.load_series("macro_cn", with_release=True)
+    if gdp_long.empty:
+        inputs.reasons["gdp_yoy"] = "macro_cn 为空"
+        inputs.reasons["gdp_ttm"] = "macro_cn 为空"
+    else:
+        for field, key in (("gdp_yoy_nominal", "gdp_yoy"), ("gdp_ttm", "gdp_ttm")):
+            sub = gdp_long[gdp_long["field"] == field]
+            if sub.empty:
+                continue
+            inputs.series[key] = _pit_align(
+                sub.set_index("date")["value"], sub.set_index("date")["available_date"], calendar
+            )
+            inputs.pit[key] = "按 release_date 对齐"
+            inputs.reasons.pop(key, None)
+
+    # 月度股市总市值（发布日 PIT），用于巴菲特指标与日频换手率分母
+    monthly = store.market.load_series("market_monthly", with_release=True)
+    monthly_turnover = None
+    if monthly.empty:
+        inputs.reasons["total_mcap"] = "market_monthly 为空"
+        inputs.reasons["turnover"] = "market_monthly 为空"
+    else:
+        for field, key in (("total_mcap", "total_mcap"), ("turnover_mcap", "turnover")):
+            sub = monthly[monthly["field"] == field]
+            if sub.empty:
+                continue
+            aligned = _pit_align(
+                sub.set_index("date")["value"], sub.set_index("date")["available_date"], calendar
+            )
+            if key == "turnover":
+                monthly_turnover = aligned
+            else:
+                inputs.series[key] = aligned
+                inputs.reasons.pop(key, None)
+            inputs.pit[key] = "按 release_date 对齐（月末+35天）"
+
+    # 中债-新综合指数日收益
+    bond = store.market.load_frame("bond_index")
+    if bond.empty:
+        inputs.reasons["bond_ret"] = "bond_index 为空"
+    else:
+        close = _frame_series(bond, "close")
+        if len(close) > 0:
+            rets = close.pct_change()
+            if daily:
+                inputs.series["bond_ret"] = _bucket_align(
+                    rets, calendar, lag_days=LAG_DAYS["bond_ret"], agg="last"
+                )
+            else:
+                inputs.series["bond_ret"] = _compound_bucket(
+                    rets, calendar, lag_days=LAG_DAYS["bond_ret"]
+                )
+            inputs.pit["bond_ret"] = "日收益 T+1" if daily else "日收益 T+1 按周复利"
+            inputs.reasons.pop("bond_ret", None)
+
+    # 基金发行：优先用成立日明细（全历史）做滚动 1 个月求和；没有则退回月度接口值
+    fund_daily = store.market.load_frame("fund_issuance_daily", "")
+    if not fund_daily.empty:
+        raw_shares = _frame_series(fund_daily, "shares_equity")
+        if len(raw_shares) > 0:
+            inputs.series["fund_issuance"] = _flow_rolling(
+                raw_shares, calendar, lag_days=1, window=flow_window
+            )
+            inputs.pit["fund_issuance"] = (
+                f"成立日口径（T+1），{'21 交易日' if daily else '4 周'}滚动求和"
+            )
+            inputs.reasons.pop("fund_issuance", None)
+    else:
+        fund = store.market.load_frame("fund_issuance", "")
+        if not fund.empty:
+            col = "shares_equity" if "shares_equity" in fund.columns else None
+            if col:
+                set_level("fund_issuance", _frame_series(fund, col), lag=1)
+                inputs.pit["fund_issuance"] = "月度接口值按可用日 asof（接口仅保留近三年）"
+        else:
+            inputs.reasons["fund_issuance"] = "fund_issuance 为空"
+
+    # 全市场快照 + 历史回补：宽度/集中度/成交额
+    live = store.market.load_frame("market_snapshot", "")
+    history = store.market.load_frame("market_snapshot_history", "")
+
+    def combined_field(column: str) -> pd.Series:
+        live_s = _frame_series(live, column) if not live.empty else pd.Series(dtype=float)
+        hist_s = _frame_series(history, column) if not history.empty else pd.Series(dtype=float)
+        if len(live_s) == 0:
+            return hist_s
+        if len(hist_s) == 0:
+            return live_s
+        return live_s.combine_first(hist_s)
+
+    if len(live) == 0 and len(history) == 0:
+        inputs.reasons["breadth_pct"] = "market_snapshot 与历史回补均为空"
+        inputs.reasons["concentration"] = "market_snapshot 与历史回补均为空"
+    else:
+        breadth = combined_field("breadth_pct")
+        conc = combined_field("concentration")
+        amount_total = combined_field("amount_total")
+        if len(breadth) > 0:
+            set_level("breadth_pct", breadth, lag=LAG_DAYS["breadth_pct"], agg="last" if daily else "mean")
+            inputs.pit["breadth_pct"] = (
+                "实时快照优先；历史段为逐股回补（存续股票口径）" + ("，周频取周内均值" if not daily else "")
+            )
+        if len(conc) > 0:
+            set_level("concentration", conc, lag=LAG_DAYS["concentration"], agg="last" if daily else "mean")
+            inputs.pit["concentration"] = (
+                "成交额前5%占比；实时快照优先，历史段逐股回补" + ("，周频取周内均值" if not daily else "")
+            )
+        if len(amount_total) > 0:
+            amount_aligned = _bucket_align(
+                amount_total,
+                calendar,
+                lag_days=1,
+                agg="last" if daily else "sum",
+            ).ffill()
+            inputs.series["amount_all_a"] = amount_aligned
+            inputs.series["amount_total"] = amount_aligned
+            inputs.pit["amount_total"] = "日成交额" if daily else "日成交额按周求和"
+            # 换手率：日/周成交额 ÷ 按发布日对齐的月报总市值（分母月度、分子高频）
+            if "total_mcap" in inputs.series and amount_aligned.notna().any():
+                ratio = amount_aligned / inputs.series["total_mcap"].replace(0.0, np.nan)
+                if ratio.notna().any():
+                    inputs.series["turnover"] = ratio.ffill()
+                    inputs.pit["turnover"] = "高频成交额 ÷ 月报总市值（发布日对齐，分母月度）"
+                    inputs.reasons.pop("turnover", None)
+            if "turnover" not in inputs.series and monthly_turnover is not None:
+                inputs.series["turnover"] = monthly_turnover.ffill()
+                inputs.reasons.pop("turnover", None)
+
+    if "turnover" not in inputs.series and monthly_turnover is not None:
+        inputs.series["turnover"] = monthly_turnover.ffill()
+        inputs.reasons.pop("turnover", None)
+
+    # 仍未取到的输入显式登记
+    fallback = {
+        "pe_all_a": "无可得全A PE",
+        "gdp_yoy": "无可得名义GDP同比",
+        "gdp_ttm": "无可得名义GDP TTM",
+        "total_mcap": "无可得全A总市值",
+        "pb_median": "无可得全A PB 中位数",
+        "broken_net": "无可得全A 破净率",
+        "dy_all_a": "无可得全A 股息率",
+        "breadth_pct": "无全市场涨跌家数",
+        "index_drawdown": "无全A指数日线",
+        "concentration": "无个股成交额横截面",
+        "turnover": "无全A成交额与市值",
+        "fund_issuance": "无新成立基金发行份额",
+        "bond_ret": "无债券指数",
+        "equity_ret_all_a": "无全A指数日线",
+    }
+    for key, reason in fallback.items():
+        if inputs.get(key) is None:
+            inputs.reasons.setdefault(key, reason)
+    if data_dir:
+        # CSV 补数按月度模板设计，日频/周频不混用，避免把月度序列错当高频输入
+        inputs.reasons["_data_dir"] = "日频/周频模式不应用月度 CSV 补数"
+    return inputs
+
+
+def _load_monthly_inputs(
+    store: Store,
+    panels: Panels,
+    data_dir: str | None = None,
+) -> RawInputs:
+    """月频输入（原文口径）：按月聚合、按发布日/保守滞后 asof 到月末。
+
     数据来源与口径（对应 SPEC.repo_source）：
     - `cs_index_long/000985`：中证全指日线（close/amount/pe）→ 回撤、波动、可选整体法 PE；
     - `lg_valuation`：乐咕全A PB 中位数、破净率、股息率、PE 中位数；
     - `macro_cn`：季度名义 GDP（release_date 时点对齐）；
     - `market_monthly`：沪深月报总市值/成交额（release_date 时点对齐）；
     - `bond_index`：中债-新综合指数；
-    - `fund_issuance`：新成立基金月度募集份额；
-    - `market_snapshot`：全市场个股快照聚合（宽度/集中度/日频 PB 与 PE 中位数/全A 市值）。
-
-    `freq="daily"` 时按交易日对齐：日频源直投，低频源按发布日 asof；
-    全A 总市值/换手/PB 中位数在日频下优先用逐日快照，历史段用月报与乐咕衔接
-    （口径接近但不完全相同，拼接规则写在 `inputs.pit`）。
-
-    `data_dir` 给出时，用目录下用户填好的 CSV 覆盖/补充（本地运行包），
-    合并规则见 `odds_data.merge_inputs`：GDP 必须有发布日，其余按保守滞后 asof。
+    - `fund_issuance` / `fund_issuance_daily`：新成立基金发行份额；
+    - `market_snapshot` / `market_snapshot_history`：全市场宽度/集中度/成交额。
     """
-    if freq not in FREQS:
-        raise ValueError(f"未知频率 {freq!r}，只允许 {FREQS}")
-    daily = freq == FREQ_DAILY
-    calendar = _daily_index(store, panels) if daily else _monthly_index(panels)
+    daily = False
+    calendar = _monthly_index(panels)
     inputs = RawInputs(calendar=calendar)
 
     def prep(frame: pd.DataFrame, column: str, key: str) -> pd.Series | None:
@@ -741,14 +1152,32 @@ def load_inputs(
             )
             inputs.pit["bond_ret"] = "日收益" if daily else "日收益月度复利"
 
-    # 新成立基金：按成立日期归月，取权益类份额（月频源，日频下按可用日 asof）
+    # 新成立基金：优先用成立日明细按月汇总（全历史）；没有则退回月度接口值
+    fund_daily = store.market.load_frame("fund_issuance_daily", "")
     fund = store.market.load_frame("fund_issuance")
-    if fund.empty:
-        inputs.reasons["fund_issuance"] = "fund_issuance 为空：先刷新新发基金"
-    else:
-        column = "shares_equity" if "shares_equity" in fund.columns else "shares_all"
-        inputs.series["fund_issuance"] = prep(fund, column, "fund_issuance")
-        inputs.pit["fund_issuance"] = f"{column}，按成立日归月，T+1"
+    if not fund_daily.empty and "shares_equity" in fund_daily.columns:
+        raw_fund = _frame_series(fund_daily, "shares_equity")
+        if len(raw_fund) > 0:
+            months = pd.period_range(
+                raw_fund.index.min().to_period("M"), raw_fund.index.max().to_period("M"), freq="M"
+            ).to_timestamp("M")
+            monthly_fund = (
+                raw_fund.groupby(raw_fund.index.to_period("M").to_timestamp("M"))
+                .sum()
+                .reindex(months, fill_value=0.0)
+            )
+            aligned_fund = _bucket_align(monthly_fund, calendar, lag_days=1, agg="last").ffill()
+            if aligned_fund.notna().any():
+                inputs.series["fund_issuance"] = aligned_fund
+                inputs.pit["fund_issuance"] = "成立日明细按月汇总（T+1 可用，全历史）"
+                inputs.reasons.pop("fund_issuance", None)
+    if "fund_issuance" not in inputs.series:
+        if fund.empty:
+            inputs.reasons["fund_issuance"] = "fund_issuance 为空：先刷新新发基金"
+        else:
+            column = "shares_equity" if "shares_equity" in fund.columns else "shares_all"
+            inputs.series["fund_issuance"] = prep(fund, column, "fund_issuance")
+            inputs.pit["fund_issuance"] = f"{column}，按成立日归月，T+1"
 
     # 全市场快照：宽度/集中度（部署日起逐日积累）；日频模式下再补充日频估值与市值
     snap = store.market.load_frame("market_snapshot")
@@ -944,9 +1373,9 @@ def compute_indicators(
         raise ValueError(f"未知频率 {freq!r}，只允许 {tuple(FREQ_SCALE)}")
     p = {**PARAMS, **(params or {})}
     scale = FREQ_SCALE[freq]
-    min_periods = p["min_months"] * scale
-    detrend_window = p["detrend_window"] * scale
-    vol_window = p["vol_window"] * scale
+    min_periods = int(round(p["min_months"] * scale))
+    detrend_window = int(round(p["detrend_window"] * scale))
+    vol_window = int(round(p["vol_window"] * scale))
     annualize = FREQ_ANNUALIZE[freq]
     yoy_periods = FREQ_YOY[freq]
     cal = inputs.calendar
@@ -1220,6 +1649,412 @@ def _zone_stats(zone: pd.Series, ret: pd.Series, horizon: int) -> dict[str, Any]
     }
 
 
+def _index_price(store: Store) -> pd.Series | None:
+    """中证全指（000985）日收盘价；没有则返回 None（测试/旧库回退面板收益）。"""
+    frame = store.market.load_frame("cs_index_long", ref="000985")
+    if frame is None or frame.empty or "close" not in frame.columns:
+        return None
+    s = _frame_series(frame, "close")
+    if len(s) == 0:
+        return None
+    return s
+
+
+def _price_from_panels(panels: Panels, calendar: pd.DatetimeIndex) -> pd.Series | None:
+    """回退：用面板里的沪深300月收益合成价格序列（仅无 000985 时使用）。"""
+    ret = getattr(panels, "ret", None)
+    if ret is None or "cs:000300" not in getattr(ret, "columns", []):
+        return None
+    r = pd.to_numeric(ret["cs:000300"], errors="coerce").reindex(calendar)
+    if r.notna().sum() == 0:
+        return None
+    return (1.0 + r.fillna(0.0)).cumprod()
+
+
+def _series_stats(values: pd.Series) -> dict[str, Any]:
+    if len(values) == 0:
+        return {"count": 0}
+    arr = values.to_numpy(dtype=float)
+    return {
+        "count": int(len(arr)),
+        "mean": float(np.mean(arr)),
+        "median": float(np.median(arr)),
+        "positive": float((arr > 0).mean()),
+        "min": float(np.min(arr)),
+        "p10": float(np.quantile(arr, 0.10)),
+        "p90": float(np.quantile(arr, 0.90)),
+        "max": float(np.max(arr)),
+    }
+
+
+def _zone_return_stats(zone: pd.Series, fwd: pd.Series) -> dict[str, Any]:
+    joined = pd.concat([zone.rename("zone"), fwd.rename("fwd")], axis=1, sort=False).dropna()
+    if joined.empty:
+        return {"count": 0}
+    bottom = joined[joined["zone"] >= 0.75]["fwd"]
+    top = joined[joined["zone"] <= 0.25]["fwd"]
+    all_stats = _series_stats(joined["fwd"])
+    bottom_stats = _series_stats(bottom)
+    top_stats = _series_stats(top)
+    return {
+        "count": all_stats.get("count", 0),
+        "all_mean": all_stats.get("mean"),
+        "all_median": all_stats.get("median"),
+        "all_positive": all_stats.get("positive"),
+        "bottom_count": bottom_stats.get("count", 0),
+        "bottom_mean": bottom_stats.get("mean"),
+        "bottom_median": bottom_stats.get("median"),
+        "bottom_positive": bottom_stats.get("positive"),
+        "bottom_min": bottom_stats.get("min"),
+        "bottom_p10": bottom_stats.get("p10"),
+        "bottom_max": bottom_stats.get("max"),
+        "top_count": top_stats.get("count", 0),
+        "top_mean": top_stats.get("mean"),
+        "top_median": top_stats.get("median"),
+        "top_positive": top_stats.get("positive"),
+        "top_min": top_stats.get("min"),
+        "top_max": top_stats.get("max"),
+    }
+
+
+def _path_risk(price: pd.Series, dates: pd.DatetimeIndex, horizon: int) -> dict[str, Any]:
+    """信号后 h 期内的路径风险：底部区最大回撤、顶部区最大上行。"""
+    if price is None or len(price) == 0 or len(dates) == 0:
+        return {"count": 0}
+    arr = price.to_numpy(dtype=float)
+    positions = {d: i for i, d in enumerate(price.index)}
+    drawdowns: list[float] = []
+    runups: list[float] = []
+    for day in dates:
+        i = positions.get(pd.Timestamp(day))
+        if i is None or i + horizon >= len(arr):
+            continue
+        seg = arr[i + 1 : i + horizon + 1]
+        if len(seg) < horizon or np.isnan(seg).any() or not (arr[i] > 0):
+            continue
+        drawdowns.append(float(np.min(seg) / arr[i] - 1.0))
+        runups.append(float(np.max(seg) / arr[i] - 1.0))
+    if not drawdowns:
+        return {"count": 0}
+    return {
+        "count": len(drawdowns),
+        "drawdown_median": float(np.median(drawdowns)),
+        "drawdown_p10": float(np.quantile(drawdowns, 0.10)),
+        "drawdown_worst": float(np.min(drawdowns)),
+        "runup_median": float(np.median(runups)),
+        "runup_worst": float(np.max(runups)),
+    }
+
+
+def _signal_episodes(zone: pd.Series, price: pd.Series | None, horizon: int) -> list[dict[str, Any]]:
+    """连续信号带清单（全带记账，不做事件挑选）。"""
+    episodes: list[dict[str, Any]] = []
+    current: float | None = None
+    start = None
+    prev = None
+    for day, value in zone.dropna().items():
+        if current is None or value != current:
+            if current in (0.75, 0.25) and start is not None and prev is not None:
+                episodes.append(_episode_row(current, start, prev, price, horizon))
+            current = float(value) if value in (0.75, 0.25) else None
+            start = day if current is not None else None
+        prev = day
+    if current in (0.75, 0.25) and start is not None and prev is not None:
+        episodes.append(_episode_row(current, start, prev, price, horizon))
+    return episodes
+
+
+def _episode_row(
+    kind: float, start: Any, end: Any, price: pd.Series | None, horizon: int
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "kind": "bottom" if kind >= 0.75 else "top",
+        "start": str(pd.Timestamp(start).date()),
+        "end": str(pd.Timestamp(end).date()),
+        "periods": None,
+    }
+    if price is not None and len(price) > 0:
+        pos = price.index.get_loc(pd.Timestamp(start))
+        if pos + horizon < len(price):
+            p0, p1 = price.iloc[pos], price.iloc[pos + horizon]
+            if p0 > 0 and not np.isnan(p1):
+                row["forward_return"] = float(p1 / p0 - 1.0)
+    return row
+
+
+def _block_bootstrap(
+    zone: pd.Series,
+    fwd: pd.Series,
+    block: int,
+    *,
+    reps: int = 300,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """循环块自举：检验底部区前瞻收益均值是否显著高于全样本（重叠样本稳健）。"""
+    joined = pd.concat([zone.rename("zone"), fwd.rename("fwd")], axis=1, sort=False).dropna()
+    mask = (joined["zone"] >= 0.75).to_numpy()
+    values = joined["fwd"].to_numpy(dtype=float)
+    n = len(values)
+    if n < max(block * 2, 30) or mask.sum() < 5:
+        return {"count": int(n), "bottom_count": int(mask.sum()), "note": "样本不足，不做自举"}
+    observed = float(values[mask].mean() - values.mean())
+    rng = np.random.default_rng(seed)
+    block = max(1, int(block))
+    n_blocks = int(np.ceil(n / block))
+    excesses = 0
+    null_diffs: list[float] = []
+    for _ in range(reps):
+        starts = rng.integers(0, n, size=n_blocks)
+        idx = (starts[:, None] + np.arange(block)[None, :]) % n
+        sample = values[idx.ravel()[:n]]
+        diff = float(sample[mask].mean() - sample.mean())
+        null_diffs.append(diff)
+        if diff >= observed:
+            excesses += 1
+    return {
+        "count": int(n),
+        "bottom_count": int(mask.sum()),
+        "observed_excess": observed,
+        "null_mean": float(np.mean(null_diffs)),
+        "p_value_one_sided": float((excesses + 1) / (reps + 1)),
+        "reps": int(reps),
+        "block": block,
+    }
+
+
+def evaluate_composite(
+    composite: pd.Series,
+    price: pd.Series | None,
+    *,
+    horizons: dict[str, int],
+    min_periods: int,
+    period_unit: str = "期",
+) -> dict[str, Any]:
+    """时点可用口径的完整评估：全带收益分布、路径风险、信号区间、子样本/自举。"""
+    valid = composite.dropna()
+    result: dict[str, Any] = {
+        "caliber": MODE_PIT,
+        "kind": "full_evaluation",
+        "periods": int(len(valid)),
+        "first": str(valid.index.min().date()) if len(valid) else None,
+        "last": str(valid.index.max().date()) if len(valid) else None,
+        "period_unit": period_unit,
+        "zones": {},
+    }
+    if len(valid) < min_periods:
+        result["note"] = f"有效{period_unit} {len(valid)} < {min_periods}，时点可用口径不计算分区统计"
+        return result
+
+    q25 = valid.expanding(min_periods=min_periods).quantile(0.25)
+    q75 = valid.expanding(min_periods=min_periods).quantile(0.75)
+    zone = pd.Series(np.nan, index=valid.index, dtype=float)
+    zone[valid >= q75] = 0.75
+    zone[valid <= q25] = 0.25
+    zone[zone.isna()] = 0.5
+    zone[q25.isna() | q75.isna()] = np.nan
+    rank = _expanding_ecdf(valid, min_periods)
+    result.update(
+        {
+            "latest": float(valid.iloc[-1]),
+            "latest_zone": float(zone.dropna().iloc[-1]) if len(zone.dropna()) else None,
+            "latest_rank": float(rank.dropna().iloc[-1]) if len(rank.dropna()) else None,
+            "latest_q25": float(q25.dropna().iloc[-1]) if len(q25.dropna()) else None,
+            "latest_q75": float(q75.dropna().iloc[-1]) if len(q75.dropna()) else None,
+            "zone_counts": {
+                "bottom": int((zone == 0.75).sum()),
+                "top": int((zone == 0.25).sum()),
+                "neutral": int((zone == 0.5).sum()),
+                "valid": int(zone.notna().sum()),
+            },
+        }
+    )
+
+    p = None
+    if price is not None and len(price) > 0:
+        p = pd.to_numeric(price, errors="coerce")
+        p = p[~p.index.duplicated(keep="last")].sort_index()
+        p = p.reindex(p.index.union(valid.index)).ffill().reindex(valid.index)
+    for label, horizon in horizons.items():
+        if p is not None:
+            fwd = p.shift(-horizon) / p - 1.0
+        else:
+            fwd = pd.Series(dtype=float, index=valid.index)
+        stats = _zone_return_stats(zone.reindex(valid.index), fwd.reindex(valid.index))
+        bottom_dates = zone.index[zone == 0.75]
+        top_dates = zone.index[zone == 0.25]
+        stats["bottom_path"] = _path_risk(p, bottom_dates, horizon) if p is not None else {"count": 0}
+        stats["top_path"] = _path_risk(p, top_dates, horizon) if p is not None else {"count": 0}
+        result["zones"][label] = stats
+
+    mid_label = "12m" if "12m" in horizons else next(iter(horizons))
+    mid_h = horizons[mid_label]
+    episodes = _signal_episodes(zone, p, mid_h)
+    for episode in episodes:
+        # 用打卡区间长度回填 periods（日频/周频/月频的期数由 zone 序列直接数）
+        kind = 0.75 if episode["kind"] == "bottom" else 0.25
+        seg = zone.loc[pd.Timestamp(episode["start"]) : pd.Timestamp(episode["end"])]
+        episode["periods"] = int((seg == kind).sum())
+    result["episodes"] = episodes
+
+    # 子样本：按时间 60/40 切分（仅作为稳定性参考，不参与选参）
+    cut_pos = max(1, int(len(valid) * 0.6))
+    split_date = valid.index[min(cut_pos, len(valid) - 1)]
+    for label, sub in (("first_60pct", zone[zone.index < split_date]), ("last_40pct", zone[zone.index >= split_date])):
+        if p is not None:
+            fwd = (p.shift(-mid_h) / p - 1.0).reindex(sub.index)
+        else:
+            fwd = pd.Series(dtype=float, index=sub.index)
+        stats = _zone_return_stats(sub, fwd)
+        result.setdefault("subsamples", {})[label] = {
+            "start": str(sub.index.min().date()) if len(sub) else None,
+            "end": str(sub.index.max().date()) if len(sub) else None,
+            **stats,
+        }
+
+    if p is not None:
+        fwd_mid = (p.shift(-mid_h) / p - 1.0).reindex(valid.index)
+        result["bootstrap"] = {
+            "horizon": mid_label,
+            **_block_bootstrap(zone, fwd_mid, mid_h),
+        }
+
+    # 伪样本外：前 60% 拟合阈值后冻结，后 40% 只做应用（阈值不随测试期更新）
+    cut_idx = max(1, int(len(valid) * 0.6))
+    if len(valid) > cut_idx + 5:
+        train, test = valid.iloc[:cut_idx], valid.iloc[cut_idx:]
+        q_low, q_high = float(train.quantile(0.25)), float(train.quantile(0.75))
+        frozen_zone = pd.Series(0.5, index=test.index, dtype=float)
+        frozen_zone[test >= q_high] = 0.75
+        frozen_zone[test <= q_low] = 0.25
+        frozen_fwd = (
+            (p.shift(-mid_h) / p - 1.0).reindex(test.index) if p is not None else pd.Series(dtype=float)
+        )
+        result["holdout"] = {
+            "cutoff": str(test.index.min().date()),
+            "train_periods": int(len(train)),
+            "test_periods": int(len(test)),
+            "q25": q_low,
+            "q75": q_high,
+            "zone_counts": {
+                "bottom": int((frozen_zone == 0.75).sum()),
+                "top": int((frozen_zone == 0.25).sum()),
+                "neutral": int((frozen_zone == 0.5).sum()),
+            },
+            "horizon": mid_label,
+            "stats": _zone_return_stats(frozen_zone, frozen_fwd),
+        }
+    return result
+
+
+def extended_sensitivity(
+    inputs: RawInputs,
+    grid: dict[str, list[int]] | None = None,
+    *,
+    freq: str = FREQ_MONTHLY,
+) -> list[dict[str, Any]]:
+    """扩展参数敏感性：最小样本 × 剔趋势窗口 × 波动窗口（只看读数稳定性）。"""
+    grid = grid or {
+        "min_months": PARAM_GRID["min_months"],
+        "detrend_window": PARAM_GRID["detrend_window"],
+        "vol_window": [24, 36, 60],
+    }
+    scale = FREQ_SCALE[freq]
+    rows: list[dict[str, Any]] = []
+    for min_months in grid["min_months"]:
+        for detrend_window in grid["detrend_window"]:
+            for vol_window in grid["vol_window"]:
+                params = {
+                    "min_months": min_months,
+                    "detrend_window": detrend_window,
+                    "vol_window": vol_window,
+                }
+                scores = compute_indicators(inputs, params, freq=freq)
+                built = build_composite(scores, inputs.calendar)
+                comp = built["composite"].dropna()
+                min_periods = int(round(min_months * scale))
+                latest_rank = None
+                if len(comp) >= min_periods:
+                    rank = _expanding_ecdf(comp, min_periods)
+                    latest_rank = float(rank.dropna().iloc[-1]) if len(rank.dropna()) else None
+                rows.append(
+                    {
+                        "min_months": min_months,
+                        "detrend_window": detrend_window,
+                        "vol_window": vol_window,
+                        "composite_periods": int(len(comp)),
+                        "latest_score": float(comp.iloc[-1]) if len(comp) else None,
+                        "latest_rank": latest_rank,
+                        "coverage_latest": float(built["coverage"].dropna().iloc[-1])
+                        if len(built["coverage"].dropna())
+                        else 0.0,
+                    }
+                )
+    return rows
+
+
+def leave_one_dim_out(
+    scores: dict[str, pd.Series], cal: pd.DatetimeIndex, *, freq: str = FREQ_MONTHLY
+) -> list[dict[str, Any]]:
+    """逐维剔除检验：去掉某一维后剩余四维等权，看最新读数与历史位置变化。"""
+    scale = FREQ_SCALE[freq]
+    min_periods = int(round(PARAMS["min_months"] * scale))
+    dim_scores = {}
+    for dim in DIM_ORDER:
+        keys = [item.key for item in SPEC if item.dim == dim]
+        dim_scores[dim] = pd.concat({k: scores[k].reindex(cal) for k in keys}, axis=1).mean(
+            axis=1, skipna=False
+        )
+    frame = pd.concat(dim_scores, axis=1)
+    rows: list[dict[str, Any]] = []
+    for dropped in DIM_ORDER:
+        kept = [d for d in DIM_ORDER if d != dropped]
+        comp = frame[kept].mean(axis=1, skipna=False).dropna()
+        rank_value = None
+        if len(comp) >= min_periods:
+            rank = _expanding_ecdf(comp, min_periods)
+            rank_value = float(rank.dropna().iloc[-1]) if len(rank.dropna()) else None
+        rows.append(
+            {
+                "dropped": dropped,
+                "label": DIM_LABEL.get(dropped, dropped),
+                "periods": int(len(comp)),
+                "latest_score": float(comp.iloc[-1]) if len(comp) else None,
+                "latest_rank": rank_value,
+            }
+        )
+    return rows
+
+
+def threshold_sensitivity(
+    composite: pd.Series, *, min_periods: int, pairs: tuple[tuple[float, float], ...] = ((0.25, 0.75), (0.2, 0.8), (0.3, 0.7))
+) -> list[dict[str, Any]]:
+    """分区阈值敏感性：只报告分区占比与最新分区，不喂收益。"""
+    valid = composite.dropna()
+    rows: list[dict[str, Any]] = []
+    if len(valid) < min_periods:
+        return rows
+    for low_q, high_q in pairs:
+        q_low = valid.expanding(min_periods=min_periods).quantile(low_q)
+        q_high = valid.expanding(min_periods=min_periods).quantile(high_q)
+        zone = pd.Series(np.nan, index=valid.index, dtype=float)
+        zone[valid >= q_high] = 0.75
+        zone[valid <= q_low] = 0.25
+        zone[zone.isna()] = 0.5
+        zone[q_low.isna() | q_high.isna()] = np.nan
+        rows.append(
+            {
+                "top_q": low_q,
+                "bottom_q": high_q,
+                "bottom_share": float((zone == 0.75).sum() / max(1, zone.notna().sum())),
+                "top_share": float((zone == 0.25).sum() / max(1, zone.notna().sum())),
+                "latest_zone": float(zone.dropna().iloc[-1]) if len(zone.dropna()) else None,
+                "latest_q_low": float(q_low.dropna().iloc[-1]) if len(q_low.dropna()) else None,
+                "latest_q_high": float(q_high.dropna().iloc[-1]) if len(q_high.dropna()) else None,
+            }
+        )
+    return rows
+
+
 def pit_thresholds(composite: pd.Series, ret: pd.Series, min_months: int = 36) -> dict[str, Any]:
     """**默认口径**：扩展窗口分位，t 时只用 ≤t 的合成读数决定分区。
 
@@ -1459,34 +2294,41 @@ def run_odds_research(
 ) -> dict[str, Any]:
     """默认 `mode=point_in_time`：只算时点可用口径。
 
-    `freq="daily"` 用交易日历重算同一套指标：窗口按月×21 换算，低频输入按发布日
-    asof；日频只输出读数与扩展分位，不做前瞻收益（收益面板是月频）。
-    `mode=article_replication` 需要显式指定，且只额外追加一份带警告的对照基线。
+    `freq="weekly"/"daily"` 用周/交易日历重算同一套指标：窗口按月×52/12 或 ×21
+    换算，日频源按可用日分桶、低频源按发布日 asof；所有频率都用中证全指（000985）
+    价格做前瞻收益，并输出全带分布、路径风险、信号区间、子样本与块自举检验。
+    `mode=article_replication` 仅月频、需显式指定，且只追加带警告的对照基线。
     """
     if mode not in MODES:
         raise ValueError(f"未知口径 {mode!r}，只允许 {MODES}")
     if freq not in FREQS:
         raise ValueError(f"未知频率 {freq!r}，只允许 {FREQS}")
-    if freq == FREQ_DAILY and mode == MODE_ARTICLE:
-        raise ValueError("日频模式只做 PIT 读数：article_replication 依赖月频收益面板，不适用")
+    if freq != FREQ_MONTHLY and mode == MODE_ARTICLE:
+        raise ValueError("周频/日频只做 PIT 口径：article_replication 依赖月频收益面板，不适用")
     p = {**PARAMS, **(params or {})}
     scale = FREQ_SCALE[freq]
-    min_periods = p["min_months"] * scale
+    min_periods = int(round(p["min_months"] * scale))
     inputs = load_inputs(store, panels, data_dir=data_dir, freq=freq)
     scores = compute_indicators(inputs, p, freq=freq)
     cal = inputs.calendar
     built = build_composite(scores, cal, allow_partial=True)
-    rows = coverage_table(scores, cal, gap_min=GAP_MIN_MONTHS * scale)
+    rows = coverage_table(scores, cal, gap_min=int(round(GAP_MIN_MONTHS * scale)))
 
     ret = (
         panels.ret["cs:000300"].dropna()
         if "cs:000300" in getattr(panels.ret, "columns", [])
         else pd.Series(dtype=float)
     )
-    if freq == FREQ_MONTHLY:
-        baseline = pit_thresholds(built["composite"], ret, p["min_months"])
-    else:
-        baseline = percentile_snapshot(built["composite"], min_periods, unit="交易日")
+    price = _index_price(store)
+    price_source = "中证全指 000985 日收盘"
+    if price is None:
+        price = _price_from_panels(panels, cal)
+        price_source = "面板沪深300月收益合成（000985 缺失）"
+    horizons = FREQ_HORIZONS[freq]
+    period_unit = {FREQ_MONTHLY: "月", FREQ_WEEKLY: "周", FREQ_DAILY: "交易日"}[freq]
+    baseline = evaluate_composite(
+        built["composite"], price, horizons=horizons, min_periods=min_periods, period_unit=period_unit
+    )
 
     # 运行期可算 vs 声明口径：CSV 补数后指标可算，但「同口径」仍只指定义一致的数据源
     usable = [r for r in rows if r["valid_months"] > 0]
@@ -1496,7 +2338,6 @@ def run_odds_research(
     composite_valid = built["composite"].dropna()
     coverage_latest = float(built["coverage"].dropna().iloc[-1]) if len(built["coverage"].dropna()) else 0.0
     partial = built.get("partial")
-    period_unit = "交易日" if freq == FREQ_DAILY else "月"
     partial_summary = _partial_summary(partial, cal, period_unit=period_unit) if partial else None
     if partial_summary:
         # 参考读数也给一份扩展分位：strict 未齐备时，这是唯一能看到「当前在历史什么位置」的入口。
@@ -1510,6 +2351,8 @@ def run_odds_research(
         "data_as_of": str(cal.max().date()) if len(cal) else None,
         "frequency": freq,
         "min_periods": min_periods,
+        "horizons": horizons,
+        "price_source": price_source,
         "config_version": str(config.get("meta", {}).get("version", "")),
         "caliber_mode": mode,
         "evaluable": mode == MODE_PIT,
@@ -1546,6 +2389,9 @@ def run_odds_research(
         "latest_readings": latest,
         "partial_reference": partial_summary,
         "sensitivity": sensitivity_table(inputs, freq=freq),
+        "sensitivity_extended": extended_sensitivity(inputs, freq=freq),
+        "leave_one_dim_out": leave_one_dim_out(scores, cal, freq=freq),
+        "threshold_sensitivity": threshold_sensitivity(built["composite"], min_periods=min_periods),
         "input_reasons": inputs.reasons,
     }
     if mode == MODE_ARTICLE:
@@ -1576,20 +2422,29 @@ def _render(payload: dict[str, Any]) -> str:
     pit = payload["thresholds"]["point_in_time"]
     freq = payload.get("frequency", FREQ_MONTHLY)
     daily = freq == FREQ_DAILY
+    weekly = freq == FREQ_WEEKLY
+    period_short = "日" if daily else ("周" if weekly else "月")
     unit = win.get("period_unit", "月")
-    title = (
-        "# 综合赔率指标：日频读数（point-in-time）"
-        if daily
-        else "# 综合赔率指标：时点可用版本（point-in-time）"
-    )
+    if daily:
+        title = "# 综合赔率指标：日频读数与全带评估（point-in-time）"
+    elif weekly:
+        title = "# 综合赔率指标：周频读数与全带评估（point-in-time）"
+    else:
+        title = "# 综合赔率指标：时点可用版本（point-in-time）"
     scale = FREQ_SCALE.get(freq, 1)
+    scale_note = (
+        "日频按 21 交易日/月换算，年化因子 252"
+        if daily
+        else ("周频按 52/12 周/月换算，年化因子 52" if weekly else "月频按原文口径")
+    )
     lines = [
         title,
         "",
         f"- 生成时间：{payload['generated_at']}；数据截止：{payload['data_as_of']}",
-        f"- 频率：`{freq}`；窗口换算：{json.dumps(payload['params'], ensure_ascii=False)} 月 × {scale}"
-        f" → 最小样本 {payload['min_periods']} {unit}（日频按 21 交易日/月换算，年化因子 252）",
+        f"- 频率：`{freq}`；窗口换算：{json.dumps(payload['params'], ensure_ascii=False)} 月 × {scale:.2f}"
+        f" → 最小样本 {payload['min_periods']} {unit}（{scale_note}）",
         f"- 口径模式：`{payload['caliber_mode']}`（阈值/标准化/权重只用 ≤决策时点 的数据）",
+        f"- 前瞻收益价格序列：{payload.get('price_source', '—')}；持有期：{payload.get('horizons', {})}",
         f"- 细分指标：{cov['indicators_total']} 项；可算 {cov['usable']}"
         f"（同口径 {cov['declared_exact_usable']}、口径近似 {cov['declared_proxy_usable']}）、缺失 {cov['missing']}",
         f"- 合成读数覆盖率（最新）：{cov['composite_latest']:.0%}",
@@ -1597,10 +2452,11 @@ def _render(payload: dict[str, Any]) -> str:
         f"（{win['composite_periods']} {unit}）；日历区间 {win['panel_start'] or '—'} ~ {win['panel_end'] or '—'}",
         "- 口径说明：缺数据的指标返回 NaN，不做代理填充、不做维度归一化；代理版本在 `odds_proxy.py`，单独产物。",
     ]
-    if daily:
+    if daily or weekly:
         lines.append(
-            "- 日频限制：GDP（季）、基金发行（月）、全A PB/PE 中位数历史段（月）按发布日 asof，"
-            "日内不新增信息；日频只给读数与扩展分位，前瞻收益评估仍看月频产物。"
+            "- 高频限制：GDP（季）、全A PE/PB 中位数（月）、月报总市值（发布滞后约 1 个月）"
+            "按发布日 asof；基金发行按成立日明细滚动 1 个月求和；宽度/集中度/成交额为逐股日 K 回补"
+            "（存续股票口径，存在幸存者偏差）。"
         )
     lines += [
         "",
@@ -1639,14 +2495,14 @@ def _render(payload: dict[str, Any]) -> str:
         "",
         "## 1. 14 项细分指标规格与覆盖",
         "",
-        f"| # | 细分指标 | 维度 | 方向 | 频率 | 原文页 | 口径 | 有效{'日' if daily else '月'} | 覆盖率 | 首末有效 | 缺失区间 |",
+        f"| # | 细分指标 | 维度 | 方向 | 频率 | 原文页 | 口径 | 有效{period_short} | 覆盖率 | 首末有效 | 缺失区间 |",
         "|---|---|---|---|---|---|---|---:|---:|---|---|",
     ]
     for i, row in enumerate(cov["rows"], 1):
         direction = "+" if SPEC_BY_KEY[row["key"]].direction > 0 else "−"
         span = f"{row['first'] or '—'} ~ {row['last'] or '—'}"
         gaps = (
-            "；".join(f"{g['start']}~{g['end']}({g['periods']}{'日' if daily else '月'})" for g in row["gaps"])
+            "；".join(f"{g['start']}~{g['end']}({g['periods']}{period_short})" for g in row["gaps"])
             or "—"
         )
         lines.append(
@@ -1662,7 +2518,7 @@ def _render(payload: dict[str, Any]) -> str:
 
     lines += ["", "## 3. 维度状态", ""]
     lines += [
-        f"| 维度 | 可得腿 | 有效{'日' if daily else '月'} | 覆盖 | 首末有效 | 全区间完整 |",
+        f"| 维度 | 可得腿 | 有效{period_short} | 覆盖 | 首末有效 | 全区间完整 |",
         "|---|---|---:|---:|---|---|",
     ]
     for dim, status in payload["dimensions"].items():
@@ -1680,7 +2536,7 @@ def _render(payload: dict[str, Any]) -> str:
         scope = "全局" if item["scope"] == "*" else SPEC_BY_KEY[item["scope"]].name
         lines.append(f"| {scope} | {item['risk']} | {item['mitigation']} | {item['residual']} |")
 
-    lines += ["", "## 5. 阈值（时点可用口径）", ""]
+    lines += ["", "## 5. 时点可用分区与全带评估", ""]
     rank_txt = "—" if pit.get("latest_rank") is None else f"{pit['latest_rank']:.0%}"
     zone_txt = "—" if pit.get("latest_zone") is None else f"{pit['latest_zone']:.2f}"
     q_txt = (
@@ -1688,15 +2544,7 @@ def _render(payload: dict[str, Any]) -> str:
         if pit.get("latest_q25") is None or pit.get("latest_q75") is None
         else f"{pit['latest_q25']:.4f} / {pit['latest_q75']:.4f}"
     )
-    if pit.get("kind") == "percentile_only" and "latest_rank" in pit:
-        lines += [
-            f"- 有效{unit} {pit['periods']}（{pit['first']} ~ {pit['last']}）",
-            f"- 最新读数：{_num(pit.get('latest'))}；扩展分位：{rank_txt}；当期分区：{zone_txt}",
-            f"- 当期扩展阈值 Q25/Q75：{q_txt}",
-            f"- 分区计数：{pit['zone_counts']}",
-            "- 日频不做前瞻收益：持有期与胜率评估请看月频产物（`research --what odds`）。",
-        ]
-    elif pit.get("note"):
+    if pit.get("note"):
         lines.append(f"- {pit['note']}。")
         if (part := payload.get("partial_reference")) is not None:
             pct = part.get("percentile") or {}
@@ -1705,35 +2553,97 @@ def _render(payload: dict[str, Any]) -> str:
                     f"- strict 未齐备期间的参考分位（非原文口径）：{pct['latest_rank']:.0%}，"
                     f"当期分区 {pct['latest_zone']:.2f}（详见第 7 节）"
                 )
-    else:
+    elif "zones" in pit:
+        periods = pit.get("periods", pit.get("months", 0))
         lines += [
-            f"- 有效月份 {pit['months']}（{pit['first']} ~ {pit['last']}）",
-            f"- 最新扩展分位：{rank_txt}；当期分区：{zone_txt}",
+            f"- 有效{unit} {periods}（{pit['first']} ~ {pit['last']}）",
+            f"- 最新读数：{_num(pit.get('latest'))}；扩展分位：{rank_txt}；当期分区：{zone_txt}",
             f"- 当期扩展阈值 Q25/Q75：{q_txt}",
             f"- 分区计数：{pit['zone_counts']}",
             "",
-            "| 持有期 | 底部区样本 | 底部区均值 | 底部区胜率 | 顶部区样本 | 顶部区均值 | 顶部区胜率 | 全样本均值 |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|",
+            "### 5.1 全带收益分布（前瞻持有期，时点可用分区）",
+            "",
+            "| 持有期 | 区间 | 样本 | 均值 | 中位数 | 胜率 | 最差 | 最好 |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
         ]
         for horizon, stats in pit["zones"].items():
-            lines.append(
-                "| "
-                + " | ".join(
-                    [
-                        horizon,
-                        str(stats.get("bottom_count", 0)),
-                        _pct(stats.get("bottom_mean")),
-                        _pct(stats.get("bottom_positive"), 0),
-                        str(stats.get("top_count", 0)),
-                        _pct(stats.get("top_mean")),
-                        _pct(stats.get("top_positive"), 0),
-                        _pct(stats.get("all_mean")),
-                    ]
+            for label, prefix in (("底部区", "bottom"), ("顶部区", "top"), ("全样本", "all")):
+                count = stats.get(f"{prefix}_count", stats.get("count", 0) if prefix == "all" else 0)
+                mean = stats.get(f"{prefix}_mean", stats.get("all_mean") if prefix == "all" else None)
+                median = stats.get(
+                    f"{prefix}_median", stats.get("all_median") if prefix == "all" else None
                 )
-                + " |"
+                positive = stats.get(
+                    f"{prefix}_positive", stats.get("all_positive") if prefix == "all" else None
+                )
+                worst = stats.get(f"{prefix}_min")
+                best = stats.get(f"{prefix}_max")
+                lines.append(
+                    f"| {horizon} | {label} | {count} | {_pct(mean)} | {_pct(median)} | "
+                    f"{_pct(positive, 0)} | {_pct(worst)} | {_pct(best)} |"
+                )
+        lines += ["", "### 5.2 路径风险（信号后 h 期内）", ""]
+        lines += [
+            "| 持有期 | 底部区样本 | 底部区最大回撤中位数 | 底部区最差回撤 | 顶部区最大上行中位数 | 顶部区最大上行 |",
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+        for horizon, stats in pit["zones"].items():
+            bp = stats.get("bottom_path") or {}
+            tp = stats.get("top_path") or {}
+            lines.append(
+                f"| {horizon} | {bp.get('count', 0)} | {_pct(bp.get('drawdown_median'))} | "
+                f"{_pct(bp.get('drawdown_worst'))} | {_pct(tp.get('runup_median'))} | "
+                f"{_pct(tp.get('runup_worst'))} |"
             )
+        episodes = pit.get("episodes") or []
+        lines += ["", "### 5.3 信号区间清单（全带记账，不做事件挑选）", ""]
+        if episodes:
+            lines += [
+                "| 类型 | 起始 | 结束 | 持续期数 | 起点 12m 前瞻 |",
+                "|---|---|---|---:|---:|",
+            ]
+            for ep in episodes:
+                lines.append(
+                    f"| {'底部区' if ep['kind'] == 'bottom' else '顶部区'} | {ep['start']} | {ep['end']} | "
+                    f"{ep['periods']} | {_pct(ep.get('forward_return'))} |"
+                )
+        else:
+            lines.append("- 无连续信号带。")
+        subs = pit.get("subsamples") or {}
+        if subs:
+            lines += ["", "### 5.4 子样本稳定性（60/40 时间切分）", ""]
+            lines += [
+                "| 子样本 | 区间 | 底部样本 | 底部均值(12m) | 顶部样本 | 顶部均值(12m) | 全样本均值(12m) |",
+                "|---|---|---:|---:|---:|---:|---:|",
+            ]
+            for label, stats in subs.items():
+                name = "前 60%" if label == "first_60pct" else "后 40%"
+                lines.append(
+                    f"| {name} | {stats.get('start') or '—'} ~ {stats.get('end') or '—'} | "
+                    f"{stats.get('bottom_count', 0)} | {_pct(stats.get('bottom_mean'))} | "
+                    f"{stats.get('top_count', 0)} | {_pct(stats.get('top_mean'))} | "
+                    f"{_pct(stats.get('all_mean'))} |"
+                )
+        boot = pit.get("bootstrap") or {}
+        if boot.get("p_value_one_sided") is not None:
+            lines += [
+                "",
+                f"- 块自举（{boot.get('horizon')}，块长 {boot.get('block')}，{boot.get('reps')} 次）："
+                f"底部区超额收益 {_pct(boot.get('observed_excess'))}，单侧 p = "
+                f"{boot.get('p_value_one_sided'):.3f}（仅作参考：信号本身经过探索，p 值偏乐观）。",
+            ]
+        hold = pit.get("holdout") or {}
+        if hold.get("stats"):
+            hs = hold["stats"]
+            lines += [
+                f"- 冻结阈值伪样本外（前 {hold['train_periods']} 期拟合 Q25/Q75 = "
+                f"{hold['q25']:.3f}/{hold['q75']:.3f}，自 {hold['cutoff']} 起 {hold['test_periods']} 期不更新）："
+                f"底部区 {hs.get('bottom_count', 0)} 期、均值 {_pct(hs.get('bottom_mean'))}；"
+                f"顶部区 {hs.get('top_count', 0)} 期、均值 {_pct(hs.get('top_mean'))}；"
+                f"全样本均值 {_pct(hs.get('all_mean'))}。",
+            ]
         lines.append("")
-        lines.append("- 重叠样本提示：12/24 个月持有期相邻观测高度重叠，上表不能当独立样本做显著性检验。")
+        lines.append("- 重叠样本提示：持有期相邻观测高度重叠，均值/胜率只能作为描述性统计，不能按独立样本解读。")
 
     if "article_replication" in payload["thresholds"]:
         art = payload["thresholds"]["article_replication"]
@@ -1777,6 +2687,45 @@ def _render(payload: dict[str, Any]) -> str:
         lines.append("")
         lines.append("- 参数调整只允许改窗口与最小样本；五维权重、P25/P75 规则不在可调范围。")
 
+    ext = payload.get("sensitivity_extended") or []
+    if ext:
+        lines += ["", "### 6.1 扩展敏感性（最小样本 × 剔趋势窗口 × 波动窗口）", ""]
+        lines += [
+            f"| 最小样本 | 剔趋势 | 波动窗口 | 合成有效{unit} | 最新读数 | 最新分位 | 最新覆盖率 |",
+            "|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for row in ext:
+            lines.append(
+                f"| {row['min_months']} | {row['detrend_window']} | {row['vol_window']} | "
+                f"{row['composite_periods']} | {_num(row['latest_score'])} | "
+                f"{_pct(row['latest_rank'], 0)} | {row['coverage_latest']:.0%} |"
+            )
+    lodo = payload.get("leave_one_dim_out") or []
+    if lodo:
+        lines += ["", "### 6.2 逐维剔除（剩余四维等权）", ""]
+        lines += [
+            f"| 剔除维度 | 有效{unit} | 最新读数 | 最新分位 |",
+            "|---|---:|---:|---:|",
+        ]
+        for row in lodo:
+            lines.append(
+                f"| {row['label']} | {row['periods']} | {_num(row['latest_score'])} | "
+                f"{_pct(row['latest_rank'], 0)} |"
+            )
+    tsen = payload.get("threshold_sensitivity") or []
+    if tsen:
+        lines += ["", "### 6.3 分区阈值敏感性（只报占比/最新分区）", ""]
+        lines += [
+            "| 顶部阈值 | 底部阈值 | 顶部区占比 | 底部区占比 | 最新分区 | 当期 Q低/Q高 |",
+            "|---:|---:|---:|---:|---:|---|",
+        ]
+        for row in tsen:
+            lines.append(
+                f"| {row['top_q']:.0%} | {row['bottom_q']:.0%} | {row['top_share']:.0%} | "
+                f"{row['bottom_share']:.0%} | {_num(row['latest_zone'], 2)} | "
+                f"{_num(row['latest_q_low'])} / {_num(row['latest_q_high'])} |"
+            )
+
     lines += ["", "## 7. 参考读数（数据未齐备期间，非原文口径）", ""]
     partial = payload.get("partial_reference")
     if not partial or partial["periods"] == 0:
@@ -1814,9 +2763,10 @@ def _render(payload: dict[str, Any]) -> str:
     lines += ["", "## 8. 使用方式", ""]
     lines += [
         "1. 覆盖率 < 100% 时，strict 合成读数**不存在**（不是「偏低」），不得用部分维度推断结论；",
-        "2. 只引用第 5 节（时点可用口径）；第 6 节仅供核对原文，不得写进任何结论；",
-        "3. 补齐数据后重跑本命令，先看覆盖率变化，再看读数变化；",
-        "4. 任何进入正式配置的改动都必须另行评审并更新配置版本。",
+        "2. 只引用第 5 节（时点可用口径）；第 6 节只用于稳定性核对，不得据此挑参数；",
+        "3. 第 7 节仅为数据缺失期间的工程参考，不得进入结论或与原文数值比较；",
+        "4. 补齐数据后重跑本命令，先看覆盖率变化，再看读数变化；",
+        "5. 任何进入正式配置的改动都必须另行评审并更新配置版本。",
         "",
     ]
     return "\n".join(line for line in lines if line is not None) + "\n"

@@ -1,6 +1,7 @@
 """融资融券日频数据（沪深京合计口径）。"""
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
 from compass.logging import log
@@ -110,3 +111,52 @@ def fetch_margin(store: Store, *, force: bool = False, start: str = "2012-09-27"
     total = store.market.upsert_series("margin", "", fresh, COLUMNS[1:], name="两融")
     log(f"[两融] 本次 {len(fresh)} 行，最新 {fresh['date'].max().date()}")
     return total
+
+
+def fetch_pre_2012() -> pd.DataFrame:
+    """用沪深交易所公开的 2010-03 起两融汇总补 2012-09 之前的余额（仅余额字段）。
+
+    东方财富的日频两融明细从 2012-09-27 开始；交易所公开历史到 2010-03-31。
+    只补 `fin_balance` / `loan_balance` / `margin_balance`（单位统一为亿元），
+    维持担保比例等字段在 2012-09 前没有公开日频来源，保持缺失。
+    """
+    import akshare as ak
+
+    frames: list[pd.DataFrame] = []
+    for name, fn in (("sse", ak.stock_margin_sse_js), ("szse", ak.stock_margin_szse_js)):
+        raw = fn()
+        if raw is None or raw.empty:
+            raise RuntimeError(f"[两融-历史] {name} 返回空")
+        raw = raw.copy()
+        raw["date"] = pd.to_datetime(raw["日期"], errors="coerce").dt.normalize()
+        raw = raw.dropna(subset=["date"])
+        for label, field in (("融资余额", "fin_balance"), ("融券余额", "loan_balance"), ("融资融券余额", "margin_balance")):
+            vals = pd.to_numeric(raw[label], errors="coerce") / 1e8 if label in raw.columns else np.nan
+            raw[field] = vals
+        frames.append(raw[["date", "fin_balance", "loan_balance", "margin_balance"]].set_index("date"))
+    sse, szse = frames
+    # 两所各自缺失的日期不互相顶替：同一天至少有一所数据才合计
+    merged = sse.add(szse, fill_value=0.0)
+    merged["date"] = merged.index
+    merged = merged[merged["date"] < pd.Timestamp("2012-09-27")].reset_index(drop=True)
+    return merged.sort_values("date")
+
+
+def backfill_pre_2012(store: Store) -> int:
+    """补写 2010-03 ~ 2012-09 的两融余额到 margin（不覆盖 2012-09 之后的东财明细）。"""
+    frame = fetch_pre_2012()
+    if frame.empty:
+        raise RuntimeError("[两融-历史] 无 2012-09 前的有效数据")
+    store.market.register_dataset(
+        "margin", "两融日频（沪深京）", "input", provider="东方财富", frequency="daily"
+    )
+    count = store.market.upsert_series(
+        "margin",
+        "",
+        frame,
+        ["fin_balance", "loan_balance", "margin_balance"],
+        name="两融",
+        meta={"pre_2012_source": "上交所/深交所经 jin10 汇总"},
+    )
+    log(f"[两融-历史] 补写 {count} 行，{frame['date'].min().date()} ~ {frame['date'].max().date()}")
+    return count

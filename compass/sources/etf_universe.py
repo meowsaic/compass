@@ -253,12 +253,20 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> dict[s
 
     sh_done = None if force else _checkpoint(store, "sh")
     sh_last = sh_done or (start - pd.Timedelta(days=1))
-    todo = [d for d in calendar if start <= d <= today and d > sh_last]
-    sh_have = _have_dates(cached, {c for c in codes if market_of.get(c) == "sh"})
-    gap_days = _gap_days(calendar, sh_have, sh_last, start, today)
-    if gap_days:
-        log(f"[全市场ETF] 沪市 {len(gap_days)} 个交易日存在单只 ETF 缺口，重新回补")
-        todo = sorted(set(todo) | gap_days)
+    sh_codes = {c for c in codes if market_of.get(c) == "sh"}
+    sh_have = _have_dates(cached, sh_codes)
+    # 新映射进来的代码在库内完全没有份额记录：checkpoint 已经推进时会漏掉
+    # 它们的历史，必须从头回补整段份额。
+    sh_missing = sh_codes - set(sh_have)
+    if sh_missing:
+        log(f"[全市场ETF] 沪市 {len(sh_missing)} 只新映射标的回补历史份额")
+        todo = [d for d in calendar if start <= d <= today]
+    else:
+        todo = [d for d in calendar if start <= d <= today and d > sh_last]
+        gap_days = _gap_days(calendar, sh_have, sh_last, start, today)
+        if gap_days:
+            log(f"[全市场ETF] 沪市 {len(gap_days)} 个交易日存在单只 ETF 缺口，重新回补")
+            todo = sorted(set(todo) | gap_days)
     log(f"[全市场ETF] 沪市待补 {len(todo)} 个交易日")
     sh_progress = sh_last
     for i, day in enumerate(todo, 1):
@@ -280,12 +288,18 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> dict[s
 
     sz_done = None if force else _checkpoint(store, "sz")
     sz_last = sz_done or (start - pd.Timedelta(days=1))
-    sz_have = _have_dates(cached, {c for c in codes if market_of.get(c) == "sz"})
-    sz_gaps = _gap_days(calendar, sz_have, sz_last, start, today)
-    sz_first = max(start, (min(sz_gaps) if sz_gaps else sz_last) + pd.Timedelta(days=1))
-    if sz_first <= today:
-        if sz_gaps:
+    sz_codes = {c for c in codes if market_of.get(c) == "sz"}
+    sz_have = _have_dates(cached, sz_codes)
+    sz_missing = sz_codes - set(sz_have)
+    if sz_missing:
+        log(f"[全市场ETF] 深市 {len(sz_missing)} 只新映射标的回补历史份额")
+        sz_first = start
+    else:
+        sz_gaps = _gap_days(calendar, sz_have, sz_last, start, today)
+        sz_first = max(start, (min(sz_gaps) if sz_gaps else sz_last) + pd.Timedelta(days=1))
+        if sz_gaps and sz_first <= today:
             log(f"[全市场ETF] 深市 {len(sz_gaps)} 个交易日存在单只 ETF 缺口，从 {sz_first.date()} 重新回补")
+    if sz_first <= today:
         for period in pd.period_range(sz_first.to_period("M"), today.to_period("M"), freq="M"):
             seg_start = max(sz_first, period.start_time)
             seg_end = min(today, period.end_time)
@@ -295,7 +309,10 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> dict[s
                     frames.append(seg)
                     # 进度必须以实际返回的最大日期为准：盘后最新一天可能尚未披露，
                     # 若按查询终点推进，会把“未发布”永久当成“已抓取”。
-                    _save_checkpoint(store, "sz", pd.Timestamp(seg["date"].max()))
+                    # 回补历史时不能把已有 checkpoint 往回写。
+                    seg_max = pd.Timestamp(seg["date"].max())
+                    if sz_done is None or seg_max > sz_done:
+                        _save_checkpoint(store, "sz", seg_max)
             except Exception as exc:  # noqa: BLE001
                 failed.append(f"sz@{period}({type(exc).__name__})")
                 log(f"[全市场ETF] 深市 {period} 失败：{type(exc).__name__}")

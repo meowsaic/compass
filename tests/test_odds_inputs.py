@@ -299,17 +299,52 @@ def test_load_inputs_daily_uses_trading_calendar() -> None:
     assert pb is not None and pb.notna().sum() > 2500  # 月频 PB 中位数 asof 到每个交易日
 
 
-def test_run_odds_daily_is_percentile_only(tmp_path, monkeypatch) -> None:
+def test_run_odds_daily_full_evaluation(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(odds, "OUT_DIR", tmp_path)
     payload = odds.run_odds_research(
         {"meta": {"version": "test"}}, _daily_panels(), _daily_store(), freq="daily"
     )
     assert payload["frequency"] == "daily"
     assert payload["min_periods"] == 36 * 21
-    assert payload["thresholds"]["point_in_time"]["kind"] == "percentile_only"
+    assert payload["thresholds"]["point_in_time"]["kind"] == "full_evaluation"
+    assert "zones" in payload["thresholds"]["point_in_time"]
     # 日频下 PB/PE 中位数、破净率、两融、波动等长历史腿应可算（宽度/集中度仅近 60 天）
     assert payload["coverage"]["usable"] >= 9
     assert (tmp_path / "odds_research_daily.md").exists()  # 日频产物与月频分开，避免互相覆盖
+
+
+def test_run_odds_weekly_smoke(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(odds, "OUT_DIR", tmp_path)
+    store, panels = _daily_store(), _daily_panels()
+    inputs = odds.load_inputs(store, panels, freq="weekly")
+    assert len(inputs.calendar) > 400
+    assert inputs.calendar.to_series().dt.dayofweek.max() <= 4  # 周频日历落在交易日
+    payload = odds.run_odds_research({"meta": {"version": "test"}}, panels, store, freq="weekly")
+    assert payload["frequency"] == "weekly"
+    assert payload["min_periods"] == 156  # 36 月 × 52/12 = 156 周
+
+
+def test_f10_basic_parse_and_daily_aggregate() -> None:
+    html = (
+        "<p>基金全称 华夏成长证券投资基金 基金简称 华夏成长混合 基金类型 混合型</p>"
+        "<p>成立日期/规模 2001年12月18日 / 32.368亿份 净资产规模 29.19亿元</p>"
+    )
+    parsed = fund_issuance.parse_f10_basic(html)
+    assert parsed is not None
+    assert parsed["full_name"] == "华夏成长证券投资基金"
+    assert parsed["date"] == pd.Timestamp("2001-12-18")
+    assert parsed["shares"] == 32.368
+    frame = pd.DataFrame(
+        {
+            "date": ["2020-01-05", "2020-01-05", "2020-02-03"],
+            "shares": [10.0, 5.0, 2.0],
+            "full_name": ["A", "B", "C"],
+        }
+    )
+    daily = fund_issuance.aggregate_daily_issuance(frame)
+    first = daily[daily["date"] == pd.Timestamp("2020-01-05")].iloc[0]
+    assert first["shares_equity"] == 15.0 and first["count_equity"] == 2
+    assert first["release_date"] == pd.Timestamp("2020-01-06")
 
 
 def test_run_odds_daily_rejects_article_mode() -> None:

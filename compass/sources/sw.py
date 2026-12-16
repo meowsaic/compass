@@ -13,8 +13,20 @@ SW_COLUMNS = ["date", "code", "name", "close", "pe", "pb", "dy"]
 # 取 29 而不是 31：允许个别行业当月确无估值，但截断响应（历史实测只回 10~16 个）
 # 必须被判为失败，不能把残缺月份当成“该月只有这些行业”写入。
 MIN_INDUSTRIES = 29
+# 申万行业分类历史上有过调整：2014-03 起由 16 个一级行业扩为 28 个左右，
+# 2021-12 起为 31 个。早期月份按当时的真实行业数校验，否则合法历史会被判残缺。
+MONTHLY_START = "2006-10-01"
 AKSHARE_ATTEMPTS = 2
 AKSHARE_PAUSE = 0.8
+
+
+def _min_industries(day: str | pd.Timestamp) -> int:
+    ts = pd.Timestamp(day)
+    if ts < pd.Timestamp("2014-03-01"):
+        return 15
+    if ts < pd.Timestamp("2021-12-01"):
+        return 27
+    return MIN_INDUSTRIES
 
 
 def _retry_call(fn, *, attempts: int = AKSHARE_ATTEMPTS, pause: float = AKSHARE_PAUSE):
@@ -69,7 +81,7 @@ def _month_from_daily(ds: str) -> pd.DataFrame:
     daily = fetch_daily(start, end)
     daily = daily[(daily["date"] >= pd.Timestamp(ds).to_period("M").start_time) & (daily["date"] <= pd.Timestamp(ds))]
     snapshot = daily.sort_values(["date", "code"]).groupby("code", as_index=False).tail(1).copy()
-    if snapshot["code"].nunique() < MIN_INDUSTRIES:
+    if snapshot["code"].nunique() < _min_industries(ds):
         raise RuntimeError(f"[申万日度补月报] {ds} 仅 {snapshot['code'].nunique()} 个行业")
     snapshot["date"] = ds
     return snapshot[SW_COLUMNS]
@@ -84,21 +96,51 @@ def refresh_monthly(store: Store, *, force: bool = False, months: int = 6) -> in
     all_dates = pd.to_datetime(dates_df["date"]).sort_values()
     if all_dates.empty:
         raise RuntimeError("[申万月度] 报告期日历为空，无法判断需要补哪些月份")
-    if not force and latest:
-        cutoff = pd.Timestamp(latest) - pd.offsets.MonthBegin(months)
-        use_dates = [d for d in all_dates if d >= cutoff]
+    calendar = [d.normalize() for d in all_dates if d >= pd.Timestamp(MONTHLY_START)]
+    # 官方日历偶发同一月份出现多个日期（含月初的错误日期），按月份取最接近月末的
+    # 那个，避免同一个月写入两份行情导致面板 pivot 时被平均。
+    by_month: dict[pd.Period, pd.Timestamp] = {}
+    for d in calendar:
+        period = d.to_period("M")
+        if period not in by_month or d > by_month[period]:
+            by_month[period] = d
+    if force:
+        use_dates = sorted(by_month.values())[-max(months, 12):]
     else:
-        use_dates = list(all_dates[-max(months, 12):])
+        existing_months = {
+            pd.Timestamp(x).to_period("M") for x in store.market.available_dates("sw_monthly")
+        }
+        # 库内缺失的历史月份（首次建库或早期缺口）必须补抓，否则长周期回测
+        # 面板起点晚于 2006-12，validation 会直接失败；同时刷新最近 N 个月。
+        # 日历本身缺月份时（如 2018-12）用月末日期走日度月末值兜底。
+        expected = pd.period_range(
+            pd.Period(MONTHLY_START[:7], freq="M"), max(by_month), freq="M"
+        )
+        missing = [
+            by_month.get(period, period.end_time.normalize())
+            for period in expected
+            if period not in existing_months
+        ]
+        if latest:
+            cutoff = (pd.Timestamp(latest) - pd.offsets.MonthBegin(months)).to_period("M")
+            recent = [d for period, d in by_month.items() if period >= cutoff]
+        else:
+            recent = list(by_month.values())
+        use_dates = sorted({d for d in missing + recent})
     total = 0
     failed: list[str] = []
     for d in use_dates:
         ds = d.strftime("%Y-%m-%d")
+        min_count = _min_industries(ds)
         try:
             df = ak.index_analysis_monthly_sw(symbol="一级行业", date=d.strftime("%Y%m%d"))
             if df is None or df.empty:
                 raise RuntimeError("月报接口返回空")
-            frame = _normalize(df.assign(date=ds))
-            if frame["code"].nunique() < MIN_INDUSTRIES:
+            # 月报接口自带「发布日期」列，会被 _normalize 重命名为 date；
+            # 先去掉再写入报告期，避免出现重名列导致 to_datetime 报错。
+            base = df.drop(columns=[c for c in ("发布日期", "date") if c in df.columns])
+            frame = _normalize(base.assign(date=ds))
+            if frame["code"].nunique() < min_count:
                 raise RuntimeError(f"仅 {frame['code'].nunique()} 个行业")
         except Exception as exc:  # noqa: BLE001
             try:
