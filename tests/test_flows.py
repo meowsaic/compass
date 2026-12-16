@@ -9,8 +9,8 @@ from compass.sources.etf_universe import match_indexes
 
 
 @pytest.mark.integration
-def test_margin_view(db_store) -> None:
-    view = margin_view(db_store)
+def test_margin_view(seeded_store) -> None:
+    view = margin_view(seeded_store)
     assert view["as_of"]
     assert view["latest"]["margin_balance"] is not None
     assert view["series"]
@@ -19,8 +19,8 @@ def test_margin_view(db_store) -> None:
 
 
 @pytest.mark.integration
-def test_national_team_view(db_store) -> None:
-    view = national_team_view(db_store, load_config())
+def test_national_team_view(seeded_store) -> None:
+    view = national_team_view(seeded_store, load_config())
     assert view["as_of"]["shares"]
     assert view["broad"]["shares_yi"] > 0
     assert view["etfs"]

@@ -486,7 +486,7 @@ def test_build_backtest_payload_and_report_record_gold_benchmark_exclusion(tmp_p
 
 
 @pytest.mark.integration
-def test_rebalance_records_actual_input_dates(db_store) -> None:
+def test_rebalance_records_actual_input_dates(seeded_store) -> None:
     from compass.config import load_config
     from compass.engine import backtest
     from compass.engine.panels import (
@@ -496,7 +496,7 @@ def test_rebalance_records_actual_input_dates(db_store) -> None:
     )
 
     cfg = load_config().raw
-    panels = build_panels(db_store, cfg)
+    panels = build_panels(seeded_store, cfg)
     t = panels.all_dates.max()
     inputs: dict = {}
     backtest.weights_at(cfg, panels, t, cache={}, wcache={}, tag="fresh", inputs=inputs)
@@ -529,22 +529,22 @@ def test_baseline_compare_policy_check_is_honest() -> None:
 
 
 @pytest.mark.integration
-def test_internal_missing_month_is_not_zero_return(db_store) -> None:
+def test_internal_missing_month_is_not_zero_return(seeded_store) -> None:
     """标普内部整月断档时，该月及恢复月收益都必须是未知，不能填成 0。"""
     from compass.config import load_config
     from compass.engine.panels import build_panels
     from compass.storage import db
 
-    spx = db_store.market.load_frame("spx", ref="")
+    spx = seeded_store.market.load_frame("spx", ref="")
     months = sorted(set(pd.to_datetime(spx.index).to_period("M")))
     mid = months[len(months) // 2]
-    with db.transaction(db_store.path) as conn:
+    with db.transaction(seeded_store.path) as conn:
         conn.execute(
             "DELETE FROM observations WHERE dataset='spx' AND date BETWEEN ? AND ?",
             (mid.start_time.strftime("%Y-%m-%d"), mid.end_time.strftime("%Y-%m-%d")),
         )
 
-    panels = build_panels(db_store, load_config().raw)
+    panels = build_panels(seeded_store, load_config().raw)
     missing_month = mid.to_timestamp("M")
     assert pd.isna(panels.ret.loc[missing_month, "overseas"]), "断档月不能显示为 0 收益"
     next_month = (mid + 1).to_timestamp("M")
@@ -553,7 +553,11 @@ def test_internal_missing_month_is_not_zero_return(db_store) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.full_db
 def test_backtest_artifact_baseline(db_store) -> None:
+    missing = db_store.capabilities.missing(artifacts=("backtest",))
+    if missing:
+        pytest.skip(f"DB lacks {', '.join(missing)}")
     bt = db_store.artifacts.get("backtest")
     m = bt["full_metrics"][bt["choice"]]
     # v6.1：ERP 改为分段口径（2011-06 起中证滚动 PE 日频，更早乐咕静态 PE
@@ -570,13 +574,13 @@ def test_backtest_artifact_baseline(db_store) -> None:
 
 
 @pytest.mark.integration
-def test_frozen_quarterly_weights(db_store) -> None:
+def test_frozen_quarterly_weights(seeded_store) -> None:
     from compass.config import load_config
     from compass.engine import backtest
     from compass.engine.panels import build_panels
 
     cfg = load_config().raw
-    panels = build_panels(db_store, cfg)
+    panels = build_panels(seeded_store, cfg)
     expected = {
         "2011-03-31": {"cs:000300": 0.1, "cs:930955": 0.2, "defensive": 0.55, "overseas": 0.05, "sw:801050": 0.053846, "sw:801120": 0.023077, "sw:801150": 0.023077},
         "2020-03-31": {"cs:000300": 0.1, "cs:930955": 0.3, "defensive": 0.37, "overseas": 0.05, "sw:801050": 0.105, "sw:801120": 0.0375, "sw:801150": 0.0375},

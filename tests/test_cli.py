@@ -90,12 +90,12 @@ def test_flows_human_output_handles_stale_aggregate(store, tmp_path, capsys) -> 
 
 
 @pytest.mark.integration
-def test_flows_json_is_pure_json(db_store, capsys) -> None:
+def test_flows_json_is_pure_json(seeded_store, capsys) -> None:
     import json
 
     from compass.cli import main
 
-    main(["--db", str(db_store.path), "flows", "--json"])
+    main(["--db", str(seeded_store.path), "flows", "--json"])
     output = capsys.readouterr().out
     payload = json.loads(output)
     assert "margin" in payload and "national_team" in payload
@@ -333,9 +333,9 @@ def test_cli_and_web_share_current_profile_amounts(store, tmp_path, capsys) -> N
 
 
 @pytest.mark.integration
-def test_check_json(db_store, capsys) -> None:
+def test_check_json(seeded_store, capsys) -> None:
     from compass.cli import main
 
-    main(["--db", str(db_store.path), "check", "--json"])
+    main(["--db", str(seeded_store.path), "check", "--json"])
     out = capsys.readouterr().out
     assert '"equity_target"' in out
