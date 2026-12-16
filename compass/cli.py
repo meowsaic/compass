@@ -162,11 +162,22 @@ def cmd_decide(args: argparse.Namespace) -> None:
 
     store = _store(args, initialize=False)
     config_load_error: str | None = None
+    config_for_conflicts: dict[str, Any] | None = None
     try:
         config_raw = _config(args).raw
     except Exception as exc:  # noqa: BLE001 - 配置加载失败交由决策层 fail-closed 处理
         config_raw = {}
         config_load_error = str(exc)
+        # validate_config 会先拦截重复代码等结构冲突；仍读取原始 JSON 供冲突检测映射
+        try:
+            from compass.paths import CONFIG as DEFAULT_CONFIG
+
+            raw_path = Path(getattr(args, "config", None) or DEFAULT_CONFIG)
+            parsed = json.loads(raw_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                config_for_conflicts = parsed
+        except Exception:  # noqa: BLE001
+            config_for_conflicts = None
     try:
         data_quality = assess_data_quality(store, config_raw)
     except Exception as exc:  # noqa: BLE001 - 质量检查失败按阻断处理
@@ -195,6 +206,7 @@ def cmd_decide(args: argparse.Namespace) -> None:
         data_quality=data_quality,
         allow_incomplete=bool(getattr(args, "allow_incomplete", False)),
         config_load_error=config_load_error,
+        config_for_conflicts=config_for_conflicts,
     )
     if _json_output(args):
         _print_json(snapshot)
@@ -207,11 +219,18 @@ def cmd_decide(args: argparse.Namespace) -> None:
             f"配置加载失败（config_loaded={snapshot.get('config_loaded')}）："
             f"{snapshot.get('config_load_error')}"
         )
+    if snapshot.get("decision_policy_error"):
+        print(f"决策策略加载失败（已降级默认策略）：{snapshot.get('decision_policy_error')}")
     conflicts = snapshot.get("config_conflicts") or []
     if conflicts:
         blockers = [item for item in conflicts if item.get("severity") == "blocker"]
         warnings = [item for item in conflicts if item.get("severity") == "warning"]
-        print(f"配置冲突：blocker {len(blockers)} 项 / warning {len(warnings)} 项")
+        parts = []
+        if blockers:
+            parts.append(f"blocker {len(blockers)} 项")
+        if warnings:
+            parts.append(f"warning {len(warnings)} 项")
+        print(f"配置冲突：{' / '.join(parts)}")
         for item in blockers:
             print(f"  · [{item.get('severity')}] {item.get('message')}")
     data_quality_info = snapshot.get("data_quality") or {}

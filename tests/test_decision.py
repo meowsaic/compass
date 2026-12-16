@@ -2733,6 +2733,7 @@ def test_decide_data_quality_blocks_orders_unless_allow_incomplete(tmp_path, cap
     )
     human = capsys.readouterr().out
     assert "已因 allow-incomplete 放行" in human
+    assert "blocker 0 项" not in human
 
 
 def test_quality_check_failure_cannot_be_overridden_by_allow_incomplete(tmp_path) -> None:
@@ -2896,7 +2897,62 @@ def test_aggregate_uses_trading_calendar_for_spring_festival_and_month_end_weeke
     assert bool(out["provisional"].iloc[0]) is False
 
 
-def test_aggregate_provisional_for_lagged_month_end_cross_month_and_future() -> None:
+def test_aggregate_sparse_event_months_are_complete_without_month_end_observation() -> None:
+    from compass.services.decision import _aggregate_daily_to_monthly
+
+    sparse = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-01-10", "2024-01-20", "2024-02-10", "2024-02-20"]),
+            "value": [1.0, 2.0, 3.0, 4.0],
+            "available_date": pd.to_datetime(
+                ["2024-01-10", "2024-01-20", "2024-02-10", "2024-02-20"]
+            ),
+        }
+    )
+    out = _aggregate_daily_to_monthly(sparse, as_of="2024-02-29")
+    assert list(out["date"]) == [pd.Timestamp("2024-01-31"), pd.Timestamp("2024-02-29")]
+    assert out["value"].tolist() == [pytest.approx(3.0), pytest.approx(7.0)]
+    assert out["provisional"].tolist() == [False, False]
+
+
+def test_aggregate_spring_festival_without_future_calendar_and_empty_calendar() -> None:
+    from compass.services.decision import _aggregate_daily_to_monthly
+
+    spring = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2025-01-10", "2025-01-27"]),
+            "value": [1.0, 2.0],
+            "available_date": pd.to_datetime(["2025-01-10", "2025-01-27"]),
+        }
+    )
+    # 日历只到 1/27（无未来日期）：节假日表判定 1/27 为春节前最后交易日
+    out = _aggregate_daily_to_monthly(
+        spring,
+        as_of="2025-01-27",
+        trading_dates=[pd.Timestamp("2025-01-02"), pd.Timestamp("2025-01-27")],
+    )
+    assert list(out["date"]) == [pd.Timestamp("2025-01-31")]
+    assert bool(out["provisional"].iloc[0]) is False
+    # 空交易日历同样用节假日/工作日规则判定
+    out_empty = _aggregate_daily_to_monthly(spring, as_of="2025-01-27", trading_dates=[])
+    assert list(out_empty["date"]) == [pd.Timestamp("2025-01-31")]
+    assert bool(out_empty["provisional"].iloc[0]) is False
+
+    # 空交易日历下：月末 as_of 完整，月中 as_of 仍 provisional
+    feb = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-02-10", "2024-02-20"]),
+            "value": [1.0, 2.0],
+            "available_date": pd.to_datetime(["2024-02-10", "2024-02-20"]),
+        }
+    )
+    complete = _aggregate_daily_to_monthly(feb, as_of="2024-02-29", trading_dates=[])
+    assert list(complete["date"]) == [pd.Timestamp("2024-02-29")]
+    current = _aggregate_daily_to_monthly(feb, as_of="2024-02-20", trading_dates=[], drop_provisional=False)
+    assert current["provisional"].tolist() == [True]
+
+
+def test_aggregate_provisional_current_month_and_future_truncation() -> None:
     from compass.services.decision import _aggregate_daily_to_monthly
 
     frame = pd.DataFrame(
@@ -2910,32 +2966,24 @@ def test_aggregate_provisional_for_lagged_month_end_cross_month_and_future() -> 
             ),
         }
     )
-    # 月末 as_of=2024-02-29，但 2 月数据只到 2/15 → provisional
-    lagged = _aggregate_daily_to_monthly(frame, as_of="2024-02-29", drop_provisional=False)
-    feb = lagged[lagged["date"] == pd.Timestamp("2024-02-29")]
-    assert len(feb) == 1
-    assert bool(feb["provisional"].iloc[0]) is True
-    assert feb["value"].iloc[0] == pytest.approx(7.0)
-    assert list(_aggregate_daily_to_monthly(frame, as_of="2024-02-29")["date"]) == [
+    # as_of=2024-02-20 仍在 2 月内：2 月为当前月，provisional 并默认排除
+    current = _aggregate_daily_to_monthly(frame, as_of="2024-02-20", drop_provisional=False)
+    assert list(current["date"]) == [pd.Timestamp("2024-01-31"), pd.Timestamp("2024-02-29")]
+    assert current["provisional"].tolist() == [False, True]
+    assert list(_aggregate_daily_to_monthly(frame, as_of="2024-02-20")["date"]) == [
         pd.Timestamp("2024-01-31")
     ]
+    # 未来月（3 月）直接截断，不得出现
+    assert pd.Timestamp("2024-03-31") not in set(current["date"])
 
-    # as_of=2024-03-15：2 月数据残缺仍 provisional；3 月当月也 provisional
+    # as_of=2024-03-15：2 月已走完（事件稀疏不要求月末有观测），3 月当前月 provisional
     cross = _aggregate_daily_to_monthly(frame, as_of="2024-03-15", drop_provisional=False)
     assert list(cross["date"]) == [
         pd.Timestamp("2024-01-31"),
         pd.Timestamp("2024-02-29"),
         pd.Timestamp("2024-03-31"),
     ]
-    assert cross["provisional"].tolist() == [False, True, True]
-    assert list(_aggregate_daily_to_monthly(frame, as_of="2024-03-15")["date"]) == [
-        pd.Timestamp("2024-01-31")
-    ]
-
-    # 未来月直接截断：as_of=2024-02-20 时 3 月数据不得出现
-    before = _aggregate_daily_to_monthly(frame, as_of="2024-02-20", drop_provisional=False)
-    assert not (before["date"] > pd.Timestamp("2024-02-29")).any()
-    assert pd.Timestamp("2024-03-31") not in set(before["date"])
+    assert cross["provisional"].tolist() == [False, False, True]
 
 
 def test_daily_fallback_odds_inputs_point_in_time(tmp_path) -> None:
@@ -3264,3 +3312,98 @@ def test_snapshot_exposes_policy_fingerprint_and_config_conflicts(tmp_path) -> N
     assert clean["config_conflicts"] == []
     assert clean["config_conflicts_blocking"] is False
     assert not any(reason.startswith("[config] 跨配置冲突") for reason in clean["reasons"])
+
+
+def test_config_duplicate_code_blocks_orders_in_service_and_cli(tmp_path, capsys) -> None:
+    from compass.cli import main
+    from compass.config import load_config, save_config
+    from compass.services.decision import build_decision_snapshot
+
+    config = copy.deepcopy(load_config().raw)
+    config["instruments"].append(
+        {"bucket": "dividend", "name": "重复沪深300", "code": "510300", "market": "sh", "weight": 0.0, "ref": None, "active": False}
+    )
+    store = _seed_decision_store(tmp_path)
+    store.portfolio.set_cash(50000.0)
+    for code, price in (("510300", 4.0), ("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-31 15:00:00")
+    snap = build_decision_snapshot(
+        store, as_of="2025-12-31", opening_cash=50000.0, config=config
+    )
+    assert snap["config_conflicts_blocking"] is True
+    assert any(
+        c["code"] == "config_duplicate_code" and c["severity"] == "blocker"
+        for c in snap["config_conflicts"]
+    )
+    assert snap["orders"] == []
+    assert "配置冲突阻断" in (snap["orders_blocked_reason"] or "")
+
+    # CLI：validate_config 会先拦截重复代码；CLI 仍需映射到冲突阻断并 fail-closed
+    config_path = tmp_path / "dup-config.json"
+    save_config(config, config_path)
+    main(
+        [
+            "--db",
+            str(store.path),
+            "--config",
+            str(config_path),
+            "decide",
+            "--json",
+            "--as-of",
+            "2025-12-31",
+            "--opening-cash",
+            "50000",
+            "--allow-incomplete",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["config_loaded"] is False
+    assert "标的代码重复" in (payload["config_load_error"] or "")
+    assert payload["config_conflicts_blocking"] is True
+    assert any(
+        c["code"] == "config_duplicate_code" and c["severity"] == "blocker"
+        for c in payload["config_conflicts"]
+    )
+    assert payload["orders"] == []
+    assert "配置冲突阻断" in (payload["orders_blocked_reason"] or "")
+    assert "config.json 加载失败" in (payload["orders_blocked_reason"] or "")
+
+
+def test_decision_policy_load_failure_degrades_with_error(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    store.portfolio.set_cash(50000.0)
+    for code, price in (("510300", 4.0), ("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-31 15:00:00")
+    missing_policy = tmp_path / "missing-policy.json"
+    snap = build_decision_snapshot(
+        store,
+        as_of="2025-12-31",
+        opening_cash=50000.0,
+        policy=missing_policy,
+    )
+    assert snap["decision_policy_error"]
+    assert "不存在" in snap["decision_policy_error"]
+    assert snap["decision_policy_fingerprint"]
+    assert snap["orders"] == []
+    assert "decision_policy 加载失败" in (snap["orders_blocked_reason"] or "")
+    assert any(reason.startswith("[policy]") for reason in snap["reasons"])
+
+
+def test_fingerprint_explicit_display_paths_not_semantic_fields() -> None:
+    from compass.domain.decision import decision_policy_fingerprint
+
+    policy = _policy()
+    base = decision_policy_fingerprint(policy)
+    display = copy.deepcopy(policy)
+    display["description"] = "改说明"
+    display["core"]["a_share_broad"]["name"] = "改桶名"
+    display["core"]["a_share_broad"]["etfs"][0]["name"] = "改ETF名"
+    display["odds"]["indicators"][0]["name"] = "改指标名"
+    display["trend"]["components"][0]["name"] = "改组件名"
+    assert decision_policy_fingerprint(display) == base
+
+    semantic = copy.deepcopy(policy)
+    semantic["rebalance"]["name"] = "未来新增语义字段"
+    assert decision_policy_fingerprint(semantic) != base

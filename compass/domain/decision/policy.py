@@ -231,28 +231,38 @@ def load_decision_policy(source: dict[str, Any] | str | Path | None = None) -> d
     return validate_policy(raw)
 
 
-_FINGERPRINT_DISPLAY_KEYS = frozenset({"description", "name", "note", "title", "label"})
-
-
-def _strip_display_fields(value: Any) -> Any:
-    """递归剔除纯展示字段，避免文案调整导致策略指纹变化。"""
-    if isinstance(value, dict):
-        return {
-            key: _strip_display_fields(item)
-            for key, item in value.items()
-            if str(key) not in _FINGERPRINT_DISPLAY_KEYS
-        }
-    if isinstance(value, list):
-        return [_strip_display_fields(item) for item in value]
-    return value
+def _fingerprint_payload(policy: dict[str, Any]) -> dict[str, Any]:
+    """只剔除明确路径的纯展示字段，避免误删未来新增的语义字段。"""
+    payload = copy.deepcopy(policy)
+    payload.pop("description", None)
+    core = payload.get("core")
+    if isinstance(core, dict):
+        for bucket in core.values():
+            if not isinstance(bucket, dict):
+                continue
+            bucket.pop("name", None)
+            for etf in bucket.get("etfs") or []:
+                if isinstance(etf, dict):
+                    etf.pop("name", None)
+    odds = payload.get("odds")
+    if isinstance(odds, dict):
+        for item in odds.get("indicators") or []:
+            if isinstance(item, dict):
+                item.pop("name", None)
+    trend = payload.get("trend")
+    if isinstance(trend, dict):
+        for item in trend.get("components") or []:
+            if isinstance(item, dict):
+                item.pop("name", None)
+    return payload
 
 
 def decision_policy_fingerprint(policy: dict[str, Any] | str | Path | None = None) -> str:
-    """决策参数稳定指纹：剔除纯展示字段后对 policy 做规范化 JSON 并取 SHA-256。"""
+    """决策参数稳定指纹：剔除明确路径的展示字段后做规范化 JSON 并取 SHA-256。"""
     if not isinstance(policy, dict):
         policy = load_decision_policy(policy)
     canonical = json.dumps(
-        _strip_display_fields(policy),
+        _fingerprint_payload(policy),
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
