@@ -282,6 +282,8 @@ def apply_guardrail_control(
     current_equity: float | None,
     guardrail: dict[str, Any],
     policy: dict[str, Any],
+    *,
+    initial_buildup: bool = False,
 ) -> dict[str, Any]:
     """把护栏状态落到本期目标：unavailable 仅限新增；触发时停止新增/逐步降/硬约束。"""
     min_equity, max_equity = _core_bounds(policy)
@@ -307,6 +309,26 @@ def apply_guardrail_control(
         "target": round(desired, 6),
         "execution_target": round(desired, 6),
     }
+
+    if status == "unavailable" and initial_buildup:
+        cap = float((policy.get("initial_buildup") or {}).get("cap", 0.40))
+        capped = _clamp(min(desired, cap), min_equity, max_equity)
+        reason = (
+            "guardrail unavailable：全新账户无交易、无持仓、无组合净值，"
+            f"允许按风险预算首次建仓（权益总仓位临时上限 {cap:.0%}，"
+            "有组合净值/持仓历史后恢复 0–80% 护栏）；卖出逻辑不变"
+        )
+        return {
+            **base,
+            "action": "initial_buildup",
+            "new_buys_allowed": True,
+            "applied": capped > EPS,
+            "target": round(capped, 6),
+            "execution_target": round(capped, 6),
+            "initial_buildup": True,
+            "initial_buildup_cap": round(cap, 6),
+            "reason": reason,
+        }
 
     if status == "unavailable":
         new_buys_allowed = False
@@ -462,11 +484,14 @@ def apply_position_controls(
     risk_score: float | None,
     guardrail: dict[str, Any],
     policy: dict[str, Any],
+    initial_buildup: bool = False,
 ) -> dict[str, Any]:
-    """组合护栏控制与再入场/滞回的统一入口；护栏触发或不可用时禁止加仓。"""
+    """组合护栏控制与再入场/滞回的统一入口；护栏触发或不可用时禁止加仓（全新账户首次建仓除外）。"""
     status = str(guardrail.get("status") or "ok")
     if status == "unavailable" or guardrail.get("active"):
-        control = apply_guardrail_control(desired_target, current_equity, guardrail, policy)
+        control = apply_guardrail_control(
+            desired_target, current_equity, guardrail, policy, initial_buildup=initial_buildup
+        )
         reentry_cfg = policy.get("reentry") or {}
         control_reason = (
             "guardrail unavailable"
@@ -500,7 +525,11 @@ def apply_position_controls(
                     "threshold": float(reentry_cfg.get("min_gap", 0.05)),
                 },
             },
-            "reason": f"{control_reason}期间不应用再入场加仓，目标由护栏控制决定",
+            "reason": (
+                "首次建仓期间按临时权益上限直接执行，不应用再入场加仓步长"
+                if initial_buildup and status == "unavailable"
+                else f"{control_reason}期间不应用再入场加仓，目标由护栏控制决定"
+            ),
         }
         return {
             "target": control["target"],

@@ -697,6 +697,33 @@ def _load_portfolio_drawdown(
     }
 
 
+def _detect_initial_buildup(
+    context: dict[str, Any],
+    portfolio: dict[str, Any],
+    policy: dict[str, Any],
+) -> tuple[bool, float, str]:
+    """识别全新账户：无交易、无持仓、无组合净值（含 observations:portfolio_nav）且现金 > 0。"""
+    cap = float((policy.get("initial_buildup") or {}).get("cap", 0.40))
+    if context.get("transactions_all") or context.get("holdings"):
+        return False, cap, ""
+    if str(portfolio.get("source") or "unavailable") != "unavailable":
+        return False, cap, ""
+    if str(portfolio.get("status") or "unavailable") == "ok":
+        return False, cap, ""
+    cash_info = context.get("cash_info") or {}
+    if not cash_info.get("reconstructable"):
+        return False, cap, ""
+    cash = float(context.get("cash") or 0.0)
+    if cash <= EPS:
+        return False, cap, ""
+    reason = (
+        f"全新账户（无交易、无持仓、无组合净值），现金 {cash:.2f} > 0："
+        f"允许按风险预算首次建仓，权益总仓位临时上限 {cap:.0%}；"
+        "有组合净值/持仓历史后恢复 0–80%"
+    )
+    return True, cap, reason
+
+
 def _signal_envelope(
     key: str,
     result: dict[str, Any],
@@ -798,6 +825,9 @@ def build_decision_snapshot(
     portfolio_dd = float(portfolio["drawdown"]) if portfolio.get("status") == "ok" and portfolio.get("drawdown") is not None else None
     market_dd = risk_state.get("market_drawdown")
     budget = evaluate_budget(risk_score_value if risk_score is not None else None, portfolio_dd, policy_obj)
+    initial_buildup, initial_buildup_cap, initial_buildup_reason = _detect_initial_buildup(
+        context, portfolio, policy_obj
+    )
 
     if current_equity is not None:
         current_eq = float(current_equity)
@@ -815,13 +845,17 @@ def build_decision_snapshot(
         if current_eq is None:
             current_equity_valuation = "unavailable"
 
+    budget_target = float(budget["target"])
+    if initial_buildup:
+        budget_target = min(budget_target, initial_buildup_cap)
     controls = apply_position_controls(
-        float(budget["target"]),
+        budget_target,
         current_eq,
         portfolio_drawdown=portfolio_dd,
         risk_score=risk_score_value if risk_score is not None else None,
         guardrail=budget["guardrail"],
         policy=policy_obj,
+        initial_buildup=initial_buildup,
     )
     target = float(controls["target"])
     execution_target = float(controls.get("execution_target", target))
@@ -880,6 +914,8 @@ def build_decision_snapshot(
     else:
         reasons.append(f"[portfolio] {portfolio.get('reason') or '组合回撤不可用'}")
     reasons.extend(budget.get("reasons") or [])
+    if initial_buildup:
+        reasons.append(f"[initial_buildup] {initial_buildup_reason}")
     reasons.append(f"[guardrail] {control.get('reason')}")
     reasons.append(f"[reentry] {reentry['reason']}")
     reasons.append(
@@ -903,7 +939,7 @@ def build_decision_snapshot(
         )
     guardrail_triggered = bool(
         int(budget["guardrail"].get("level") or 0) > 0
-        or str(control.get("action") or "none") not in ("none", "restrict_new_buys")
+        or str(control.get("action") or "none") not in ("none", "restrict_new_buys", "initial_buildup")
     )
     rebalance_result = build_core_rebalance(
         execution_target,
@@ -1025,6 +1061,9 @@ def build_decision_snapshot(
             },
         },
         "cash_basis": context["cash_info"],
+        "initial_buildup": bool(initial_buildup),
+        "initial_buildup_cap": round(initial_buildup_cap, 6) if initial_buildup else None,
+        "initial_buildup_reason": initial_buildup_reason if initial_buildup else None,
         "guardrail": guardrail,
         "guardrail_control": control,
         "signals": signals,
