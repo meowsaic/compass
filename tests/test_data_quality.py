@@ -325,6 +325,29 @@ def test_fund_issuance_short_history_and_future_date_are_warnings(store: Store, 
     )
 
 
+def test_fund_issuance_daily_fallback_satisfies_history_without_partial_warning(tmp_path) -> None:
+    store = Store(tmp_path / "fund_fallback.db")
+    store.init()
+    _seed_decision_inputs(store, fund_months=12)
+    dates = pd.bdate_range("2021-01-04", "2026-12-08")
+    daily = pd.DataFrame(
+        {
+            "date": dates,
+            "shares_equity": 2.0,
+            "release_date": dates + pd.Timedelta(days=1),
+        }
+    )
+    store.market.upsert_series("fund_issuance_daily", "", daily, ["shares_equity"])
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    fund_issues = [
+        i for i in quality["issues"]
+        if i.get("input") == "fund_issuance" or i.get("dataset") == "fund_issuance"
+    ]
+    assert not any(i["code"] == "insufficient_history" for i in fund_issues)
+    # 日频最新行落在当前未完成月，但聚合层排除该月，不应误报 partial_month。
+    assert not any(i["code"] == "partial_month" for i in fund_issues)
+
+
 def test_gold_missing_is_warning_when_weight_zero_and_blocker_when_positive(store: Store) -> None:
     _seed_decision_inputs(store)
     quality = assess_data_quality(store, {"buckets": []}, now=NOW)

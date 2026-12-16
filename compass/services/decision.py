@@ -172,6 +172,13 @@ def _aggregate_daily_to_monthly(
     return grouped[columns].reset_index(drop=True)
 
 
+def _month_count(frame: pd.DataFrame) -> int:
+    if frame is None or frame.empty:
+        return 0
+    dates = pd.to_datetime(frame["date"], errors="coerce").dropna()
+    return int(dates.dt.to_period("M").nunique())
+
+
 def _load_odds_inputs(
     store: Store,
     policy: dict[str, Any],
@@ -184,7 +191,7 @@ def _load_odds_inputs(
     for spec in (policy.get("odds") or {}).get("indicators") or []:
         key = str(spec["key"])
         frame = _load_field(store, str(spec["dataset"]), str(spec.get("ref", "")), str(spec["field"]))
-        if frame.empty and spec.get("fallback_dataset"):
+        if spec.get("fallback_dataset"):
             fallback = _load_field(
                 store,
                 str(spec["fallback_dataset"]),
@@ -194,10 +201,14 @@ def _load_odds_inputs(
             if not fallback.empty:
                 if calendar is None:
                     calendar = _load_trading_dates(store)
-                frame = _aggregate_daily_to_monthly(
+                fallback = _aggregate_daily_to_monthly(
                     fallback, as_of=as_of, trading_dates=calendar
                 )
-                frame = frame[["date", "value", "available_date"]]
+                fallback = fallback[["date", "value", "available_date"]]
+                # 主表可能因上游只保留近三年而历史偏短；回退表（逐只成立日明细）
+                # 覆盖更长历史时优先使用，避免赔率分位只建立在少数月份上。
+                if frame.empty or _month_count(fallback) > _month_count(frame):
+                    frame = fallback
         raw[key] = frame
     return raw
 

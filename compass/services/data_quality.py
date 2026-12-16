@@ -356,6 +356,22 @@ def _assess_decision_inputs(
     def frame_for(dataset: str, ref: str, field: str) -> pd.DataFrame:
         return _load_input_frame(store, dataset, ref, field, cache)
 
+    def daily_to_complete_monthly(frame: pd.DataFrame) -> pd.DataFrame:
+        """逐日明细 -> 仅完整自然月的月频序列（排除当前未完成月）。"""
+        if frame is None or frame.empty:
+            return pd.DataFrame(columns=["date", "value", "available_date"])
+        work = frame.copy()
+        work["period"] = pd.to_datetime(work["date"], errors="coerce").dt.to_period("M")
+        work = work[work["period"] < pd.Timestamp(current).to_period("M")]
+        if work.empty:
+            return pd.DataFrame(columns=["date", "value", "available_date"])
+        grouped = work.groupby("period", as_index=False).agg(
+            value=("value", "sum"),
+            available_date=("available_date", "max"),
+        )
+        grouped["date"] = grouped["period"].dt.to_timestamp("M")
+        return grouped[["date", "value", "available_date"]]
+
     # 1) 赔率六项（policy.odds.indicators）
     odds_cfg = policy.get("odds") or {}
     min_months = int(odds_cfg.get("min_months", 36))
@@ -368,10 +384,20 @@ def _assess_decision_inputs(
         field = str(spec.get("field") or "value")
         frame = frame_for(dataset, ref, field)
         used_dataset, used_field = dataset, field
-        if frame.empty and spec.get("fallback_dataset"):
-            used_dataset = str(spec["fallback_dataset"])
-            used_field = str(spec.get("fallback_field") or field)
-            frame = frame_for(used_dataset, str(spec.get("fallback_ref") or ""), used_field)
+        if spec.get("fallback_dataset"):
+            fallback_dataset = str(spec["fallback_dataset"])
+            fallback_ref = str(spec.get("fallback_ref") or "")
+            fallback_field = str(spec.get("fallback_field") or field)
+            fallback = daily_to_complete_monthly(
+                frame_for(fallback_dataset, fallback_ref, fallback_field)
+            )
+            if not fallback.empty and (
+                frame.empty
+                or fallback["date"].dt.to_period("M").nunique()
+                > frame["date"].dt.to_period("M").nunique()
+            ):
+                used_dataset, used_field = fallback_dataset, fallback_field
+                frame = fallback
         metrics = _input_metrics(frame, current)
         max_age = spec.get("max_age_days")
         transform = str(spec.get("transform") or "")

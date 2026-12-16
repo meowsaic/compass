@@ -3012,6 +3012,44 @@ def test_daily_fallback_odds_inputs_point_in_time(tmp_path) -> None:
     assert not (fund["date"] > pd.Timestamp("2024-02-01")).any()
 
 
+def test_daily_fallback_preferred_when_it_covers_more_months(tmp_path) -> None:
+    from compass.services.decision import _load_odds_inputs
+    from compass.storage.repositories import Store
+
+    store = Store(tmp_path / "fallback_longer.db")
+    store.init()
+    # 月度主表只有 2 个月；逐只成立日明细覆盖 4 个完整月，应优先用更长的历史。
+    primary = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-01-31", "2024-02-29"]),
+            "shares_equity": [100.0, 110.0],
+            "release_date": pd.to_datetime(["2024-02-01", "2024-03-01"]),
+        }
+    )
+    store.market.upsert_series("fund_issuance", "", primary, ["shares_equity"], name="基金发行月频")
+    dates = pd.bdate_range("2024-01-02", "2024-04-20")
+    daily = pd.DataFrame(
+        {
+            "date": dates,
+            "shares_equity": np.linspace(1.0, 2.0, len(dates)),
+            "release_date": dates + pd.Timedelta(days=1),
+        }
+    )
+    store.market.upsert_series("fund_issuance_daily", "", daily, ["shares_equity"], name="基金发行日频")
+    raw = _load_odds_inputs(store, _policy(), as_of="2024-04-20")
+    fund = raw["fund_issuance"]
+    assert list(fund["date"]) == [
+        pd.Timestamp("2024-01-31"),
+        pd.Timestamp("2024-02-29"),
+        pd.Timestamp("2024-03-31"),
+    ]
+    # 未完成月（2024-04）不进入 PIT 输入
+    assert not (fund["date"] > pd.Timestamp("2024-03-31")).any()
+    assert fund["value"].iloc[0] == pytest.approx(
+        daily.loc[daily["date"].dt.month == 1, "shares_equity"].sum()
+    )
+
+
 def test_clean_obs_dedupes_by_business_key_not_available_date_or_value() -> None:
     from compass.domain.decision.signals import _clean_obs
 
