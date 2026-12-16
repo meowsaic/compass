@@ -167,13 +167,13 @@ def test_dataset_catalog_includes_unregistered_and_reports_field_coverage(store:
     # gold 未入库也必须出现在目录中并明确标记为空，而不是从列表里消失。
     gold = datasets["gold"]
     assert gold["rows"] == 0
-    assert gold["registered"] is False
+    assert gold["in_database"] is False
     assert gold["freshness_status"] == "empty"
     assert gold["category"] == "赔率与另类资产"
     assert gold["field_coverage"]["missing"] == ["close"]
     # 已入库但缺字段（如 pb_median）也给出字段覆盖，而非留空。
     lg = datasets["lg_valuation"]
-    assert lg["registered"] is True
+    assert lg["in_database"] is True
     assert "pb_median" in lg["field_coverage"]["missing"]
     assert "dy" in lg["field_coverage"]["present"]
     assert lg["field_coverage"]["ratio"] == pytest.approx(0.5)

@@ -547,67 +547,20 @@ def national_team_view(
     prices_long = _cached_frame(
         ("nt_prices", today_str), store, lambda: store.market.load_series("nt_prices", end=today_str)
     )
-    if shares_long.empty:
-        # 完全没抓到份额时也要暴露配置池与缺失代码，不能返回空对象让调用方
-        # 以为“没有这个功能”；同时保持与正常结构同形，前端无需特判。
-        return {
-            "range_change": {"shares_yi": None, "shares_pct": None},
-            "price_coverage": {"priced_count": 0, "etf_count": 0, "missing_price_count": 0},
-            "as_of": {"shares": None, "prices": None, "holders": None, "view": today_str},
-            "windows": windows,
-            "groups": [],
-            "etfs": [],
-            "broad": {},
-            "total": {},
-            "configured_count": len(items),
-            "missing_codes": [str(i["code"]) for i in items],
-            "series": [],
-            "monthly_flow": [],
-            "trend": [],
-            "trend_range": trend_range,
-            "granularity": granularity,
-            "trend_basis": "尚未抓取 ETF 份额数据",
-            "trend_etf_count": 0,
-            "trend_start": None,
-            "trend_note": "尚未抓取 ETF 份额数据，请先刷新或运行数据更新。",
-            "split_days": 0,
-            "holders": [],
-            "holders_total": {"basis": "report_period", "is_confirmed_holding": True},
-            "empty_reason": "no_share_data",
-            "index_aggregates": universe["index_aggregates"],
-            "universe": universe_meta,
-            "data_basis": _data_basis(),
-            "confirmed_holdings": {
-                "basis": "report_period",
-                "is_confirmed_holding": True,
-                "as_of": None,
-                "report_period_as_of": None,
-                "available_as_of": None,
-                "etf_count": 0,
-                "shares_yi": None,
-                "value_yi": None,
-                "priced_count": 0,
-                "missing_price_count": 0,
-                "note": CONFIRMED_HOLDINGS_NOTE,
-            },
-            "share_flow_proxy": {
-                "basis": "daily_share_flow_proxy",
-                "is_confirmed_holding": False,
-                "as_of": None,
-                "etf_count": 0,
-                "priced_count": 0,
-                "stale_count": 0,
-                "shares_yi": None,
-                "value_yi": None,
-                "net_20d_yi": None,
-                "net_20d_coverage": "0/0",
-                "monthly_flow": [],
-                "note": SHARE_FLOW_PROXY_NOTE,
-            },
-            "broad_index_trend": {"dates": [], "shares": {}, "value": {}, "indexes": [], "note": "尚未抓取 ETF 份额数据"},
-        }
-    shares = shares_long.rename(columns={"ref": "code"})[["date", "code", "value"]].rename(columns={"value": "shares"})
-    prices = prices_long.rename(columns={"ref": "code"})[["date", "code", "value"]].rename(columns={"value": "close"})
+    # 日频份额缺失只影响 share_flow_proxy；确认持仓依赖 nt_holders 与报告期可用性，
+    # 必须继续正常计算，不能被 shares_long.empty 提前返回清零。
+    shares = (
+        shares_long.rename(columns={"ref": "code"})[["date", "code", "value"]].rename(columns={"value": "shares"})
+        if not shares_long.empty
+        else pd.DataFrame(columns=["date", "code", "shares"])
+    )
+    prices = (
+        prices_long.rename(columns={"ref": "code"})[["date", "code", "value"]].rename(columns={"value": "close"})
+        if not prices_long.empty
+        else pd.DataFrame(columns=["date", "code", "close"])
+    )
+    shares_as_of = str(pd.Timestamp(shares["date"].max()).date()) if not shares.empty else None
+    prices_as_of = str(pd.Timestamp(prices["date"].max()).date()) if not prices.empty else None
     holders = _cached_frame(
         ("nt_holders", today_str), store, store.market.load_nt_holders
     )
@@ -702,11 +655,15 @@ def national_team_view(
     shares_latest = pd.Timestamp(shares["date"].max()) if not shares.empty else None
 
     latest_close = prices.sort_values("date").groupby("code")["close"].last().to_dict() if not prices.empty else {}
-    latest_shares = shares.sort_values("date").groupby("code")["shares"].last().to_dict()
+    latest_shares = shares.sort_values("date").groupby("code")["shares"].last().to_dict() if not shares.empty else {}
     price_last = prices.sort_values("date").groupby("code")["date"].last().to_dict() if not prices.empty else {}
 
     # 一次性预计算：逐代码窗口金额/份额变化与最后观测日，避免 summarize 反复扫描长表。
-    shares_last = shares.groupby("code")["date"].max()
+    shares_last = (
+        shares.groupby("code")["date"].max()
+        if not shares.empty
+        else pd.Series(dtype="datetime64[ns]")
+    )
     stale_set = {
         str(code) for code, last in shares_last.items()
         if shares_latest is not None and pd.Timestamp(last) < shares_latest - pd.Timedelta(days=7)
@@ -719,6 +676,15 @@ def national_team_view(
         if last_price is None or last_share is None:
             return False
         return pd.Timestamp(last_price) >= pd.Timestamp(last_share) - pd.Timedelta(days=7)
+
+    def confirmed_close(code: str) -> float | None:
+        """确认持仓估值：缺日频份额不阻断；有份额时仍要求价格与份额同期。"""
+        close = latest_close.get(code)
+        if close is None or pd.isna(close):
+            return None
+        if code not in shares_last.index:
+            return float(close)
+        return float(close) if price_usable(code) else None
 
     # 逐 ETF 的窗口统计改用 numpy 切片：40+ 只 × 多个窗口时，逐组 pandas
     # tail/loc 会在首屏产生上千次 Series 构造，是资金面的主要计算开销。
@@ -848,7 +814,14 @@ def national_team_view(
     trend: list[dict[str, Any]] = []
     trend_note = ""
     trend_window_start: pd.Timestamp | None = None
-    broad_index_trend: dict[str, Any] = {"dates": [], "shares": {}, "value": {}, "indexes": [], "note": ""}
+    broad_latest_date: pd.Timestamp | None = None
+    broad_index_trend: dict[str, Any] = {
+        "dates": [],
+        "shares": {},
+        "value": {},
+        "indexes": [],
+        "note": "尚未抓取 ETF 份额数据" if shares.empty else "",
+    }
     if not broad_flow.empty:
         daily = broad_flow.groupby("date")["shares"].sum().sort_index()
         weekly = daily[daily.index.to_series().dt.dayofweek == 4]
@@ -862,6 +835,7 @@ def national_team_view(
         ]
 
         latest_date = pd.Timestamp(broad_flow["date"].max())
+        broad_latest_date = latest_date
         requested_start = _trend_start(latest_date, trend_range)
         data_first = pd.Timestamp(shares["date"].min())
         # 固定可比样本的窗口不能早于数据首日；否则“5 年”会因没有任何 ETF
@@ -992,7 +966,7 @@ def national_team_view(
                 prev = code_history[code_history["period"] == periods[1]] if len(periods) > 1 else pd.DataFrame()
                 cur_shares = float(cur["shares"].sum())
                 prev_shares = float(prev["shares"].sum()) if not prev.empty else None
-                close = latest_close.get(code) if price_usable(code) else None
+                close = confirmed_close(code)
                 holder_period = max(holder_period, periods[0])
                 etf_shares = float(latest_shares[code]) if code in latest_shares else None
                 availability = holder_availability(code, periods[0])
@@ -1071,8 +1045,8 @@ def national_team_view(
             "missing_price_count": total.get("missing_price_count", 0),
         },
         "as_of": {
-            "shares": str(pd.Timestamp(shares["date"].max()).date()),
-            "prices": str(pd.Timestamp(prices["date"].max()).date()) if not prices.empty else None,
+            "shares": shares_as_of,
+            "prices": prices_as_of,
             "holders": holder_period or None,
             "view": today_str,
         },
@@ -1083,15 +1057,24 @@ def national_team_view(
         "total": total,
         "configured_count": len(all_codes),
         "missing_codes": missing_codes,
+        "empty_reason": (
+            "no_share_data"
+            if shares.empty
+            else ("no_broad_share_data" if broad_latest_date is None else None)
+        ),
         "series": series,
         "monthly_flow": monthly_flow,
         "trend": trend,
         "trend_range": trend_range,
         "granularity": granularity,
-        "trend_basis": "区间起点前已有份额数据的宽基 ETF 固定可比样本；份额为存量，净申购为流量，累计流量由各期净申购累加",
-        "trend_etf_count": len(eligible_codes) if broad_flow is not None and not broad_flow.empty else 0,
+        "trend_basis": (
+            "尚未抓取 ETF 份额数据"
+            if shares.empty
+            else "区间起点前已有份额数据的宽基 ETF 固定可比样本；份额为存量，净申购为流量，累计流量由各期净申购累加"
+        ),
+        "trend_etf_count": len(eligible_codes) if not broad_flow.empty else 0,
         "trend_start": None if trend_window_start is None else str(trend_window_start.date()),
-        "trend_note": trend_note,
+        "trend_note": "尚未抓取 ETF 份额数据，请先刷新或运行数据更新。" if shares.empty else trend_note,
         "split_days": split_days,
         "holders": holder_rows,
         "holders_total": holder_total,
@@ -1107,20 +1090,29 @@ def national_team_view(
             "value_yi": holder_total["value_yi"],
             "priced_count": holder_total["priced_count"],
             "missing_price_count": holder_total["missing_price_count"],
+            "periods": holder_total["periods"],
+            "oldest_period": holder_total["oldest_period"],
+            "mixed_periods": holder_total["mixed_periods"],
             "publish_date_known_count": sum(1 for r in holder_rows if r["publish_date"]),
             "note": CONFIRMED_HOLDINGS_NOTE,
         },
+        # 份额流代理固定使用宽基（broad）作用域；不静默回退到 total，避免覆盖数与口径漂移。
         "share_flow_proxy": {
             "basis": "daily_share_flow_proxy",
             "is_confirmed_holding": False,
-            "as_of": str(pd.Timestamp(shares["date"].max()).date()),
-            "etf_count": (broad or total).get("etf_count", 0),
-            "priced_count": (broad or total).get("priced_count", 0),
-            "stale_count": (broad or total).get("stale_count", 0),
-            "shares_yi": (broad or total).get("shares_yi"),
-            "value_yi": (broad or total).get("value_yi"),
-            "net_20d_yi": (broad or total).get("net_20d_yi"),
-            "net_20d_coverage": (broad or total).get("net_20d_coverage"),
+            "scope": "broad",
+            "scope_label": "宽基 ETF（配置池 kind=broad）",
+            "scope_count": len(broad_codes),
+            "configured_count": len(all_codes),
+            "as_of": None if broad_latest_date is None else str(broad_latest_date.date()),
+            "etf_count": broad.get("etf_count", 0),
+            "priced_count": broad.get("priced_count", 0),
+            "missing_price_count": broad.get("missing_price_count", 0),
+            "stale_count": broad.get("stale_count", 0),
+            "shares_yi": broad.get("shares_yi"),
+            "value_yi": broad.get("value_yi"),
+            "net_20d_yi": broad.get("net_20d_yi"),
+            "net_20d_coverage": broad.get("net_20d_coverage"),
             "monthly_flow": monthly_flow,
             "note": SHARE_FLOW_PROXY_NOTE,
         },

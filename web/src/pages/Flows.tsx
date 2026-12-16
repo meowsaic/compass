@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { api, fmt, pct, shortDate, signed, SNAPSHOT, type FlowsPayload } from '../api'
+import { api, fmt, pct, shortDate, signed, SNAPSHOT, type ConfirmedHoldingsSummary, type FlowsPayload, type ShareFlowProxySummary } from '../api'
 import { DataTable, Empty, ErrorBox, LineChart, Loading, Metric, PageHeader, Panel, Segmented, Status, usePolling, type ChartOption } from '../components'
 
 const MARGIN_METRICS: Record<string, { label: string; unit: string; digits: number }> = {
@@ -10,6 +10,16 @@ const MARGIN_METRICS: Record<string, { label: string; unit: string; digits: numb
   investor_num: { label: '参与投资者', unit: '人', digits: 0 },
   fin_balance: { label: '融资余额', unit: '亿元', digits: 0 },
   loan_balance: { label: '融券余额', unit: '亿元', digits: 0 },
+}
+
+const MARGIN_EMPTY = {
+  title: '暂无两融数据',
+  detail: '尚未抓取两融数据；可点击“在线刷新资金面”或先运行数据更新。',
+}
+
+function signedPp(value: number | null | undefined, digits = 1) {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return '—'
+  return `${signed(value, digits)}pp`
 }
 
 export default function Flows() {
@@ -226,12 +236,19 @@ export default function Flows() {
   const holderTotal = nt.holders_total || {}
   const etfTotal = nt.total || {}
   const broad = nt.broad || {}
-  const confirmed = nt.confirmed_holdings || { basis: 'report_period', is_confirmed_holding: true, etf_count: 0 }
-  const proxy = nt.share_flow_proxy || { basis: 'daily_share_flow_proxy', is_confirmed_holding: false }
-  const proxyAsOf = proxy.as_of || nt.as_of?.shares || null
-  const monthlyFlow = (proxy.monthly_flow || nt.monthly_flow || []).filter((row: any) => row && row.month)
+  const confirmed: ConfirmedHoldingsSummary = nt.confirmed_holdings || { basis: 'report_period', is_confirmed_holding: true, etf_count: 0, periods: {}, oldest_period: null, mixed_periods: false }
+  const proxy: ShareFlowProxySummary = nt.share_flow_proxy || { basis: 'daily_share_flow_proxy', is_confirmed_holding: false, scope: 'broad', scope_count: 0, configured_count: 0, monthly_flow: [] }
+  const proxyAsOf = proxy.as_of || null
+  const monthlyFlow = (proxy.monthly_flow || []).filter((row: any) => row && row.month)
   const monthlyKnown = monthlyFlow.filter((row: any) => row.net_yi != null)
   const latestMonthly = monthlyKnown[monthlyKnown.length - 1]
+  const confirmedMixed = confirmed.mixed_periods ?? holderTotal.mixed_periods
+  const confirmedOldest = confirmed.oldest_period ?? holderTotal.oldest_period
+  const confirmedPeriods = confirmed.periods || holderTotal.periods || {}
+  const periodSummary = Object.entries(confirmedPeriods).map(([period, count]) => `${period}: ${count} 只`).join(' · ')
+  const proxyScope = proxy.scope || 'broad'
+  const proxyScopeCount = proxy.scope_count ?? 0
+  const proxyConfiguredCount = proxy.configured_count ?? nt.configured_count ?? 0
   const marginChange = margin.change || {}
   const marginYoy = margin.yoy || {}
   const balanceChange = marginChange.margin_balance || {}
@@ -251,19 +268,21 @@ export default function Flows() {
       <Metric label="交易额占比" value={fmt(latest.trade_amt_ratio, 2)} unit="%" note="占 A 股成交额的近似比例" />
       <Metric label="宽基 ETF 份额" value={fmt(broad.shares_yi, 0)} unit="亿份" note={`截至 ${broad.as_of || nt.as_of?.shares || '—'} · ${broad.etf_count || 0} 只${broad.stale_count ? ` · ${broad.stale_count} 只数据陈旧` : ''}`} />
       <Metric label="已识别国家队持仓" value={holderTotal.value_yi == null ? '—' : fmt(holderTotal.value_yi, 0)} unit="亿元" note={`报告期 ${nt.as_of?.holders || '—'}${holderTotal.mixed_periods ? `（含较早报告期，最早 ${holderTotal.oldest_period}）` : ''} · 非实时`} tone="warn" />
-      <Metric label="主动权益仓位" value={fmt(fpLatest.stock_pct, 1)} unit="%" note={`${fpLatest.period || '—'} 季报 · 环比 ${signed(fpLatest.delta_pp, 2)}pp · 净资产加权`} />
-      <Metric label="维持担保比例" value={guarantee == null ? '—' : fmt(guarantee, 1)} unit={guarantee == null ? '' : '%'} note={guarantee == null ? '数据源未提供 · 诚实空态' : `${margin.as_of || '—'} · 20日 ${signed(guaranteeChange['20d'], 1)}pp`} tone={guarantee == null ? 'warn' : 'default'} />
+      <Metric label="主动权益仓位" value={fmt(fpLatest.stock_pct, 1)} unit="%" note={`${fpLatest.period || '—'} 季报 · 环比 ${signedPp(fpLatest.delta_pp, 2)} · 净资产加权`} />
+      <Metric label="维持担保比例" value={guarantee == null ? '—' : fmt(guarantee, 1)} unit={guarantee == null ? '' : '%'} note={!margin.as_of ? MARGIN_EMPTY.title : guarantee == null ? '数据源未提供 · 诚实空态' : `${margin.as_of} · 20日 ${signedPp(guaranteeChange['20d'], 1)}`} tone={guarantee == null ? 'warn' : 'default'} />
     </div>
 
     <div className="grid two-col">
       <Panel title="确认持仓 · 国家队 ETF（定期报告口径）" subtitle={`报告期 ${confirmed.report_period_as_of || confirmed.as_of || '—'} · 可用日 ${confirmed.available_as_of || '—'} · 覆盖 ${confirmed.etf_count ?? 0} 只`} actions={<Status tone="warn">is_confirmed_holding = {String(confirmed.is_confirmed_holding)}</Status>}>
         <div className="notice info">{confirmed.note || nt.data_basis?.confirmed_holdings?.note || '确认持仓来自基金定期报告前十大持有人，报告期与公告可用日分开，非实时仓位。'}</div>
+        {confirmedMixed && <div className="notice warn">确认持仓包含多个报告期（{periodSummary}）；汇总为跨期合计，请按报告期表逐行查看，不做前值填充。</div>}
         <div className="definition-list">
           <div><span>口径 basis</span><b className="mono">{confirmed.basis}</b></div>
           <div><span>确认持仓标记</span><b>{String(confirmed.is_confirmed_holding)}</b></div>
           <div><span>最新报告期（数据截止）</span><b>{confirmed.report_period_as_of || confirmed.as_of || '—'}</b></div>
           <div><span>数据可用日</span><b>{confirmed.available_as_of || '—'}</b></div>
-          <div><span>覆盖数量</span><b>{confirmed.etf_count ?? 0} 只{holderTotal.mixed_periods ? ` · 含多报告期（最早 ${holderTotal.oldest_period}）` : ''}</b></div>
+          <div><span>覆盖数量</span><b>{confirmed.etf_count ?? 0} 只{confirmedMixed ? ` · 含多报告期（最早 ${confirmedOldest}）` : ''}</b></div>
+          <div><span>报告期分布</span><b>{periodSummary || '—'}</b></div>
           <div><span>识别持仓份额</span><b>{fmt(confirmed.shares_yi ?? holderTotal.shares_yi, 2)} 亿份</b></div>
           <div><span>估算市值（报告期份额 × 最新价）</span><b>{fmt(confirmed.value_yi ?? holderTotal.value_yi, 1)} 亿元</b></div>
           <div><span>已计价 / 缺价</span><b>{confirmed.priced_count ?? holderTotal.priced_count ?? 0} / {confirmed.missing_price_count ?? holderTotal.missing_price_count ?? 0} 只</b></div>
@@ -275,13 +294,15 @@ export default function Flows() {
           <span>报告期缺失不做前值填充 · 非实时</span>
         </div> : <Empty title="暂无已到可用日的确认持仓" detail="仅展示公告日或法定披露截止日已到的前十大持有人记录；未公告报告期不会提前纳入。" />}
       </Panel>
-      <Panel title="份额流代理 · ETF 份额（日频口径）" subtitle={`数据截止 ${proxyAsOf || '—'} · 覆盖 ${proxy.etf_count ?? 0} / ${nt.configured_count ?? 0} 只`} actions={<Status tone="info">is_confirmed_holding = {String(proxy.is_confirmed_holding)}</Status>}>
+      <Panel title="份额流代理 · ETF 份额（日频口径）" subtitle={`作用域 ${proxyScope} · 数据截止 ${proxyAsOf || '—'} · 覆盖 ${proxy.etf_count ?? 0} / ${proxyScopeCount} 只`} actions={<Status tone="info">is_confirmed_holding = {String(proxy.is_confirmed_holding)}</Status>}>
         <div className="notice warn">{proxy.note || nt.data_basis?.share_flow_proxy?.note || '日频份额变动只是资金流/流动性代理，不等于国家队确认持仓。'}</div>
         <div className="definition-list">
           <div><span>口径 basis</span><b className="mono">{proxy.basis}</b></div>
           <div><span>确认持仓标记</span><b>{String(proxy.is_confirmed_holding)}</b></div>
+          <div><span>代理作用域</span><b>{proxyScope}（{proxy.scope_label || '宽基 ETF'}）</b></div>
           <div><span>数据截止日</span><b>{proxyAsOf || '—'}</b></div>
-          <div><span>覆盖数量</span><b>{proxy.etf_count ?? 0} / {nt.configured_count ?? 0} 只（已计价 {proxy.priced_count ?? 0} · 份额陈旧 {proxy.stale_count ?? 0}）</b></div>
+          <div><span>覆盖数量</span><b>{proxy.etf_count ?? 0} / {proxyScopeCount} 只（作用域 {proxyScope}；配置池总计 {proxyConfiguredCount} 只）</b></div>
+          <div><span>价格覆盖</span><b>已计价 {proxy.priced_count ?? 0} · 缺价 {proxy.missing_price_count ?? 0} · 份额陈旧 {proxy.stale_count ?? 0}</b></div>
           <div><span>近 20 日净流入（代理）</span><b>{proxy.net_20d_yi == null ? '—' : `${signed(proxy.net_20d_yi, 1)} 亿元`} · 覆盖 {proxy.net_20d_coverage || '0/0'}</b></div>
           <div><span>最新月度净流入（代理）</span><b>{latestMonthly ? `${latestMonthly.month} · ${signed(latestMonthly.net_yi, 1)} 亿元` : '—'}</b></div>
           <div><span>代理份额 / 估算市值</span><b>{fmt(proxy.shares_yi, 1)} 亿份 / {fmt(proxy.value_yi, 0)} 亿元</b></div>
@@ -293,7 +314,7 @@ export default function Flows() {
             { key: 'month', label: '月份' },
             { key: 'net_yi', label: '净流入(亿元)', align: 'right', render: (r: any) => signed(r.net_yi, 1) },
           ]} />
-        </details> : <Empty title="暂无月度份额流代理" detail={nt.empty_reason === 'no_share_data' ? '尚未抓取 ETF 交易所份额数据；请点击“在线刷新资金面”。' : '需要至少两个有效份额观测日才能估算净流入。'} />}
+        </details> : <Empty title="暂无月度份额流代理" detail={nt.empty_reason === 'no_share_data' ? '尚未抓取 ETF 交易所份额数据；请点击“在线刷新资金面”。' : nt.empty_reason === 'no_broad_share_data' ? '尚无宽基（broad）ETF 份额数据；代理作用域不回退到行业/其他 ETF。' : '需要至少两个有效份额观测日才能估算净流入。'} />}
       </Panel>
     </div>
 
@@ -324,11 +345,11 @@ export default function Flows() {
           <div className="mini-card">
             <span>维持担保比例</span>
             {guarantee == null ? <Status tone="warn">无数据</Status> : <b>{fmt(guarantee, 1)}%</b>}
-            <small>{guarantee == null ? '数据源未提供 avg_guarantee_ratio，诚实空态' : `5日 ${signed(guaranteeChange['5d'], 1)} · 20日 ${signed(guaranteeChange['20d'], 1)} · 60日 ${signed(guaranteeChange['60d'], 1)} · 同比 ${signed(guaranteeYoy.delta, 1)}pp · 分位 ${fmt(margin.pct_all?.avg_guarantee_ratio, 0)}%`}</small>
+            <small>{guarantee == null ? '数据源未提供 avg_guarantee_ratio，诚实空态' : `5日 ${signedPp(guaranteeChange['5d'], 1)} · 20日 ${signedPp(guaranteeChange['20d'], 1)} · 60日 ${signedPp(guaranteeChange['60d'], 1)} · 同比 ${signedPp(guaranteeYoy.delta, 1)} · 分位 ${fmt(margin.pct_all?.avg_guarantee_ratio, 0)}%`}</small>
           </div>
         </div>
         {guarantee == null && <div className="notice warn" style={{ marginTop: 12 }}>当前两融数据源未提供维持担保比例（avg_guarantee_ratio），本项保持空态，不用 0 或占位值替代。</div>}
-      </> : <Empty title="暂无两融杠杆数据" detail="可按上方按钮在线刷新，或先运行数据更新。" />}
+      </> : <Empty title={MARGIN_EMPTY.title} detail={MARGIN_EMPTY.detail} />}
     </Panel>
 
     <Panel title="两融历史趋势" subtitle={`${margin.trend_start || '—'} → ${margin.trend_end || '—'} · 来源：东方财富 · 单位随指标切换`} actions={<select value={metric} onChange={e => setMetric(e.target.value)} aria-label="两融指标">{Object.entries(MARGIN_METRICS).map(([key, m]) => <option key={key} value={key}>{m.label}</option>)}</select>}>
@@ -340,7 +361,7 @@ export default function Flows() {
           <button className="text-button" onClick={() => setShowTable(v => !v)}>{showTable ? '隐藏数值表' : '显示数值表'}</button>
         </div>
         {showTable && <DataTable maxHeight={320} rows={[...trend].reverse()} columns={[{ key: 'date', label: '期末日期' }, { key: metric, label: `${meta.label} (${meta.unit})`, align: 'right', render: (r: any) => fmt(r[metric], meta.digits) }]} />}
-      </> : <Empty title="暂无两融趋势" detail="可按上方按钮在线刷新，或先运行数据更新。" />}
+      </> : <Empty title={MARGIN_EMPTY.title} detail={MARGIN_EMPTY.detail} />}
     </Panel>
 
     <Panel title="宽基 ETF 份额与净申赎" subtitle={[`当前粒度：${granularity === 'day' ? '日' : granularity === 'week' ? '周' : '月'}`, ntView === 'index' ? `按配置池跟踪标的归并为 ${idxMeta.length} 个宽基` : nt.trend_basis, ntView === 'index' ? '' : nt.trend_note].filter(Boolean).join('；') || '固定可比样本'} actions={<>

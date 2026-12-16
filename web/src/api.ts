@@ -17,6 +17,9 @@ export interface ConfirmedHoldingsSummary extends DataBasis {
   priced_count?: number
   missing_price_count?: number
   publish_date_known_count?: number
+  periods?: Record<string, number>
+  oldest_period?: string | null
+  mixed_periods?: boolean
 }
 
 export interface MonthlyFlowRow {
@@ -25,9 +28,14 @@ export interface MonthlyFlowRow {
 }
 
 export interface ShareFlowProxySummary extends DataBasis {
+  scope?: string
+  scope_label?: string
+  scope_count?: number
+  configured_count?: number
   as_of?: string | null
   etf_count?: number
   priced_count?: number
+  missing_price_count?: number
   stale_count?: number
   shares_yi?: number | null
   value_yi?: number | null
@@ -139,7 +147,7 @@ export interface DatasetItem {
   freshness_status?: 'ok' | 'warning' | 'stale' | 'empty' | string
   critical?: boolean
   affects_decision_ready?: boolean
-  registered?: boolean
+  in_database?: boolean
   field_coverage?: FieldCoverage
   issues?: DatasetIssue[]
   last_fetch?: Record<string, any> | null

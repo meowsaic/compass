@@ -19,6 +19,10 @@ function freshnessTone(value: string): 'good' | 'warn' | 'bad' | 'neutral' {
   return 'neutral'
 }
 
+function freshnessLabel(value: string): string {
+  return { ok: '正常', warning: '注意', stale: '陈旧', empty: '缺失' }[value] || value
+}
+
 export default function DataSettings() {
   const { data, error, loading, reload } = usePolling(() => api.get<DataQualityPayload>('/api/data'), [])
   const [busy, setBusy] = useState('')
@@ -113,7 +117,7 @@ export default function DataSettings() {
       { key: 'last_date', label: '最后日期', render: (i: any) => shortDate(i.last_date) }, { key: 'message', label: '说明', width: 420 },
     ]} /></Panel>}
 
-    <Panel title="数据集目录与新鲜度" subtitle={`按类别分组 · 共 ${datasets.length} 个数据集：ok ${freshCounts.ok} / warning ${freshCounts.warning} / stale ${freshCounts.stale} / 缺失 ${freshCounts.empty} · 行数为序列元数据统计`} actions={<button className="text-button" onClick={() => action('verify')} disabled={busy === 'verify'}>重新校验数据库</button>}>
+    <Panel title="数据集目录与新鲜度" subtitle={`按类别分组 · 共 ${datasets.length} 个数据集：正常 ${freshCounts.ok} / 注意 ${freshCounts.warning} / 陈旧 ${freshCounts.stale} / 缺失 ${freshCounts.empty} · 行数为序列元数据统计`} actions={<button className="text-button" onClick={() => action('verify')} disabled={busy === 'verify'}>重新校验数据库</button>}>
       <div className="toolbar wrap">
         <input className="search" value={search} onChange={e => setSearch(e.target.value)} placeholder="搜索数据集 / 名称 / 来源 / 字段" aria-label="搜索数据集" />
         <select value={category} onChange={e => setCategory(e.target.value)} aria-label="筛选类别">
@@ -122,9 +126,9 @@ export default function DataSettings() {
         </select>
         <Segmented value={freshness} onChange={setFreshness} label="按状态筛选" options={[
           { value: 'all', label: '全部' },
-          { value: 'ok', label: 'ok' },
-          { value: 'warning', label: 'warning' },
-          { value: 'stale', label: 'stale' },
+          { value: 'ok', label: '正常' },
+          { value: 'warning', label: '注意' },
+          { value: 'stale', label: '陈旧' },
           { value: 'empty', label: '缺失' },
         ]} />
         <span className="muted">显示 {filteredDatasets.length} / {datasets.length} 个</span>
@@ -151,7 +155,7 @@ export default function DataSettings() {
             { key: 'refs', label: '标的数', align: 'right', sortable: true, render: (d: DatasetItem) => d.refs ?? 0 },
             {
               key: 'field_coverage', label: '字段覆盖', sortable: true,
-              sortValue: (d: DatasetItem) => d.field_coverage?.ratio ?? -1,
+              sortValue: (d: DatasetItem) => d.field_coverage?.ratio ?? null,
               render: (d: DatasetItem) => {
                 const coverage = d.field_coverage
                 if (!coverage || coverage.expected === 0) return <span className="muted">未定义必填字段</span>
@@ -167,7 +171,7 @@ export default function DataSettings() {
             },
             {
               key: 'age_days', label: '滞后天数', align: 'right', sortable: true,
-              sortValue: (d: DatasetItem) => d.age_days ?? -1,
+              sortValue: (d: DatasetItem) => d.age_days ?? null,
               render: (d: DatasetItem) => d.age_days == null ? '—' : `${d.age_days} / ${d.max_age_days ?? '—'}`,
             },
             {
@@ -175,7 +179,7 @@ export default function DataSettings() {
               sortValue: (d: DatasetItem) => freshnessOf(d),
               render: (d: DatasetItem) => {
                 const state = freshnessOf(d)
-                return <Status tone={freshnessTone(state)}>{state === 'empty' ? '缺失' : state}</Status>
+                return <Status tone={freshnessTone(state)}>{freshnessLabel(state)}</Status>
               },
             },
             {

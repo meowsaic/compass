@@ -159,6 +159,104 @@ def test_margin_view_exposes_yoy_and_honest_empty_guarantee(store, tmp_path) -> 
     assert partial["yoy"]["margin_balance"]["delta"] is None
 
 
+def test_share_flow_proxy_scope_is_broad_with_44_of_58_denominator(store) -> None:
+    config = load_config()
+    items = config.flows["national_team"]["etfs"]
+    broad_codes = [item["code"] for item in items if item.get("kind") == "broad"]
+    all_codes = [item["code"] for item in items]
+    assert len(broad_codes) == 44
+    assert len(all_codes) == 58
+    code = broad_codes[0]
+    dates = ["2026-02-26", "2026-02-27"]
+    store.market.upsert_series(
+        "nt_shares", code, pd.DataFrame({"date": dates, "shares": [1e8, 1.1e8]}), ["shares"]
+    )
+    store.market.upsert_series(
+        "nt_prices", code, pd.DataFrame({"date": dates, "close": [4.0, 4.0]}), ["close"]
+    )
+    view = national_team_view(store, config, as_of="2026-03-01")
+    proxy = view["share_flow_proxy"]
+    assert proxy["scope"] == "broad"
+    assert proxy["scope_count"] == 44
+    assert proxy["configured_count"] == 58
+    assert proxy["etf_count"] == 1
+    assert proxy["as_of"] == "2026-02-27"
+    assert proxy["net_20d_coverage"] == "1/1"
+    assert proxy["monthly_flow"][-1]["month"] == "2026-02"
+
+
+def test_share_flow_proxy_does_not_fall_back_to_total_when_broad_empty(store) -> None:
+    config = load_config()
+    items = config.flows["national_team"]["etfs"]
+    non_broad = next(item for item in items if item.get("kind") != "broad")
+    dates = ["2026-02-26", "2026-02-27"]
+    store.market.upsert_series(
+        "nt_shares", non_broad["code"], pd.DataFrame({"date": dates, "shares": [1e8, 1.1e8]}), ["shares"]
+    )
+    store.market.upsert_series(
+        "nt_prices", non_broad["code"], pd.DataFrame({"date": dates, "close": [1.0, 1.0]}), ["close"]
+    )
+    view = national_team_view(store, config, as_of="2026-03-01")
+    proxy = view["share_flow_proxy"]
+    assert view["total"]["etf_count"] == 1
+    # 代理作用域固定 broad：非宽基数据不得静默回退成代理总量。
+    assert proxy["etf_count"] == 0
+    assert proxy["shares_yi"] is None
+    assert proxy["as_of"] is None
+    assert proxy["monthly_flow"] == []
+    assert proxy["net_20d_yi"] is None
+    assert view["empty_reason"] == "no_broad_share_data"
+
+
+def test_confirmed_holdings_visible_without_any_nt_shares(store) -> None:
+    config = load_config()
+    code = config.flows["national_team"]["etfs"][0]["code"]
+    store.market.upsert_nt_holders(
+        pd.DataFrame([{
+            "code": code, "period": "2025-06-30", "holder": "中央汇金投资有限责任公司",
+            "shares": 1e8, "pct": 50.0, "group": "汇金投资",
+        }])
+    )
+    view = national_team_view(store, config, as_of="2026-01-01")
+    assert len(view["holders"]) == 1
+    confirmed = view["confirmed_holdings"]
+    assert confirmed["is_confirmed_holding"] is True
+    assert confirmed["etf_count"] == 1
+    assert confirmed["shares_yi"] == pytest.approx(1.0)
+    # 无价格时保留份额并明确缺价数量，不清空整块确认持仓。
+    assert confirmed["value_yi"] is None
+    assert confirmed["priced_count"] == 0
+    assert confirmed["missing_price_count"] == 1
+    proxy = view["share_flow_proxy"]
+    assert proxy["etf_count"] == 0
+    assert proxy["as_of"] is None
+    assert view["as_of"]["shares"] is None
+    assert view["empty_reason"] == "no_share_data"
+
+
+def test_confirmed_holdings_reports_mixed_periods(store) -> None:
+    config = load_config()
+    codes = [item["code"] for item in config.flows["national_team"]["etfs"][:2]]
+    store.market.upsert_nt_holders(
+        pd.DataFrame([
+            {
+                "code": codes[0], "period": "2025-12-31", "holder": "中央汇金投资有限责任公司",
+                "shares": 1e8, "pct": 40.0, "group": "汇金投资",
+            },
+            {
+                "code": codes[1], "period": "2025-06-30", "holder": "中央汇金资产管理有限责任公司",
+                "shares": 2e8, "pct": 30.0, "group": "汇金资管",
+            },
+        ])
+    )
+    view = national_team_view(store, config, as_of="2026-04-01")
+    confirmed = view["confirmed_holdings"]
+    assert confirmed["etf_count"] == 2
+    assert confirmed["mixed_periods"] is True
+    assert confirmed["oldest_period"] == "2025-06-30"
+    assert confirmed["periods"] == {"2025-12-31": 1, "2025-06-30": 1}
+
+
 def test_window_net_flow_is_unknown_if_any_component_price_missing(store) -> None:
     config = load_config()
     codes = [item["code"] for item in config.flows["national_team"]["etfs"][:2]]
