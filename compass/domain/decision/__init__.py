@@ -1,12 +1,22 @@
 """决策层 MVP：核心权益风险预算与赔率分（纯计算，不依赖存储/服务/框架）。"""
 from __future__ import annotations
 
-from compass.domain.decision.budget import apply_reentry, evaluate_budget, evaluate_guardrail
+from compass.domain.decision.budget import (
+    apply_guardrail_control,
+    apply_position_controls,
+    apply_reentry,
+    evaluate_budget,
+    evaluate_guardrail,
+)
 from compass.domain.decision.policy import (
     DEFAULT_POLICY_PATH,
     PolicyError,
     load_decision_policy,
     validate_policy,
+)
+from compass.domain.decision.portfolio import (
+    flow_adjusted_drawdown,
+    sleeve_nav_from_transactions,
 )
 from compass.domain.decision.signals import (
     build_erp_score,
@@ -28,7 +38,11 @@ __all__ = [
     "build_trend_score",
     "build_risk_state_score",
     "combine_risk_score",
+    "flow_adjusted_drawdown",
+    "sleeve_nav_from_transactions",
     "evaluate_guardrail",
     "evaluate_budget",
     "apply_reentry",
+    "apply_guardrail_control",
+    "apply_position_controls",
 ]

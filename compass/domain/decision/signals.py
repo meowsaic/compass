@@ -587,14 +587,14 @@ def build_risk_state_score(
     if score is not None:
         vol_text = f"{vol_score:.3f}" if vol_score is not None else "缺失"
         dd_text = f"{dd_mag:.1%}" if dd_mag is not None else "缺失"
-        reasons.append(f"风险状态分 {score:.3f}（回撤 {dd_text}，波动分 {vol_text}）")
+        reasons.append(f"风险状态分 {score:.3f}（市场回撤 {dd_text}，波动分 {vol_text}）")
     age_days = meta["age_days"] if meta else None
     freshness = _freshness(age_days, max_age, policy)
     return {
         "score": score,
         "coverage": round(coverage, 4),
-        "drawdown": round(dd_mag, 6) if dd_mag is not None else None,
-        "drawdown_score": round(dd_score, 4) if dd_score is not None else None,
+        "market_drawdown": round(dd_mag, 6) if dd_mag is not None else None,
+        "market_drawdown_score": round(dd_score, 4) if dd_score is not None else None,
         "volatility": round(vol_latest, 4) if vol_latest is not None else None,
         "volatility_score": round(vol_score, 4) if vol_score is not None else None,
         "weights": weights,

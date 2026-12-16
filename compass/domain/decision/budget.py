@@ -1,4 +1,9 @@
-"""核心权益风险预算、三级回撤护栏与再入场滞回。"""
+"""核心权益风险预算、组合回撤三级护栏与再入场滞回。
+
+护栏只使用组合（或核心权益 sleeve）flow-adjusted 净值回撤；市场指数回撤只进入
+风险状态信号，不单独触发硬清仓。20% 组合回撤上限是硬约束，默认触发后目标归零
+（`hard_constraint_mode="zero"`）；也支持显式配置为 `gradual` 逐月降仓。
+"""
 from __future__ import annotations
 
 from typing import Any
@@ -15,24 +20,31 @@ def _core_bounds(policy: dict[str, Any]) -> tuple[float, float]:
     return float(core.get("min", 0.0)), float(core.get("max", 0.8))
 
 
-def evaluate_guardrail(drawdown: float | None, policy: dict[str, Any]) -> dict[str, Any]:
-    """按当前回撤匹配 12%/18%/20% 三级护栏；回撤缺失按 0 权益处理。"""
+def evaluate_guardrail(portfolio_drawdown: float | None, policy: dict[str, Any]) -> dict[str, Any]:
+    """按当前组合回撤匹配 12%/18%/20% 三级护栏；无组合数据时返回 unavailable。"""
     budget_cfg = policy.get("budget") or {}
     levels = sorted(
         list(budget_cfg.get("guardrails") or []),
         key=lambda item: float(item.get("threshold", 0.0)),
     )
     _, max_equity = _core_bounds(policy)
-    if drawdown is None:
+    if portfolio_drawdown is None:
         return {
+            "status": "unavailable",
             "level": 0,
-            "name": "回撤数据缺失",
-            "active": True,
+            "name": "guardrail unavailable",
+            "active": False,
             "threshold": None,
-            "cap": 0.0,
-            "reason": "无法评估回撤，核心权益按 0 处理",
+            "cap": None,
+            "action": "restrict_new_buys",
+            "hard_constraint": False,
+            "hard_constraint_triggered": False,
+            "reason": (
+                "缺少组合净值/持仓历史，无法计算 flow-adjusted 组合回撤；"
+                "不启用组合回撤护栏，也不使用市场指数回撤替代，仅限制新增买入"
+            ),
         }
-    dd = max(0.0, abs(float(drawdown)))
+    dd = max(0.0, abs(float(portfolio_drawdown)))
     matched: dict[str, Any] | None = None
     for level in levels:
         threshold = float(level.get("threshold", 1.0))
@@ -40,29 +52,45 @@ def evaluate_guardrail(drawdown: float | None, policy: dict[str, Any]) -> dict[s
             matched = level
     if matched is None:
         return {
+            "status": "ok",
             "level": 0,
             "name": "无护栏",
             "active": False,
             "threshold": None,
             "cap": max_equity,
-            "reason": "回撤未触及护栏阈值",
+            "action": "none",
+            "hard_constraint": False,
+            "hard_constraint_triggered": False,
+            "reason": "组合回撤未触及护栏阈值",
         }
+    level_no = int(matched.get("level", 0))
+    action = str(matched.get("action") or ("hard_constraint" if level_no >= 3 else "stop_new_buys"))
+    hard = bool(level_no >= 3 or action == "hard_constraint")
     return {
-        "level": int(matched.get("level", 0)),
-        "name": str(matched.get("name") or f"护栏 {matched.get('level', '')}"),
+        "status": "triggered",
+        "level": level_no,
+        "name": str(matched.get("name") or f"组合回撤护栏 {level_no}"),
         "active": True,
         "threshold": float(matched.get("threshold", 0.0)),
         "cap": float(matched.get("cap", 0.0)),
-        "reason": f"回撤 {dd:.1%} 触发{matched.get('name') or '回撤护栏'}（上限 {float(matched.get('cap', 0.0)):.0%}）",
+        "action": action,
+        "hard_constraint": hard,
+        "hard_constraint_triggered": hard,
+        "max_decrease_per_month": float(budget_cfg.get("guardrail_max_decrease_per_month", 0.10)),
+        "hard_constraint_mode": str(budget_cfg.get("hard_constraint_mode", "zero")),
+        "reason": (
+            f"组合回撤 {dd:.1%} 触发{matched.get('name') or '组合回撤护栏'}"
+            f"（上限 {float(matched.get('cap', 0.0)):.0%}）"
+        ),
     }
 
 
 def evaluate_budget(
     risk_score: float | None,
-    drawdown: float | None,
+    portfolio_drawdown: float | None,
     policy: dict[str, Any],
 ) -> dict[str, Any]:
-    """风险预算 = 0.8×风险分数，再按压力容量、剩余回撤预算与三级护栏压缩。"""
+    """风险预算 = 0.8×风险分数，再按压力容量、剩余组合回撤预算与三级护栏压缩。"""
     min_equity, max_equity = _core_bounds(policy)
     core = policy.get("core_equity") or {}
     budget_cfg = policy.get("budget") or {}
@@ -72,41 +100,50 @@ def evaluate_budget(
 
     stress_shock = float(budget_cfg.get("stress_shock", 0.25))
     stress_capacity = min(max_equity, max_dd / stress_shock) if stress_shock > 0 else 0.0
+    guard = evaluate_guardrail(portfolio_drawdown, policy)
+    reasons = [
+        f"风险预算 = {max_equity:.0%} × 风险分数 {risk:.3f} = {raw_budget:.1%}",
+        f"压力容量（最大组合回撤 {max_dd:.0%} / 压力跌幅 {stress_shock:.0%}）= {stress_capacity:.1%}",
+    ]
 
-    guard = evaluate_guardrail(drawdown, policy)
-    if drawdown is None:
+    if portfolio_drawdown is None:
         dd = None
-        remaining_budget = 0.0
-        remaining_ratio = 0.0
-        remaining_capacity = 0.0
+        remaining_budget = None
+        remaining_ratio = None
+        remaining_capacity = None
+        caps = {
+            "raw_budget": raw_budget,
+            "stress_capacity": stress_capacity,
+        }
+        after_caps = min(caps.values())
+        target = _clamp(after_caps, min_equity, max_equity)
+        reasons.append(
+            "组合净值/持仓历史缺失：guardrail unavailable；不使用市场指数回撤，"
+            "不应用剩余回撤预算压缩，仅限制新增买入"
+        )
+        binding = [name for name, value in caps.items() if abs(value - after_caps) <= EPS]
     else:
-        dd = max(0.0, abs(float(drawdown)))
+        dd = max(0.0, abs(float(portfolio_drawdown)))
         remaining_budget = max(0.0, max_dd - dd)
         remaining_ratio = remaining_budget / max_dd if max_dd > 0 else 0.0
-        # 剩余回撤预算 / 压力情景跌幅 = 还能承受的权益上限
+        # 剩余组合回撤预算 / 压力情景跌幅 = 还能承受的权益上限
         remaining_capacity = min(max_equity, remaining_budget / stress_shock) if stress_shock > 0 else 0.0
-
-    caps = {
-        "raw_budget": raw_budget,
-        "stress_capacity": stress_capacity,
-        "remaining_drawdown_budget": remaining_capacity,
-        "guardrail": float(guard["cap"]),
-    }
-    after_caps = min(caps.values())
-    target = _clamp(after_caps, min_equity, max_equity)
-    binding = [name for name, value in caps.items() if abs(value - after_caps) <= EPS]
-    reasons: list[str] = [
-        f"风险预算 = {max_equity:.0%} × 风险分数 {risk:.3f} = {raw_budget:.1%}",
-        f"压力容量（最大回撤 {max_dd:.0%} / 压力跌幅 {stress_shock:.0%}）= {stress_capacity:.1%}",
-    ]
-    if dd is None:
-        reasons.append("缺少回撤数据，剩余回撤预算按 0 处理")
-    else:
+        caps = {
+            "raw_budget": raw_budget,
+            "stress_capacity": stress_capacity,
+            "remaining_drawdown_budget": remaining_capacity,
+            "guardrail": float(guard["cap"]),
+        }
+        after_caps = min(caps.values())
+        target = _clamp(after_caps, min_equity, max_equity)
+        binding = [name for name, value in caps.items() if abs(value - after_caps) <= EPS]
         reasons.append(
-            f"当前回撤 {dd:.1%} → 剩余回撤预算 {remaining_budget:.1%}，对应容量 {remaining_capacity:.1%}"
+            f"组合回撤 {dd:.1%} → 剩余组合回撤预算 {remaining_budget:.1%}，"
+            f"对应容量 {remaining_capacity:.1%}"
         )
-    reasons.append(guard["reason"])
-    reasons.append(f"压缩后核心权益目标 {target:.1%}（约束：{'、'.join(binding)}）")
+        reasons.append(guard["reason"])
+        reasons.append(f"压缩后核心权益目标 {target:.1%}（约束：{'、'.join(binding)}）")
+
     return {
         "risk_score": risk,
         "base_multiplier": max_equity,
@@ -114,9 +151,10 @@ def evaluate_budget(
         "stress_shock": stress_shock,
         "stress_capacity": round(stress_capacity, 6),
         "drawdown": round(dd, 6) if dd is not None else None,
-        "remaining_drawdown_budget": round(remaining_budget, 6),
-        "remaining_drawdown_ratio": round(remaining_ratio, 6),
-        "remaining_drawdown_capacity": round(remaining_capacity, 6),
+        "portfolio_drawdown": round(dd, 6) if dd is not None else None,
+        "remaining_drawdown_budget": round(remaining_budget, 6) if remaining_budget is not None else None,
+        "remaining_drawdown_ratio": round(remaining_ratio, 6) if remaining_ratio is not None else None,
+        "remaining_drawdown_capacity": round(remaining_capacity, 6) if remaining_capacity is not None else None,
         "guardrail": guard,
         "caps": {key: round(value, 6) for key, value in caps.items()},
         "binding_constraints": binding,
@@ -133,7 +171,10 @@ def apply_reentry(
     risk_score: float | None,
     policy: dict[str, Any],
 ) -> dict[str, Any]:
-    """再入场/滞回：减仓立即执行；加仓需全部条件满足且每月最多 +10pp。"""
+    """再入场/滞回：减仓立即执行；加仓需全部条件满足且每月最多 +10pp。
+
+    `drawdown` 为组合（或核心权益 sleeve）flow-adjusted 回撤；缺失时不满足再入场。
+    """
     min_equity, max_equity = _core_bounds(policy)
     cfg = policy.get("reentry") or {}
     dd_limit = float(cfg.get("max_drawdown", 0.10))
@@ -146,6 +187,7 @@ def apply_reentry(
         return {
             "applicable": False,
             "applied": False,
+            "status": "not_applicable",
             "current_equity": None,
             "desired_target": round(desired, 6),
             "target": round(desired, 6),
@@ -206,7 +248,8 @@ def apply_reentry(
         allowed = current + max_increase
         target = _clamp(min(desired, allowed), min_equity, max_equity)
         reason = (
-            f"满足再入场条件：回撤 {dd_value:.1%} < {dd_limit:.0%}、风险分数 {float(risk_score):.3f} > {risk_limit:.2f}、"
+            f"满足再入场条件：组合回撤 {dd_value:.1%} < {dd_limit:.0%}、"
+            f"风险分数 {float(risk_score):.3f} > {risk_limit:.2f}、"
             f"目标高出 {gap:.1%} ≥ {min_gap:.0%}；本月最多加 {max_increase:.0%} → {target:.1%}"
         )
     else:
@@ -215,7 +258,7 @@ def apply_reentry(
         target = current
         failed: list[str] = []
         if not dd_ok:
-            failed.append(f"回撤未低于 {dd_limit:.0%}")
+            failed.append(f"组合回撤未低于 {dd_limit:.0%}" if dd_value is not None else "缺少组合回撤数据")
         if not risk_ok:
             failed.append(f"风险分数未高于 {risk_limit:.2f}")
         if not gap_ok:
@@ -231,4 +274,219 @@ def apply_reentry(
         "monthly_increase_cap": max_increase,
         "conditions": conditions,
         "reason": reason,
+    }
+
+
+def apply_guardrail_control(
+    desired_target: float,
+    current_equity: float | None,
+    guardrail: dict[str, Any],
+    policy: dict[str, Any],
+) -> dict[str, Any]:
+    """把护栏状态落到本期目标：unavailable 仅限新增；触发时停止新增/逐步降/硬约束。"""
+    min_equity, max_equity = _core_bounds(policy)
+    budget_cfg = policy.get("budget") or {}
+    desired = _clamp(desired_target, min_equity, max_equity)
+    current: float | None = None
+    if current_equity is not None:
+        value = float(current_equity)
+        if value < 0 or value > 1:
+            raise ValueError("当前权益仓位必须在 0–1 之间")
+        current = _clamp(value, min_equity, max_equity)
+    status = str(guardrail.get("status") or "ok")
+    hard_mode = str(budget_cfg.get("hard_constraint_mode", "zero"))
+    max_decrease = float(budget_cfg.get("guardrail_max_decrease_per_month", 0.10))
+
+    base = {
+        "status": status,
+        "level": int(guardrail.get("level") or 0),
+        "name": str(guardrail.get("name") or ""),
+        "hard_constraint_triggered": bool(guardrail.get("hard_constraint_triggered")),
+        "forced_zero": False,
+        "current_equity": round(current, 6) if current is not None else None,
+    }
+
+    if status == "unavailable":
+        new_buys_allowed = False
+        if current is not None and desired > current + EPS:
+            target = current
+            applied = True
+            reason = (
+                "guardrail unavailable：缺少组合净值/持仓历史，不启用回撤护栏；"
+                f"仅限制新增买入（目标 {desired:.1%} 压回当前 {current:.1%}）"
+            )
+        else:
+            target = desired
+            applied = False
+            scope = "未提供当前仓位，仅标记禁止新增买入" if current is None else "当前目标不高于现有仓位，限制新增买入"
+            reason = f"guardrail unavailable：缺少组合净值/持仓历史，不启用回撤护栏；{scope}"
+        return {
+            **base,
+            "action": "restrict_new_buys",
+            "new_buys_allowed": new_buys_allowed,
+            "applied": applied,
+            "target": round(_clamp(target, min_equity, max_equity), 6),
+            "reason": reason,
+        }
+
+    if status != "triggered":
+        return {
+            **base,
+            "action": "none",
+            "new_buys_allowed": True,
+            "applied": False,
+            "target": round(desired, 6),
+            "reason": "组合回撤护栏未触发",
+        }
+
+    hard = bool(guardrail.get("hard_constraint"))
+    name = str(guardrail.get("name") or "组合回撤护栏")
+    cap = guardrail.get("cap")
+    if hard and hard_mode == "zero":
+        changed = abs(desired) > EPS or (current is not None and current > EPS)
+        return {
+            **base,
+            "action": "hard_zero",
+            "new_buys_allowed": False,
+            "applied": changed,
+            "forced_zero": True,
+            "target": 0.0,
+            "reason": (
+                f"{name}触发：组合回撤达到 20% 硬约束，默认强制清零核心权益目标（只减不增）；"
+                "已有持仓的实际卖出执行不在本块生成调仓单"
+            ),
+        }
+
+    # 一级/二级护栏：优先停止新增、逐步降仓；硬约束 gradual 模式同样逐月降
+    if current is None:
+        target = desired
+        action = "stop_new_buys_and_gradual_reduce" if hard else str(guardrail.get("action") or "stop_new_buys")
+        if abs(desired) <= EPS and hard:
+            action = "hard_zero"
+        return {
+            **base,
+            "action": action,
+            "new_buys_allowed": False,
+            "applied": False,
+            "target": round(_clamp(target, min_equity, max_equity), 6),
+            "reason": (
+                f"{name}触发：未提供当前仓位，按护栏上限 {desired:.1%} 压缩并禁止新增买入"
+                + ("；20% 硬约束仍生效" if hard else "")
+            ),
+        }
+    if desired > current + EPS:
+        return {
+            **base,
+            "action": "stop_new_buys",
+            "new_buys_allowed": False,
+            "applied": False,
+            "target": round(current, 6),
+            "reason": (
+                f"{name}触发：停止新增买入，目标维持当前仓位 {current:.1%}"
+                f"（风险预算/护栏上限 {desired:.1%} 高于当前）"
+            ),
+        }
+    if desired < current - EPS:
+        target = _clamp(max(desired, current - max_decrease), min_equity, max_equity)
+        reason = (
+            f"{name}触发：停止新增，按每月最多降 {max_decrease:.0%} 逐步降仓"
+            f"（当前 {current:.1%} → 本月目标 {target:.1%}，护栏上限 {float(cap):.1%}）"
+        )
+        if hard:
+            reason += "；20% 硬约束处于 gradual 模式，需持续降仓直至归零"
+        return {
+            **base,
+            "action": "stop_new_buys_and_gradual_reduce",
+            "new_buys_allowed": False,
+            "applied": True,
+            "target": round(target, 6),
+            "reason": reason,
+        }
+    return {
+        **base,
+        "action": "stop_new_buys",
+        "new_buys_allowed": False,
+        "applied": False,
+        "target": round(desired, 6),
+        "reason": f"{name}触发：目标与当前一致，停止新增买入",
+    }
+
+
+def apply_position_controls(
+    desired_target: float,
+    current_equity: float | None,
+    *,
+    portfolio_drawdown: float | None,
+    risk_score: float | None,
+    guardrail: dict[str, Any],
+    policy: dict[str, Any],
+) -> dict[str, Any]:
+    """组合护栏控制与再入场/滞回的统一入口；护栏触发或不可用时禁止加仓。"""
+    status = str(guardrail.get("status") or "ok")
+    if status == "unavailable" or guardrail.get("active"):
+        control = apply_guardrail_control(desired_target, current_equity, guardrail, policy)
+        reentry_cfg = policy.get("reentry") or {}
+        control_reason = (
+            "guardrail unavailable"
+            if status == "unavailable"
+            else f"护栏 {guardrail.get('name')} 触发"
+        )
+        reentry = {
+            "applicable": current_equity is not None,
+            "status": (
+                "blocked_guardrail_unavailable" if status == "unavailable" else "blocked_by_guardrail"
+            ),
+            "applied": False,
+            "current_equity": round(float(current_equity), 6) if current_equity is not None else None,
+            "desired_target": round(_clamp(desired_target, *_core_bounds(policy)), 6),
+            "target": control["target"],
+            "monthly_increase_cap": float(reentry_cfg.get("max_increase_per_month", 0.10)),
+            "conditions": {
+                "drawdown_below_threshold": {
+                    "passed": False,
+                    "value": round(portfolio_drawdown, 6) if portfolio_drawdown is not None else None,
+                    "threshold": float(reentry_cfg.get("max_drawdown", 0.10)),
+                },
+                "risk_score_above_threshold": {
+                    "passed": False,
+                    "value": round(float(risk_score), 6) if risk_score is not None else None,
+                    "threshold": float(reentry_cfg.get("min_risk_score", 0.50)),
+                },
+                "gap_at_least_min": {
+                    "passed": False,
+                    "value": None,
+                    "threshold": float(reentry_cfg.get("min_gap", 0.05)),
+                },
+            },
+            "reason": f"{control_reason}期间不应用再入场加仓，目标由护栏控制决定",
+        }
+        return {
+            "target": control["target"],
+            "guardrail_control": control,
+            "reentry": reentry,
+        }
+    reentry = apply_reentry(
+        desired_target,
+        current_equity,
+        drawdown=portfolio_drawdown,
+        risk_score=risk_score,
+        policy=policy,
+    )
+    control = {
+        "status": "ok",
+        "level": int(guardrail.get("level") or 0),
+        "name": str(guardrail.get("name") or ""),
+        "action": "none",
+        "new_buys_allowed": True,
+        "applied": False,
+        "forced_zero": False,
+        "hard_constraint_triggered": False,
+        "current_equity": reentry.get("current_equity"),
+        "target": reentry["target"],
+        "reason": "组合回撤护栏未触发，按再入场/滞回规则执行",
+    }
+    return {
+        "target": reentry["target"],
+        "guardrail_control": control,
+        "reentry": reentry,
     }

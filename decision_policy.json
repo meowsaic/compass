@@ -6,6 +6,12 @@
     "max": 0.8,
     "max_drawdown": 0.2
   },
+  "portfolio": {
+    "sleeve_buckets": [
+      "broad"
+    ],
+    "min_history_points": 2
+  },
   "signal_weights": {
     "odds": 0.3,
     "erp": 0.2,
@@ -168,24 +174,29 @@
   },
   "budget": {
     "stress_shock": 0.25,
+    "hard_constraint_mode": "zero",
+    "guardrail_max_decrease_per_month": 0.1,
     "guardrails": [
       {
         "level": 1,
         "threshold": 0.12,
         "cap": 0.3,
-        "name": "一级回撤护栏"
+        "name": "一级组合回撤护栏",
+        "action": "stop_new_buys"
       },
       {
         "level": 2,
         "threshold": 0.18,
         "cap": 0.05,
-        "name": "二级回撤护栏"
+        "name": "二级组合回撤护栏",
+        "action": "stop_new_buys_and_gradual_reduce"
       },
       {
         "level": 3,
         "threshold": 0.2,
         "cap": 0.0,
-        "name": "三级回撤护栏（硬约束）"
+        "name": "三级组合回撤护栏（硬约束）",
+        "action": "hard_constraint"
       }
     ]
   },

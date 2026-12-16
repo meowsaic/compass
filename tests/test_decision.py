@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from compass.domain.decision import (
+    apply_guardrail_control,
     apply_reentry,
     build_erp_score,
     build_odds_score,
@@ -16,7 +17,9 @@ from compass.domain.decision import (
     combine_risk_score,
     evaluate_budget,
     evaluate_guardrail,
+    flow_adjusted_drawdown,
     load_decision_policy,
+    sleeve_nav_from_transactions,
 )
 
 
@@ -238,7 +241,10 @@ def test_budget_boundaries_zero_and_eighty_percent() -> None:
     assert clamped["target"] == pytest.approx(0.8)
 
     missing_dd = evaluate_budget(1.0, None, policy)
-    assert missing_dd["target"] == 0.0
+    # 没有组合回撤不能替代为 0 清仓：护栏 unavailable，只限制新增买入
+    assert missing_dd["target"] == pytest.approx(0.8)
+    assert missing_dd["guardrail"]["status"] == "unavailable"
+    assert missing_dd["remaining_drawdown_budget"] is None
 
 
 def test_three_level_drawdown_guardrails() -> None:
@@ -328,7 +334,7 @@ def test_signal_weights_are_thirty_twenty_twentyfive_twentyfive() -> None:
     assert combined["coverage"] == pytest.approx(1.0)
 
 
-def _seed_decision_store(tmp_path):
+def _seed_decision_store(tmp_path, *, index_crash: bool = False):
     from compass.storage.repositories import Store
 
     store = Store(tmp_path / "decision.db")
@@ -369,6 +375,9 @@ def _seed_decision_store(tmp_path):
         name="维持担保比例",
     )
     close = 1000.0 * np.cumprod(1.0 + 0.0004 + rng.normal(0, 0.004, len(daily)))
+    if index_crash:
+        # 制造 >=25% 的市场指数回撤，用于验证不直接触发组合回撤硬清仓
+        close[-1] = close[-2] * 0.72
     store.market.upsert_series(
         "cs_index_long", "000985", pd.DataFrame({"date": daily, "close": close}), ["close"], name="中证全指"
     )
@@ -403,7 +412,14 @@ def test_service_snapshot_and_cli_json(tmp_path, capsys) -> None:
     assert snapshot["signals"]["odds"]["available_count"] == 5
     assert snapshot["scope"]["layer"] == "core_equity"
     assert "红利" in snapshot["scope"]["excludes"]
-    assert snapshot["guardrail"]["name"]
+    # 无组合净值/持仓历史：护栏 unavailable，不能用市场指数回撤清仓
+    assert snapshot["drawdown"] is None
+    assert snapshot["portfolio_drawdown"] is None
+    assert snapshot["guardrail"]["status"] == "unavailable"
+    assert snapshot["guardrail"]["name"] == "guardrail unavailable"
+    assert snapshot["drawdown_source"] == "unavailable"
+    assert snapshot["market_drawdown"] is not None
+    assert snapshot["equity_target"] > 0.0
     assert "data_ages" in snapshot and "odds_indicators" in snapshot["data_ages"]
     assert isinstance(snapshot["reasons"], list) and snapshot["reasons"]
     # 必须是无 NaN 的严格 JSON
@@ -437,5 +453,208 @@ def test_trend_and_risk_state_directions() -> None:
     assert trend_up["score"] > trend_down["score"]
     risk_up = build_risk_state_score(up, up["date"].iloc[-1], policy)
     risk_down = build_risk_state_score(down, down["date"].iloc[-1], policy)
-    assert risk_up["drawdown"] < risk_down["drawdown"]
-    assert risk_up["drawdown_score"] > risk_down["drawdown_score"]
+    assert risk_up["market_drawdown"] < risk_down["market_drawdown"]
+    assert risk_up["market_drawdown_score"] > risk_down["market_drawdown_score"]
+
+
+# ---------------------------------------------------------------------------
+# 组合回撤护栏：不用指数回撤替代；unavailable 降级；逐步降与 20% 硬约束
+# ---------------------------------------------------------------------------
+
+
+def _nav_series(latest_nav: float) -> list[dict]:
+    return [
+        {"date": "2025-01-02", "nav": 1.0},
+        {"date": "2025-09-30", "nav": 1.05},
+        {"date": "2025-12-31", "nav": latest_nav},
+    ]
+
+
+def test_policy_guardrail_is_portfolio_drawdown_not_market_drawdown(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path, index_crash=True)
+    snap = build_decision_snapshot(
+        store,
+        as_of="2025-12-31",
+        portfolio_nav=_nav_series(0.95),  # 组合回撤约 9.5% < 12%，但市场指数回撤 >=25%
+    )
+    assert snap["market_drawdown"] >= 0.25
+    assert snap["portfolio_drawdown"] == pytest.approx(1 - 0.95 / 1.05, abs=1e-3)
+    assert snap["portfolio_drawdown"] < 0.12
+    assert snap["guardrail"]["status"] == "ok"
+    assert snap["guardrail"]["level"] == 0
+    assert snap["guardrail"]["active"] is False
+    assert snap["equity_target"] > 0.0
+    assert "仅作为风险状态信号" in " ".join(snap["reasons"])
+
+
+def test_portfolio_drawdown_twenty_percent_hard_constraint_default_zero(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    snap = build_decision_snapshot(
+        store,
+        as_of="2025-12-31",
+        current_equity=0.30,
+        portfolio_nav=_nav_series(0.80),
+    )
+    assert snap["portfolio_drawdown"] == pytest.approx(1 - 0.80 / 1.05, abs=1e-3)
+    assert snap["portfolio_drawdown"] >= 0.20
+    assert snap["guardrail"]["status"] == "triggered"
+    assert snap["guardrail"]["level"] == 3
+    assert snap["guardrail"]["hard_constraint_triggered"] is True
+    assert snap["guardrail"]["forced_zero"] is True
+    assert snap["guardrail"]["executed_action"] == "hard_zero"
+    assert snap["equity_target"] == 0.0
+    assert snap["guardrail_control"]["new_buys_allowed"] is False
+
+
+def test_portfolio_drawdown_twenty_percent_can_use_gradual_mode(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    policy = _policy()
+    policy["budget"]["hard_constraint_mode"] = "gradual"
+    store = _seed_decision_store(tmp_path)
+    snap = build_decision_snapshot(
+        store,
+        as_of="2025-12-31",
+        current_equity=0.30,
+        policy=policy,
+        portfolio_nav=_nav_series(0.80),
+    )
+    assert snap["guardrail"]["level"] == 3
+    assert snap["guardrail"]["hard_constraint_triggered"] is True
+    assert snap["guardrail"]["forced_zero"] is False
+    assert snap["guardrail"]["executed_action"] == "stop_new_buys_and_gradual_reduce"
+    assert snap["equity_target"] == pytest.approx(0.20)  # 当前 30% 每月最多降 10pp
+    assert snap["guardrail_control"]["new_buys_allowed"] is False
+    assert "20% 硬约束" in snap["guardrail"]["control_reason"]
+
+
+def test_no_portfolio_data_degrades_to_guardrail_unavailable_and_blocks_new_buys(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path, index_crash=True)
+    # 市场暴跌且无组合数据：不能把市场回撤当作组合回撤清仓
+    snap = build_decision_snapshot(store, as_of="2025-12-31", current_equity=0.10)
+    assert snap["market_drawdown"] >= 0.25
+    assert snap["portfolio_drawdown"] is None
+    assert snap["drawdown"] is None
+    assert snap["drawdown_source"] == "unavailable"
+    assert snap["guardrail"]["status"] == "unavailable"
+    assert snap["guardrail"]["name"] == "guardrail unavailable"
+    assert snap["guardrail"]["executed_action"] == "restrict_new_buys"
+    assert snap["guardrail"]["new_buys_allowed"] is False
+    # 仅限制新增买入：目标不得高于当前仓位，但也不因市场回撤被清零
+    assert snap["equity_target"] == pytest.approx(0.10)
+    assert snap["equity_target"] > 0.0
+    assert snap["reentry"]["status"] == "blocked_guardrail_unavailable"
+
+    # 未提供当前仓位时输出 unavailable，不清零、也不加再入场约束
+    snap_unknown = build_decision_snapshot(store, as_of="2025-12-31")
+    assert snap_unknown["guardrail"]["status"] == "unavailable"
+    assert snap_unknown["equity_target"] > 0.0
+
+
+def test_guardrail_levels_stop_new_buys_and_reduce_gradually() -> None:
+    policy = _policy()
+    guard1 = evaluate_guardrail(0.13, policy)
+    assert guard1["status"] == "triggered" and guard1["level"] == 1
+    # 当前 50%，护栏上限 30%：先停新增，并按每月最多降 10pp → 本月 40%，不清零
+    reduce1 = apply_guardrail_control(0.30, 0.50, guard1, policy)
+    assert reduce1["action"] == "stop_new_buys_and_gradual_reduce"
+    assert reduce1["target"] == pytest.approx(0.40)
+    assert reduce1["new_buys_allowed"] is False
+    assert reduce1["forced_zero"] is False
+    # 当前 20% 低于上限 30%：只停止新增买入，不被迫加仓
+    hold1 = apply_guardrail_control(0.30, 0.20, guard1, policy)
+    assert hold1["action"] == "stop_new_buys"
+    assert hold1["target"] == pytest.approx(0.20)
+
+    guard2 = evaluate_guardrail(0.19, policy)
+    assert guard2["status"] == "triggered" and guard2["level"] == 2
+    reduce2 = apply_guardrail_control(0.05, 0.50, guard2, policy)
+    assert reduce2["action"] == "stop_new_buys_and_gradual_reduce"
+    assert reduce2["target"] == pytest.approx(0.40)
+
+
+def test_flow_adjusted_drawdown_and_sleeve_nav_remove_flow_jumps() -> None:
+    nav = pd.Series(
+        [1.0, 1.1, 1.05],
+        index=pd.to_datetime(["2025-01-02", "2025-02-03", "2025-03-03"]),
+    )
+    result = flow_adjusted_drawdown(nav, "2025-03-03", source="test")
+    assert result["status"] == "ok"
+    assert result["drawdown"] == pytest.approx(1 - 1.05 / 1.1, abs=1e-3)
+    assert result["peak_date"] == "2025-02-03"
+
+    too_short = flow_adjusted_drawdown(pd.Series([1.0], index=pd.to_datetime(["2025-01-02"])))
+    assert too_short["status"] == "unavailable"
+
+    transactions = [
+        {"date": "2025-01-02", "side": "buy", "code": "510300", "shares": 100, "price": 10.0, "fee": 0.0, "bucket": "broad", "seq": 1},
+        {"date": "2025-01-06", "side": "buy", "code": "510300", "shares": 100, "price": 12.0, "fee": 0.0, "bucket": "broad", "seq": 2},
+    ]
+    prices = {
+        "510300": pd.DataFrame(
+            {
+                "date": pd.to_datetime(["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07"]),
+                "close": [10.0, 12.0, 12.0, 11.0],
+            }
+        )
+    }
+    frame = sleeve_nav_from_transactions(
+        transactions,
+        as_of="2025-01-07",
+        sleeve_buckets=["broad"],
+        price_history=prices,
+    )
+    by_date = {row["date"].date().isoformat(): row for row in frame.to_dict("records")}
+    # 01-06 加仓 100 股 @12 的 1200 元是资金流，不得被当成净值从 1.2 跳到 2.4
+    assert by_date["2025-01-03"]["nav"] == pytest.approx(1.2)
+    assert by_date["2025-01-06"]["nav"] == pytest.approx(1.2)
+    assert by_date["2025-01-06"]["flow"] == pytest.approx(1200.0)
+    assert by_date["2025-01-07"]["nav"] == pytest.approx(1.2 * (2200 / 2400), abs=1e-6)
+    dd = flow_adjusted_drawdown(frame[["date", "nav"]], "2025-01-07")
+    assert dd["status"] == "ok"
+    assert dd["drawdown"] == pytest.approx(1.0 - 2200 / 2400, abs=1e-4)
+
+
+def test_service_uses_ledger_core_sleeve_flow_adjusted_nav(tmp_path) -> None:
+    from compass.domain.types import Transaction
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    store.portfolio.add(
+        Transaction(
+            id="tx1",
+            date="2025-01-02",
+            side="buy",
+            code="510300",
+            market="sh",
+            name="沪深300ETF",
+            bucket="broad",
+            shares=100.0,
+            price=10.0,
+            fee=0.0,
+            created_at="2025-01-02T00:00:00",
+        )
+    )
+    price_history = {
+        "510300": pd.DataFrame(
+            {
+                "date": pd.to_datetime(["2025-01-02", "2025-06-30", "2025-12-31"]),
+                "close": [10.0, 10.5, 9.5],
+            }
+        )
+    }
+    snap = build_decision_snapshot(
+        store,
+        as_of="2025-12-31",
+        price_history=price_history,
+    )
+    assert snap["portfolio_drawdown"] == pytest.approx(1 - 9.5 / 10.5, abs=1e-3)
+    assert snap["drawdown_source"] == "ledger_core_equity_sleeve"
+    assert snap["guardrail"]["level"] == 0
+    assert snap["equity_target"] > 0.0

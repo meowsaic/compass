@@ -72,9 +72,22 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
         last_threshold = threshold
         if not (0 <= cap <= 1):
             raise PolicyError(f"budget.guardrails[{idx}].cap: 超出 0–1")
-    stress_shock = float((policy.get("budget") or {}).get("stress_shock", 0.25))
+    budget = policy.get("budget") or {}
+    stress_shock = float(budget.get("stress_shock", 0.25))
     if stress_shock <= 0:
         raise PolicyError("budget.stress_shock: 必须大于 0")
+    hard_mode = str(budget.get("hard_constraint_mode", "zero"))
+    if hard_mode not in ("zero", "gradual"):
+        raise PolicyError("budget.hard_constraint_mode: 只能是 zero 或 gradual")
+    max_decrease = float(budget.get("guardrail_max_decrease_per_month", 0.1))
+    if not (0 <= max_decrease <= 1):
+        raise PolicyError("budget.guardrail_max_decrease_per_month: 必须在 0–1 内")
+    portfolio = policy.get("portfolio") or {}
+    buckets = portfolio.get("sleeve_buckets")
+    if buckets is not None and (not isinstance(buckets, list) or not all(isinstance(x, str) for x in buckets)):
+        raise PolicyError("portfolio.sleeve_buckets: 必须是字符串列表")
+    if int(portfolio.get("min_history_points", 2)) < 2:
+        raise PolicyError("portfolio.min_history_points: 至少为 2")
     return policy
 
 

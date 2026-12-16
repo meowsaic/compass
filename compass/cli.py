@@ -165,6 +165,8 @@ def cmd_decide(args: argparse.Namespace) -> None:
         as_of=getattr(args, "as_of", None),
         current_equity=getattr(args, "current_equity", None),
         policy=getattr(args, "policy", None),
+        portfolio_nav=getattr(args, "portfolio_nav", None),
+        config=_config(args).raw,
     )
     if _json_output(args):
         _print_json(snapshot)
@@ -182,11 +184,18 @@ def cmd_decide(args: argparse.Namespace) -> None:
         score = "—" if sig.get("score") is None else f"{float(sig['score']):.3f}"
         age = "—" if sig.get("data_age_days") is None else f"{int(sig['data_age_days'])}天"
         print(f"  {label:<4} 分数 {score} | 覆盖 {float(sig.get('coverage') or 0):.0%} | 数据年龄 {age}")
-    dd = snapshot.get("drawdown")
+    dd = snapshot.get("portfolio_drawdown")
+    market_dd = snapshot.get("market_drawdown")
+    cap_text = "—" if guard.get("cap") is None else f"{float(guard.get('cap')):.0%}"
     print(
-        f"回撤：{'—' if dd is None else f'{float(dd):.1%}'} | 护栏：{guard.get('name', '—')}"
-        f"（上限 {float(guard.get('cap') or 0):.0%}）"
+        f"组合回撤：{'—' if dd is None else f'{float(dd):.1%}'}（来源 {snapshot.get('drawdown_source', '—')}）"
+        f" | 市场指数回撤：{'—' if market_dd is None else f'{float(market_dd):.1%}'}（仅用于风险状态信号）"
     )
+    print(
+        f"护栏：{guard.get('name', '—')}（状态 {guard.get('status', '—')}，上限 {cap_text}，"
+        f"执行 {guard.get('executed_action', '—')}，允许新增买入 {guard.get('new_buys_allowed')}）"
+    )
+    print(f"护栏控制：{guard.get('control_reason', '—')}")
     print(f"再入场：{(snapshot.get('reentry') or {}).get('reason', '—')}")
     for reason in snapshot.get("reasons") or []:
         print(f"  · {reason}")
@@ -773,6 +782,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--as-of", default=None, help="决策日 YYYY-MM-DD（默认取库内核心行情最新日期）")
     p.add_argument("--current-equity", type=float, default=None, help="当前核心权益仓位 0–1（用于再入场/滞回约束）")
     p.add_argument("--policy", default=None, help="决策参数 JSON 路径（默认仓库根 decision_policy.json）")
+    p.add_argument(
+        "--portfolio-nav",
+        default=None,
+        help="flow-adjusted 组合/核心权益 sleeve 净值文件（CSV/JSON：date + nav/value），用于组合回撤护栏",
+    )
     p.set_defaults(func=cmd_decide)
 
     p = sub.add_parser("backtest", help="运行主回测")

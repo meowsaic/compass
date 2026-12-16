@@ -1,6 +1,7 @@
 """决策层编排：从本地库读取公开观测，计算核心权益仓位快照（只读、不写库）。"""
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -8,14 +9,16 @@ from typing import Any
 import pandas as pd
 
 from compass.domain.decision import (
-    apply_reentry,
+    apply_position_controls,
     build_erp_score,
     build_odds_score,
     build_risk_state_score,
     build_trend_score,
     combine_risk_score,
     evaluate_budget,
+    flow_adjusted_drawdown,
     load_decision_policy,
+    sleeve_nav_from_transactions,
 )
 from compass.storage.repositories import Store
 
@@ -25,7 +28,7 @@ def _load_field(store: Store, dataset: str, ref: str, field: str) -> pd.DataFram
     long = store.market.load_series(dataset, ref=ref, fields=[field], with_release=True)
     if long is None or long.empty:
         return pd.DataFrame(columns=["date", "value", "available_date"])
-    out = long.rename(columns={"available_date": "available_date"})[["date", "value", "available_date"]].copy()
+    out = long[["date", "value", "available_date"]].copy()
     out["date"] = pd.to_datetime(out["date"], errors="coerce")
     out["available_date"] = pd.to_datetime(out["available_date"], errors="coerce")
     out["value"] = pd.to_numeric(out["value"], errors="coerce")
@@ -98,6 +101,126 @@ def _default_as_of(store: Store) -> pd.Timestamp:
     return pd.Timestamp(max(candidates)).normalize()
 
 
+def _coerce_nav_input(value: Any) -> Any:
+    if isinstance(value, (str, Path)):
+        path = Path(value)
+        if not path.exists():
+            raise ValueError(f"组合净值文件不存在：{path}")
+        suffix = path.suffix.lower()
+        if suffix == ".csv":
+            return pd.read_csv(path)
+        if suffix in (".json", ".js"):
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw.get("nav") or raw.get("data") or raw.get("series") or raw
+            return raw
+        raise ValueError(f"不支持组合净值文件类型：{suffix}（支持 .csv / .json）")
+    if isinstance(value, dict):
+        # 允许 {"2026-01-01": 1.0, ...} 或 {"data": [...]}
+        if {"nav", "data", "series"} & set(value):
+            return value.get("nav") or value.get("data") or value.get("series")
+        return pd.Series(value)
+    return value
+
+
+def _load_portfolio_drawdown(
+    store: Store,
+    policy: dict[str, Any],
+    as_of: pd.Timestamp,
+    *,
+    portfolio_nav: Any = None,
+    price_history: Any = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """按优先级获取组合/核心权益 sleeve 的 flow-adjusted 回撤；缺失返回 unavailable。"""
+    portfolio_cfg = policy.get("portfolio") or {}
+    min_points = int(portfolio_cfg.get("min_history_points", 2))
+
+    if portfolio_nav is not None:
+        return flow_adjusted_drawdown(
+            _coerce_nav_input(portfolio_nav),
+            as_of,
+            min_points=min_points,
+            source="explicit_portfolio_nav",
+        )
+
+    # 可选：库内 observations 的 portfolio_nav 数据集（date, nav/value），按 available_date 截断
+    try:
+        long = store.market.load_series("portfolio_nav", with_release=True)
+    except Exception:  # noqa: BLE001 - 可选数据集读取失败按不可用降级
+        long = pd.DataFrame()
+    if long is not None and not long.empty:
+        frame = long.copy()
+        frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
+        frame["available_date"] = pd.to_datetime(frame.get("available_date"), errors="coerce")
+        if "field" in frame.columns:
+            preferred = frame[frame["field"].astype(str).isin(["nav", "value", "close"])]
+            if not preferred.empty:
+                frame = preferred
+        cutoff = as_of.normalize()
+        mask = frame["date"].notna() & (frame["date"] <= cutoff)
+        if "available_date" in frame.columns:
+            mask &= frame["available_date"].notna() & (frame["available_date"] <= cutoff)
+        frame = frame.loc[mask]
+        if not frame.empty:
+            series_frame = frame[["date", "value"]].copy()
+            series_frame["value"] = pd.to_numeric(series_frame["value"], errors="coerce")
+            series_frame = series_frame.dropna()
+            if not series_frame.empty:
+                return flow_adjusted_drawdown(
+                    series_frame,
+                    as_of,
+                    min_points=min_points,
+                    source="observations:portfolio_nav",
+                )
+
+    # 兜底：从交易记录 + 价格序列重建核心权益 sleeve 的 flow-adjusted 净值
+    transactions = [tx.to_dict() for tx in store.portfolio.transactions()]
+    if not transactions:
+        return {
+            "status": "unavailable",
+            "drawdown": None,
+            "source": "unavailable",
+            "points": 0,
+            "reason": "缺少组合净值/持仓历史：未提供 portfolio_nav，且账本无交易记录",
+        }
+    instrument_buckets: dict[str, str] = {}
+    for ins in (config or {}).get("instruments") or []:
+        code = str(ins.get("code") or "")
+        if code:
+            instrument_buckets[code] = str(ins.get("bucket") or "")
+    quotes: dict[str, dict[str, Any]] = {}
+    for key, quote in store.portfolio.quotes().items():
+        item = quote.to_dict()
+        item["time"] = item.pop("updated_at", "")
+        quotes[key] = item
+    sleeve_buckets = portfolio_cfg.get("sleeve_buckets", ["broad"])
+    nav_frame = sleeve_nav_from_transactions(
+        transactions,
+        as_of=as_of,
+        sleeve_buckets=sleeve_buckets,
+        instrument_buckets=instrument_buckets,
+        price_history=price_history,
+        quotes=quotes,
+    )
+    if nav_frame.empty:
+        return {
+            "status": "unavailable",
+            "drawdown": None,
+            "source": "unavailable",
+            "points": 0,
+            "reason": f"缺少核心权益 sleeve 持仓历史（sleeve_buckets={sleeve_buckets}）",
+        }
+    result = flow_adjusted_drawdown(
+        nav_frame[["date", "nav"]],
+        as_of,
+        min_points=min_points,
+        source="ledger_core_equity_sleeve",
+    )
+    result["transactions"] = int(len(transactions))
+    return result
+
+
 def _signal_envelope(
     key: str,
     result: dict[str, Any],
@@ -118,6 +241,9 @@ def build_decision_snapshot(
     as_of: str | datetime | pd.Timestamp | None = None,
     current_equity: float | None = None,
     policy: dict[str, Any] | str | Path | None = None,
+    portfolio_nav: Any = None,
+    price_history: Any = None,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """生成 DecisionSnapshot；只读存储层，不写库、不联网。"""
     policy_obj = load_decision_policy(policy)
@@ -170,16 +296,37 @@ def build_decision_snapshot(
     }
     combined = combine_risk_score(signals, policy_obj)
     risk_score = float(combined["score"])
-    drawdown = risk_state.get("drawdown")
-    budget = evaluate_budget(risk_score, drawdown, policy_obj)
-    reentry = apply_reentry(
+
+    portfolio = _load_portfolio_drawdown(
+        store,
+        policy_obj,
+        ts,
+        portfolio_nav=portfolio_nav,
+        price_history=price_history,
+        config=config,
+    )
+    portfolio_dd = float(portfolio["drawdown"]) if portfolio.get("status") == "ok" and portfolio.get("drawdown") is not None else None
+    market_dd = risk_state.get("market_drawdown")
+    budget = evaluate_budget(risk_score, portfolio_dd, policy_obj)
+    controls = apply_position_controls(
         float(budget["target"]),
         current_equity,
-        drawdown=drawdown,
+        portfolio_drawdown=portfolio_dd,
         risk_score=risk_score,
+        guardrail=budget["guardrail"],
         policy=policy_obj,
     )
-    target = float(reentry["target"])
+    target = float(controls["target"])
+    control = controls["guardrail_control"]
+    reentry = controls["reentry"]
+    guardrail = {
+        **budget["guardrail"],
+        "executed_action": control.get("action"),
+        "new_buys_allowed": control.get("new_buys_allowed"),
+        "applied": control.get("applied"),
+        "forced_zero": control.get("forced_zero"),
+        "control_reason": control.get("reason"),
+    }
 
     data_ages: dict[str, Any] = {
         "odds_indicators": {
@@ -194,6 +341,13 @@ def build_decision_snapshot(
         "erp": {"data_date": erp.get("data_date"), "age_days": erp.get("age_days")},
         "trend": {"data_date": trend.get("data_date"), "age_days": trend.get("age_days")},
         "risk_state": {"data_date": risk_state.get("data_date"), "age_days": risk_state.get("age_days")},
+        "portfolio": {
+            "status": portfolio.get("status"),
+            "source": portfolio.get("source"),
+            "latest_date": portfolio.get("latest_date"),
+            "peak_date": portfolio.get("peak_date"),
+            "points": portfolio.get("points"),
+        },
     }
 
     reasons: list[str] = []
@@ -201,7 +355,17 @@ def build_decision_snapshot(
         for reason in signals[key].get("reasons") or []:
             reasons.append(f"[{key}] {reason}")
     reasons.extend(combined.get("reasons") or [])
+    if market_dd is not None:
+        reasons.append(f"[budget] 市场指数回撤 {float(market_dd):.1%} 仅作为风险状态信号输入，不触发组合回撤护栏")
+    if portfolio.get("status") == "ok":
+        reasons.append(
+            f"[portfolio] 组合回撤 {float(portfolio_dd):.1%}（来源 {portfolio.get('source')}，"
+            f"峰值 {portfolio.get('peak_date')}，最新 {portfolio.get('latest_date')}）"
+        )
+    else:
+        reasons.append(f"[portfolio] {portfolio.get('reason') or '组合回撤不可用'}")
     reasons.extend(budget.get("reasons") or [])
+    reasons.append(f"[guardrail] {control.get('reason')}")
     reasons.append(f"[reentry] {reentry['reason']}")
 
     return {
@@ -213,15 +377,20 @@ def build_decision_snapshot(
             "layer": "core_equity",
             "includes": ["核心权益总仓位"],
             "excludes": ["红利", "价值", "行业", "主题", "具体 ETF 选择", "调仓单"],
-            "note": "本快照只计算核心层权益总仓位（0–80%），不选具体 ETF，不生成调仓单。",
+            "note": "本快照只计算核心层权益总仓位（0–80%），不选具体 ETF，不生成调仓单；护栏使用组合/核心权益 sleeve 的 flow-adjusted 净值回撤。",
         },
         "equity_target": round(target, 6),
         "equity_target_pct": round(target * 100.0, 2),
         "risk_score": round(risk_score, 6),
         "signal_coverage": combined["coverage"],
         "confidence": combined["confidence"],
-        "drawdown": round(float(drawdown), 6) if drawdown is not None else None,
-        "guardrail": budget["guardrail"],
+        "drawdown": round(portfolio_dd, 6) if portfolio_dd is not None else None,
+        "portfolio_drawdown": round(portfolio_dd, 6) if portfolio_dd is not None else None,
+        "market_drawdown": round(float(market_dd), 6) if market_dd is not None else None,
+        "drawdown_source": portfolio.get("source") if portfolio.get("status") == "ok" else "unavailable",
+        "portfolio": portfolio,
+        "guardrail": guardrail,
+        "guardrail_control": control,
         "signals": signals,
         "budget": budget,
         "reentry": reentry,
