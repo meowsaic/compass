@@ -1,0 +1,1040 @@
+"""决策层编排：从本地库读取公开观测，计算核心权益仓位快照（只读、不写库）。"""
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from compass.domain import ledger
+from compass.domain.decision import (
+    apply_position_controls,
+    build_core_rebalance,
+    build_erp_score,
+    build_odds_score,
+    build_risk_state_score,
+    build_trend_score,
+    combine_risk_score,
+    evaluate_budget,
+    flow_adjusted_drawdown,
+    load_decision_policy,
+)
+from compass.domain.decision.portfolio import normalize_price_history, price_on
+from compass.storage.repositories import Store
+
+EPS = 1e-9
+
+
+def _load_field(store: Store, dataset: str, ref: str, field: str) -> pd.DataFrame:
+    long = store.market.load_series(dataset, ref=ref, fields=[field], with_release=True)
+    if long is None or long.empty:
+        return pd.DataFrame(columns=["date", "value", "available_date"])
+    out = long[["date", "value", "available_date"]].copy()
+    out["date"] = pd.to_datetime(out["date"], errors="coerce")
+    out["available_date"] = pd.to_datetime(out["available_date"], errors="coerce")
+    out["value"] = pd.to_numeric(out["value"], errors="coerce")
+    return out.dropna(subset=["date", "value"]).reset_index(drop=True)
+
+
+def _aggregate_daily_to_monthly(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=["date", "value", "available_date"])
+    work = frame.copy()
+    work["date"] = pd.to_datetime(work["date"], errors="coerce")
+    work = work.dropna(subset=["date"])
+    if work.empty:
+        return pd.DataFrame(columns=["date", "value", "available_date"])
+    work["month"] = work["date"].dt.to_period("M").dt.to_timestamp("M")
+    grouped = work.groupby("month", as_index=False)["value"].sum()
+    grouped = grouped.rename(columns={"month": "date"})
+    return grouped[["date", "value"]]
+
+
+def _load_odds_inputs(store: Store, policy: dict[str, Any]) -> dict[str, pd.DataFrame]:
+    raw: dict[str, pd.DataFrame] = {}
+    for spec in (policy.get("odds") or {}).get("indicators") or []:
+        key = str(spec["key"])
+        frame = _load_field(store, str(spec["dataset"]), str(spec.get("ref", "")), str(spec["field"]))
+        if frame.empty and spec.get("fallback_dataset"):
+            fallback = _load_field(
+                store,
+                str(spec["fallback_dataset"]),
+                str(spec.get("fallback_ref", "")),
+                str(spec.get("fallback_field", spec["field"])),
+            )
+            if not fallback.empty:
+                frame = _aggregate_daily_to_monthly(fallback)
+        raw[key] = frame
+    return raw
+
+
+def _load_index_inputs(store: Store, cfg: dict[str, Any]) -> tuple[pd.DataFrame, str]:
+    source = str(cfg.get("source") or "cs_index_long")
+    field = str(cfg.get("field") or "close")
+    primary_ref = str(cfg.get("ref") or "000985")
+    frame = _load_field(store, source, primary_ref, field)
+    if not frame.empty:
+        return frame, primary_ref
+    fallback_ref = cfg.get("fallback_ref")
+    if fallback_ref:
+        fallback = _load_field(store, source, str(fallback_ref), field)
+        if not fallback.empty:
+            return fallback, str(fallback_ref)
+    return frame, primary_ref
+
+
+def _default_as_of(store: Store) -> pd.Timestamp:
+    candidates: list[str] = []
+    for dataset, ref in (
+        ("cs_index_long", "000985"),
+        ("cs_index_long", "000300"),
+        ("cs_index", "000300"),
+        ("treasury_long", ""),
+        ("treasury", ""),
+    ):
+        latest = store.market.latest_date(dataset, ref)
+        if latest:
+            candidates.append(str(latest))
+    if not candidates:
+        raise ValueError("数据库没有可用于决策的核心行情数据（需要指数/国债观测）")
+    return pd.Timestamp(max(candidates)).normalize()
+
+
+def _coerce_nav_input(value: Any) -> Any:
+    if isinstance(value, (str, Path)):
+        path = Path(value)
+        if not path.exists():
+            raise ValueError(f"组合净值文件不存在：{path}")
+        suffix = path.suffix.lower()
+        if suffix == ".csv":
+            return pd.read_csv(path)
+        if suffix in (".json", ".js"):
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw.get("nav") or raw.get("data") or raw.get("series") or raw
+            return raw
+        raise ValueError(f"不支持组合净值文件类型：{suffix}（支持 .csv / .json）")
+    if isinstance(value, dict):
+        if {"nav", "data", "series"} & set(value):
+            return value.get("nav") or value.get("data") or value.get("series")
+        return pd.Series(value)
+    return value
+
+
+def _normalize_ref_code(ref: Any) -> str:
+    text = str(ref or "").strip().lower()
+    if text.isdigit() and len(text) == 6:
+        return text
+    match = re.search(r"(\d{6})", text)
+    if match:
+        return match.group(1)
+    return ""
+
+
+def _load_price_state(
+    store: Store,
+    as_of: pd.Timestamp,
+    policy: dict[str, Any],
+    external_price_history: Any = None,
+    *,
+    codes: set[str] | None = None,
+) -> dict[str, Any]:
+    """按本次涉及代码加载 PIT 价格历史与报价；每个来源独立保留，供最大年龄校验。"""
+    prices_cfg = policy.get("prices") or {}
+    max_age = int(prices_cfg.get("max_age_days", 5))
+    basis = str(prices_cfg.get("max_age_basis", "calendar_days"))
+    datasets = list(prices_cfg.get("history_datasets") or [])
+    sources: dict[str, list[tuple[int, str, pd.Series]]] = {}
+    wanted = {str(code) for code in codes if code} if codes is not None else None
+
+    def add_source(code: str, priority: int, source: str, series: pd.Series) -> None:
+        if not code or series is None or series.empty:
+            return
+        clean = pd.to_numeric(series, errors="coerce")
+        clean = clean[(clean > 0) & clean.index.notna()]
+        if clean.empty:
+            return
+        sources.setdefault(code, []).append((priority, source, clean.sort_index()))
+
+    ext = normalize_price_history(external_price_history)
+    for code, series in ext.items():
+        target_code = _normalize_ref_code(code) or str(code)
+        add_source(target_code, 0, "explicit_price_history", series[series.index <= as_of])
+
+    preferred_fields = ("nav", "close", "price", "unit_nav", "adj_nav", "value")
+    ref_variants: list[str] | None = None
+    if wanted is not None:
+        ref_variants = []
+        for code in sorted(wanted):
+            ref_variants.extend([code, f"sh{code}", f"sz{code}", f"{code}.SH", f"{code}.SZ"])
+        ref_variants = list(dict.fromkeys(ref_variants))
+    for dataset_idx, dataset in enumerate(datasets):
+        try:
+            long = store.market.load_series(dataset, with_release=True, refs=ref_variants)
+        except Exception:  # noqa: BLE001 - 可选数据集不存在/读取失败按缺失处理
+            continue
+        if long is None or long.empty:
+            continue
+        frame = long.copy()
+        frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
+        if "available_date" in frame.columns:
+            frame["available_date"] = pd.to_datetime(frame["available_date"], errors="coerce")
+        else:
+            frame["available_date"] = frame["date"]
+        frame["available_date"] = frame["available_date"].fillna(frame["date"])
+        frame = frame[
+            frame["date"].notna()
+            & (frame["date"] <= as_of)
+            & frame["available_date"].notna()
+            & (frame["available_date"] <= as_of)
+        ]
+        if frame.empty:
+            continue
+        present = [f for f in preferred_fields if f in set(frame["field"].astype(str))]
+        if not present:
+            present = sorted(set(frame["field"].astype(str)))[:1]
+        for field_idx, field in enumerate(present):
+            sub = frame[frame["field"].astype(str) == field]
+            if sub.empty:
+                continue
+            for ref, group in sub.groupby("ref"):
+                code = _normalize_ref_code(ref)
+                if not code or (wanted is not None and code not in wanted):
+                    continue
+                work = group[["date", "value"]].copy()
+                work["value"] = pd.to_numeric(work["value"], errors="coerce")
+                work = work.dropna().sort_values("date").drop_duplicates("date", keep="last")
+                if work.empty:
+                    continue
+                series = pd.Series(
+                    work["value"].to_numpy(dtype=float),
+                    index=pd.DatetimeIndex(work["date"]).normalize(),
+                )
+                priority = 10 + dataset_idx * 10 + field_idx
+                add_source(code, priority, f"{dataset}:{field}", series)
+
+    try:
+        quota = store.portfolio.quotes()
+    except Exception:  # noqa: BLE001
+        quota = {}
+    for key, quote in quota.items():
+        code = str(quote.code or key)
+        if wanted is not None and code not in wanted:
+            continue
+        if quote.price is None or quote.price <= 0 or not quote.updated_at:
+            continue
+        when = pd.to_datetime(quote.updated_at, errors="coerce")
+        if pd.isna(when):
+            continue
+        when = pd.Timestamp(when).normalize()
+        if when > as_of:
+            continue
+        series = pd.Series([float(quote.price)], index=pd.DatetimeIndex([when]))
+        add_source(code, 10_000, "quotes", series)
+
+    merged_history: dict[str, pd.Series] = {}
+    for code, items in sources.items():
+        points: dict[pd.Timestamp, float] = {}
+        for _priority, _source, series in sorted(items, key=lambda item: item[0]):
+            for ts, value in series.items():
+                day = pd.Timestamp(ts).normalize()
+                if day <= as_of and day not in points and float(value) > 0:
+                    points[day] = float(value)
+        if points:
+            merged_history[code] = pd.Series(points, dtype=float).sort_index()
+    return {
+        "max_age_days": max_age,
+        "max_age_basis": basis,
+        "sources": sources,
+        "merged_history": merged_history,
+    }
+
+
+def _resolve_price(
+    price_state: dict[str, Any],
+    code: str,
+    as_of: pd.Timestamp,
+    max_age_days: int | None = None,
+) -> dict[str, Any]:
+    max_age = price_state.get("max_age_days", 5) if max_age_days is None else max_age_days
+    best: dict[str, Any] | None = None
+    for priority, source, series in price_state.get("sources", {}).get(str(code), []):
+        value, price_date, age = price_on(series, as_of, int(max_age))
+        if value is None or price_date is None or age is None:
+            continue
+        candidate = {
+            "price": float(value),
+            "price_date": price_date,
+            "age_days": int(age),
+            "source": source,
+            "priority": priority,
+        }
+        if best is None or (
+            candidate["price_date"] > best["price_date"]
+            or (
+                candidate["price_date"] == best["price_date"]
+                and candidate["priority"] < best["priority"]
+            )
+        ):
+            best = candidate
+    if best is not None:
+        best.pop("priority", None)
+        best["reason"] = ""
+        return best
+    basis = price_state.get("max_age_basis", "calendar_days")
+    return {
+        "price": None,
+        "price_date": None,
+        "age_days": None,
+        "source": None,
+        "reason": f"无可用价格（历史价格缺失或最新报价超过最大年龄 {max_age} 个自然日；basis={basis}）",
+    }
+
+
+def _tx_cash_flow(tx: dict[str, Any]) -> float:
+    shares = float(tx.get("shares") or 0.0)
+    price = float(tx.get("price") or 0.0)
+    fee = float(tx.get("fee") or 0.0)
+    if str(tx.get("side")) == "sell":
+        return shares * price - fee
+    return -(shares * price + fee)
+
+
+def _reconstruct_cash(
+    transactions: list[dict[str, Any]],
+    current_cash: float,
+    as_of: pd.Timestamp,
+    opening_cash: float | None = None,
+    *,
+    account_updated_at: str | None = None,
+) -> dict[str, Any]:
+    """现金基准：显式期初余额 + as_of 前流水；历史 as_of 无期初现金时不得用当前余额反推。"""
+    ordered = sorted(
+        transactions,
+        key=lambda tx: (str(tx.get("date") or ""), tx.get("seq") if tx.get("seq") is not None else 2**63 - 1),
+    )
+    flow_to_asof = 0.0
+    flow_after_asof = 0.0
+    future_count = 0
+    ledger_dates: list[pd.Timestamp] = []
+    for tx in ordered:
+        date = pd.to_datetime(tx.get("date"), errors="coerce")
+        if pd.isna(date):
+            continue
+        day = pd.Timestamp(date).normalize()
+        ledger_dates.append(day)
+        flow = _tx_cash_flow(tx)
+        if day <= as_of:
+            flow_to_asof += flow
+        else:
+            flow_after_asof += flow
+            future_count += 1
+    if account_updated_at:
+        parsed = pd.to_datetime(account_updated_at, errors="coerce")
+        if pd.notna(parsed):
+            ledger_dates.append(pd.Timestamp(parsed).normalize())
+    latest_ledger_date = max(ledger_dates) if ledger_dates else None
+    base = {
+        "current_cash": round(float(current_cash), 2),
+        "account_updated_at": account_updated_at,
+        "latest_ledger_date": str(latest_ledger_date.date()) if latest_ledger_date else None,
+        "as_of": str(as_of.date()),
+        "transactions_after_as_of": future_count,
+        "cash_flow_to_as_of": round(flow_to_asof, 2),
+        "cash_flow_after_as_of": round(flow_after_asof, 2),
+    }
+    if opening_cash is not None:
+        opening = float(opening_cash)
+        source = "provided_opening_cash"
+        if opening < -1e-6:
+            return {
+                **base,
+                "opening_cash": round(opening, 2),
+                "source": source,
+                "cash": None,
+                "reconstructable": False,
+                "reason": f"显式期初现金为负（{opening:.2f}），无法重建 as_of 现金",
+            }
+        daily_flow: dict[pd.Timestamp, float] = {}
+        for tx in ordered:
+            date = pd.to_datetime(tx.get("date"), errors="coerce")
+            if pd.isna(date) or pd.Timestamp(date).normalize() > as_of:
+                continue
+            day = pd.Timestamp(date).normalize()
+            daily_flow[day] = daily_flow.get(day, 0.0) + _tx_cash_flow(tx)
+        running = opening
+        for day in sorted(daily_flow):
+            running += daily_flow[day]
+            # 按日终校验：同日多笔交易（如先买后卖）只看当日结束余额
+            if running < -1e-6:
+                return {
+                    **base,
+                    "opening_cash": round(opening, 2),
+                    "source": source,
+                    "cash": None,
+                    "reconstructable": False,
+                    "reason": (
+                        f"期初现金 + 流水在 {day.date()} 日终穿负（{running:.2f}），"
+                        "无法重建 as_of 现金"
+                    ),
+                }
+        return {
+            **base,
+            "opening_cash": round(opening, 2),
+            "source": source,
+            "cash": round(running, 2),
+            "reconstructable": True,
+            "reason": "",
+        }
+
+    if latest_ledger_date is None or as_of >= latest_ledger_date:
+        return {
+            **base,
+            "opening_cash": None,
+            "source": "current_balance_as_of",
+            "cash": round(float(current_cash), 2),
+            "reconstructable": True,
+            "reason": "",
+        }
+    return {
+        **base,
+        "opening_cash": None,
+        "source": "unavailable_historical_without_opening_cash",
+        "cash": None,
+        "reconstructable": False,
+        "reason": (
+            f"历史 as_of {as_of.date()} 早于账本最新可用日 {latest_ledger_date.date()}，"
+            "且未提供 --opening-cash：不得用当前现金余额反推历史现金；阻断买入（风险递减卖出仍允许）"
+        ),
+    }
+
+
+def _load_trading_dates(store: Store) -> list[pd.Timestamp]:
+    dates: set[pd.Timestamp] = set()
+    for dataset in ("cs_index_long", "cs_index", "trade_calendar"):
+        try:
+            values = store.market.available_dates(dataset)
+        except Exception:  # noqa: BLE001
+            continue
+        for value in values:
+            parsed = pd.to_datetime(value, errors="coerce")
+            if pd.notna(parsed):
+                dates.add(pd.Timestamp(parsed).normalize())
+    return sorted(dates)
+
+
+def _load_account_context(
+    store: Store,
+    as_of: pd.Timestamp,
+    config: dict[str, Any] | None,
+    policy: dict[str, Any],
+    *,
+    price_history: Any = None,
+    opening_cash: float | None = None,
+) -> dict[str, Any]:
+    transactions_all = [tx.to_dict() for tx in store.portfolio.transactions()]
+    account_state = store.portfolio.account_state()
+    current_cash = float(account_state.get("cash") or 0.0)
+    cash_info = _reconstruct_cash(
+        transactions_all,
+        current_cash,
+        as_of,
+        opening_cash,
+        account_updated_at=account_state.get("updated_at"),
+    )
+    transactions_asof = []
+    for tx in transactions_all:
+        date = pd.to_datetime(tx.get("date"), errors="coerce")
+        if pd.notna(date) and pd.Timestamp(date).normalize() <= as_of:
+            transactions_asof.append(tx)
+    cash_for_positions = float(cash_info["cash"]) if cash_info.get("reconstructable") else 0.0
+    pf = ledger.portfolio_from_rows(transactions_asof, cash_for_positions)
+    positions = ledger.position_map(pf, config or {}) if transactions_asof else {}
+
+    config_instruments: dict[str, dict[str, Any]] = {}
+    for ins in (config or {}).get("instruments") or []:
+        code = str(ins.get("code") or "")
+        if code:
+            config_instruments[code] = ins
+
+    core_refs = {
+        str(etf.get("ref") or etf["code"])
+        for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity")
+        for etf in ((policy.get("core") or {}).get(bucket_id) or {}).get("etfs") or []
+        if etf.get("enabled", True)
+    }
+    core_codes = {
+        str(etf["code"])
+        for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity")
+        for etf in ((policy.get("core") or {}).get(bucket_id) or {}).get("etfs") or []
+        if etf.get("enabled", True)
+    }
+    exposure_map: dict[str, str] = {}
+    for code, ins in config_instruments.items():
+        ref = str(ins.get("ref") or "")
+        if ref and ref in core_refs:
+            exposure_map[code] = ref
+        if str(ins.get("bucket") or "") == "defensive":
+            exposure_map[code] = "defensive"
+    for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity"):
+        for etf in ((policy.get("core") or {}).get(bucket_id) or {}).get("etfs") or []:
+            if not etf.get("enabled", True):
+                continue
+            code = str(etf["code"])
+            ref = str(etf.get("ref") or code)
+            exposure_map[code] = ref
+            for sub in etf.get("substitutes") or []:
+                exposure_map[str(sub)] = ref
+
+    # 价格状态只加载本次涉及代码（当前持仓 + 核心清单 ETF）
+    needed_codes = set(core_codes)
+    for pos in positions.values():
+        code = str(pos.get("code") or "")
+        if code:
+            needed_codes.add(code)
+    price_state = _load_price_state(
+        store,
+        as_of,
+        policy,
+        external_price_history=price_history,
+        codes=needed_codes,
+    )
+    price_records: dict[str, dict[str, Any]] = {}
+
+    def price_record(code: str) -> dict[str, Any]:
+        if code not in price_records:
+            price_records[code] = _resolve_price(price_state, code, as_of)
+        return price_records[code]
+
+    holdings: list[dict[str, Any]] = []
+    price_missing_holdings: list[str] = []
+    core_price_missing_holdings: list[str] = []
+    non_core_price_missing_holdings: list[str] = []
+    for _key, pos in positions.items():
+        shares = float(pos.get("shares") or 0.0)
+        if shares <= 1e-9:
+            continue
+        code = str(pos.get("code") or "")
+        ins = config_instruments.get(code) or {}
+        record = price_record(code)
+        if record["price"] is None:
+            price_missing_holdings.append(code)
+            exposure = exposure_map.get(code)
+            if exposure in core_refs:
+                core_price_missing_holdings.append(code)
+            elif exposure != "defensive":
+                non_core_price_missing_holdings.append(code)
+        price = record["price"] or 0.0
+        holdings.append(
+            {
+                "code": code,
+                "market": str(pos.get("market") or ins.get("market") or ""),
+                "name": str(pos.get("name") or ins.get("name") or code),
+                "shares": shares,
+                "price": record["price"],
+                "value": shares * price if record["price"] is not None else 0.0,
+                "price_source": record["source"],
+                "price_date": record["price_date"],
+                "price_age_days": record["age_days"],
+                "price_missing_reason": record["reason"],
+                "avg_cost": float(pos.get("cost") or 0.0) / shares if shares > 0 else 0.0,
+                "bucket": str(pos.get("bucket") or ins.get("bucket") or ""),
+                "ref": str(ins.get("ref") or ""),
+            }
+        )
+
+    for code in sorted(core_codes):
+        price_record(code)
+    prices = {
+        code: float(record["price"])
+        for code, record in price_records.items()
+        if record["price"] is not None
+    }
+    return {
+        "transactions_all": transactions_all,
+        "transactions_as_of": transactions_asof,
+        "cash_info": cash_info,
+        "cash": cash_for_positions,
+        "holdings": holdings,
+        "prices": prices,
+        "price_records": price_records,
+        "price_state": price_state,
+        "price_missing_holdings": price_missing_holdings,
+        "core_price_missing_holdings": core_price_missing_holdings,
+        "non_core_price_missing_holdings": non_core_price_missing_holdings,
+        "exposure_map": exposure_map,
+        "trading_dates": _load_trading_dates(store),
+    }
+
+
+def _derive_current_equity(
+    context: dict[str, Any],
+    policy: dict[str, Any],
+) -> tuple[float | None, dict[str, Any]]:
+    if not context["cash_info"].get("reconstructable"):
+        return None, {
+            "source": "unavailable",
+            "reason": context["cash_info"].get("reason") or "现金不可重建",
+        }
+    exposure_bucket: dict[str, str] = {}
+    for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity"):
+        for etf in ((policy.get("core") or {}).get(bucket_id) or {}).get("etfs") or []:
+            if etf.get("enabled", True):
+                ref = str(etf.get("ref") or etf["code"])
+                exposure_bucket[ref] = bucket_id
+    exposure_bucket["defensive"] = "defensive"
+    # 影响核心预算的持仓（核心/替代/防御）缺价 → 无法可靠估值 total_assets，当前仓位不可推导
+    core_budget_missing = [
+        str(holding["code"])
+        for holding in context["holdings"]
+        if holding["code"]
+        and context["exposure_map"].get(str(holding["code"]))
+        and holding.get("price") is None
+    ]
+    if core_budget_missing:
+        return None, {
+            "source": "unavailable",
+            "valuation": "unavailable",
+            "reason": f"核心/防御持仓缺少有效价格：{'、'.join(core_budget_missing)}，无法估值当前权益仓位",
+            "core_valuation_incomplete": True,
+        }
+    total_assets = float(context["cash"]) + sum(float(item["value"]) for item in context["holdings"])
+    if total_assets <= 0:
+        return None, {
+            "source": "unavailable",
+            "valuation": "unavailable",
+            "reason": "总资产为 0，无法推导当前权益仓位",
+            "non_core_valuation_incomplete": bool(context["price_missing_holdings"]),
+        }
+    core_value = 0.0
+    for holding in context["holdings"]:
+        exposure = context["exposure_map"].get(str(holding["code"]))
+        if exposure and exposure_bucket.get(exposure) in ("a_share_broad", "overseas_broad"):
+            core_value += float(holding["value"])
+    weight = core_value / total_assets
+    missing_codes = list(context.get("price_missing_holdings") or [])
+    valuation = "upper_bound" if missing_codes else "exact"
+    return weight, {
+        "source": "derived_ledger",
+        "valuation": valuation,
+        "core_equity_value": round(core_value, 2),
+        "total_assets": round(total_assets, 2),
+        "weight": round(weight, 6),
+        "non_core_valuation_incomplete": bool(missing_codes),
+        "missing_price_codes": missing_codes,
+        "note": (
+            "非核心持仓缺价按 0 计入总资产，当前权益仓位为 upper_bound（偏高）；"
+            "目标差额卖出已停用，不会造成超卖（仅告警）"
+            if missing_codes
+            else ""
+        ),
+    }
+
+
+def _load_portfolio_drawdown(
+    store: Store,
+    policy: dict[str, Any],
+    as_of: pd.Timestamp,
+    *,
+    portfolio_nav: Any = None,
+) -> dict[str, Any]:
+    """组合回撤唯一来源：显式 portfolio_nav（CLI/observations）；禁止现金/交易反推。"""
+    portfolio_cfg = policy.get("portfolio") or {}
+    min_points = int(portfolio_cfg.get("min_history_points", 2))
+    if portfolio_nav is not None:
+        return flow_adjusted_drawdown(
+            _coerce_nav_input(portfolio_nav),
+            as_of,
+            min_points=min_points,
+            source="explicit_portfolio_nav",
+        )
+    try:
+        long = store.market.load_series("portfolio_nav", with_release=True)
+    except Exception:  # noqa: BLE001
+        long = pd.DataFrame()
+    if long is not None and not long.empty:
+        frame = long.copy()
+        frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
+        frame["available_date"] = pd.to_datetime(frame.get("available_date"), errors="coerce")
+        if "field" in frame.columns:
+            preferred = frame[frame["field"].astype(str).isin(["nav", "value", "close"])]
+            if not preferred.empty:
+                frame = preferred
+        cutoff = as_of.normalize()
+        mask = frame["date"].notna() & (frame["date"] <= cutoff)
+        if "available_date" in frame.columns:
+            mask &= frame["available_date"].notna() & (frame["available_date"] <= cutoff)
+        frame = frame.loc[mask]
+        if not frame.empty:
+            series_frame = frame[["date", "value"]].copy()
+            series_frame["value"] = pd.to_numeric(series_frame["value"], errors="coerce")
+            series_frame = series_frame.dropna()
+            if not series_frame.empty:
+                return flow_adjusted_drawdown(
+                    series_frame,
+                    as_of,
+                    min_points=min_points,
+                    source="observations:portfolio_nav",
+                )
+    return {
+        "status": "unavailable",
+        "drawdown": None,
+        "signed_drawdown": None,
+        "max_drawdown": None,
+        "points": 0,
+        "latest_date": None,
+        "latest_value": None,
+        "peak_date": None,
+        "peak_value": None,
+        "source": "unavailable",
+        "reason": (
+            "未提供显式 portfolio_nav（--portfolio-nav 或 observations:portfolio_nav）；"
+            "20% 护栏不接受账本现金/交易反推净值作为依据"
+        ),
+    }
+
+
+def _signal_envelope(
+    key: str,
+    result: dict[str, Any],
+    *,
+    weight: float,
+    data_age_days: int | None,
+) -> dict[str, Any]:
+    out = dict(result)
+    out["key"] = key
+    out["weight"] = float(weight)
+    out["data_age_days"] = data_age_days
+    return out
+
+
+def build_decision_snapshot(
+    store: Store,
+    *,
+    as_of: str | datetime | pd.Timestamp | None = None,
+    current_equity: float | None = None,
+    policy: dict[str, Any] | str | Path | None = None,
+    portfolio_nav: Any = None,
+    price_history: Any = None,
+    config: dict[str, Any] | None = None,
+    opening_cash: float | None = None,
+) -> dict[str, Any]:
+    """生成 DecisionSnapshot；只读存储层，不写库、不联网。"""
+    policy_obj = load_decision_policy(policy)
+    config_load_error: str | None = None
+    if config is None:
+        # 未显式传入 config 时加载正式 config.json，确保防御工具（如 511360/511990）可识别
+        try:
+            from compass.config import load_config
+
+            config = load_config().raw
+        except Exception as exc:  # noqa: BLE001 - 配置不可用时按空配置降级
+            config = {}
+            config_load_error = str(exc)
+    if as_of is None:
+        ts = _default_as_of(store)
+    else:
+        ts = pd.Timestamp(as_of).normalize()
+
+    weights = policy_obj.get("signal_weights") or {}
+    odds = build_odds_score(_load_odds_inputs(store, policy_obj), ts, policy_obj)
+
+    erp_cfg = policy_obj.get("erp") or {}
+    pe_frame = _load_field(
+        store, str(erp_cfg.get("pe_dataset") or "cs_index_long"), str(erp_cfg.get("pe_ref") or "000300"), str(erp_cfg.get("pe_field") or "pe")
+    )
+    pe_fallback = pd.DataFrame()
+    if erp_cfg.get("pe_fallback_dataset"):
+        pe_fallback = _load_field(
+            store,
+            str(erp_cfg["pe_fallback_dataset"]),
+            str(erp_cfg.get("pe_fallback_ref") or erp_cfg.get("pe_ref") or "000300"),
+            str(erp_cfg.get("pe_fallback_field") or "static_pe"),
+        )
+    y10_frame = _load_field(
+        store, str(erp_cfg.get("y10_dataset") or "treasury_long"), str(erp_cfg.get("y10_ref") or ""), str(erp_cfg.get("y10_field") or "cn10y")
+    )
+    erp = build_erp_score(pe_frame, y10_frame, ts, policy_obj, pe_fallback_frame=pe_fallback)
+
+    trend_cfg = policy_obj.get("trend") or {}
+    trend_index, trend_ref = _load_index_inputs(store, trend_cfg)
+    trend = build_trend_score(trend_index, ts, policy_obj)
+    trend["index_ref"] = trend_ref
+
+    risk_cfg = policy_obj.get("risk_state") or {}
+    risk_index, risk_ref = _load_index_inputs(store, risk_cfg)
+    risk_state = build_risk_state_score(risk_index, ts, policy_obj)
+    risk_state["index_ref"] = risk_ref
+
+    odds_age = max(
+        [int(item["age_days"]) for item in odds.get("indicators") or [] if item.get("age_days") is not None],
+        default=None,
+    )
+    signals = {
+        "odds": _signal_envelope("odds", odds, weight=float(weights.get("odds", 0.0)), data_age_days=odds_age),
+        "erp": _signal_envelope("erp", erp, weight=float(weights.get("erp", 0.0)), data_age_days=erp.get("age_days")),
+        "trend": _signal_envelope("trend", trend, weight=float(weights.get("trend", 0.0)), data_age_days=trend.get("age_days")),
+        "risk_state": _signal_envelope(
+            "risk_state", risk_state, weight=float(weights.get("risk_state", 0.0)), data_age_days=risk_state.get("age_days")
+        ),
+    }
+    combined = combine_risk_score(signals, policy_obj)
+    risk_score = combined["score"]
+    risk_score_value = float(risk_score) if risk_score is not None else 0.0
+
+    context = _load_account_context(
+        store,
+        ts,
+        config,
+        policy_obj,
+        price_history=price_history,
+        opening_cash=opening_cash,
+    )
+    portfolio = _load_portfolio_drawdown(store, policy_obj, ts, portfolio_nav=portfolio_nav)
+    config_loaded = config is not None and bool((config or {}).get("instruments"))
+    portfolio_dd = float(portfolio["drawdown"]) if portfolio.get("status") == "ok" and portfolio.get("drawdown") is not None else None
+    market_dd = risk_state.get("market_drawdown")
+    budget = evaluate_budget(risk_score_value if risk_score is not None else None, portfolio_dd, policy_obj)
+
+    if current_equity is not None:
+        current_eq = float(current_equity)
+        if current_eq < 0 or current_eq > 1:
+            raise ValueError("当前权益仓位必须在 0–1 之间")
+        current_eq_source = {"source": "explicit", "valuation": "exact"}
+        current_equity_valuation = "exact"
+    else:
+        current_eq, current_eq_source = _derive_current_equity(context, policy_obj)
+        current_equity_valuation = (
+            str(current_eq_source.get("valuation"))
+            if current_eq is not None
+            else ("unavailable" if current_eq_source.get("source") == "unavailable" else "exact")
+        )
+        if current_eq is None:
+            current_equity_valuation = "unavailable"
+
+    controls = apply_position_controls(
+        float(budget["target"]),
+        current_eq,
+        portfolio_drawdown=portfolio_dd,
+        risk_score=risk_score_value if risk_score is not None else None,
+        guardrail=budget["guardrail"],
+        policy=policy_obj,
+    )
+    target = float(controls["target"])
+    execution_target = float(controls.get("execution_target", target))
+    control = controls["guardrail_control"]
+    reentry = controls["reentry"]
+    guardrail = {
+        **budget["guardrail"],
+        "executed_action": control.get("action"),
+        "new_buys_allowed": control.get("new_buys_allowed"),
+        "applied": control.get("applied"),
+        "forced_zero": control.get("forced_zero"),
+        "requires_current_equity": control.get("requires_current_equity"),
+        "control_reason": control.get("reason"),
+        "execution_target": control.get("execution_target"),
+    }
+
+    data_ages: dict[str, Any] = {
+        "odds_indicators": {
+            item["key"]: {
+                "data_date": item.get("data_date"),
+                "available_date": item.get("available_date"),
+                "age_days": item.get("age_days"),
+                "status": item.get("status"),
+            }
+            for item in odds.get("indicators") or []
+        },
+        "erp": {"data_date": erp.get("data_date"), "age_days": erp.get("age_days")},
+        "trend": {"data_date": trend.get("data_date"), "age_days": trend.get("age_days")},
+        "risk_state": {"data_date": risk_state.get("data_date"), "age_days": risk_state.get("age_days")},
+        "portfolio": {
+            "status": portfolio.get("status"),
+            "source": portfolio.get("source"),
+            "latest_date": portfolio.get("latest_date"),
+            "peak_date": portfolio.get("peak_date"),
+            "points": portfolio.get("points"),
+        },
+    }
+
+    reasons: list[str] = []
+    if config_load_error:
+        reasons.append(
+            f"[config] 未传入 config 且正式 config.json 加载失败：{config_load_error}；"
+            "已按空配置降级，防御工具（如 511360/511990）可能无法识别，请显式传入 config"
+        )
+    for key in ("odds", "erp", "trend", "risk_state"):
+        for reason in signals[key].get("reasons") or []:
+            reasons.append(f"[{key}] {reason}")
+    reasons.extend(combined.get("reasons") or [])
+    if market_dd is not None:
+        reasons.append(f"[budget] 市场指数回撤 {float(market_dd):.1%} 仅作为风险状态信号输入，不触发组合回撤护栏")
+    if portfolio.get("status") == "ok":
+        reasons.append(
+            f"[portfolio] 组合回撤 {float(portfolio_dd):.1%}（来源 {portfolio.get('source')}，"
+            f"峰值 {portfolio.get('peak_date')}，最新 {portfolio.get('latest_date')}）"
+        )
+    else:
+        reasons.append(f"[portfolio] {portfolio.get('reason') or '组合回撤不可用'}")
+    reasons.extend(budget.get("reasons") or [])
+    reasons.append(f"[guardrail] {control.get('reason')}")
+    reasons.append(f"[reentry] {reentry['reason']}")
+    reasons.append(
+        f"[equity] 当前核心权益仓位 {current_eq if current_eq is None else f'{current_eq:.1%}'}"
+        f"（来源 {current_eq_source.get('source')}）；目标 {target:.1%}，本月执行目标 {execution_target:.1%}"
+    )
+
+    block_reason: str | None = None
+    if not context["cash_info"].get("reconstructable"):
+        block_reason = context["cash_info"].get("reason") or "现金无法重建，仅阻断买入"
+    elif context.get("core_price_missing_holdings"):
+        block_reason = (
+            f"核心持仓缺少有效价格（报价超龄/无价格历史）：{'、'.join(context['core_price_missing_holdings'])}；"
+            "阻断买入，已知价格持仓的风险递减卖出继续"
+        )
+    orders_blocked_reason: str | None = None
+    if control.get("requires_current_equity"):
+        orders_blocked_reason = (
+            "hard_constraint_mode=gradual 需要当前仓位计算逐月降仓步长，但 current_equity 不可推导："
+            "已阻断订单，请显式传入 --current-equity（zero 模式仍按硬约束全额清算）"
+        )
+    guardrail_triggered = bool(
+        int(budget["guardrail"].get("level") or 0) > 0
+        or str(control.get("action") or "none") not in ("none", "restrict_new_buys")
+    )
+    rebalance_result = build_core_rebalance(
+        execution_target,
+        policy_obj,
+        ts,
+        holdings=context["holdings"],
+        cash=float(context["cash"]) if context["cash_info"].get("reconstructable") else 0.0,
+        prices=context["prices"],
+        exposure_map=context["exposure_map"],
+        allow_buys=bool(control.get("new_buys_allowed", True)),
+        trading_dates=context["trading_dates"],
+        block_reason=block_reason,
+        guardrail_triggered=guardrail_triggered,
+        orders_blocked_reason=orders_blocked_reason,
+    )
+    core_allocations = rebalance_result["core_allocations"]
+    core_allocations["decision_equity_target"] = round(target, 6)
+    core_allocations["execution_target"] = round(execution_target, 6)
+    core_allocations["cash_reconstruction"] = context["cash_info"]
+    orders = rebalance_result["orders"]
+    rebalance = rebalance_result["rebalance"]
+    buckets = core_allocations["buckets"]
+    reasons.append(
+        f"[alloc] 核心权益执行目标 {execution_target:.1%} 分配："
+        f"A股宽基 {buckets['a_share_broad']['target_weight']:.1%}、"
+        f"海外宽基 {buckets['overseas_broad']['target_weight']:.1%}、"
+        f"黄金商品 {buckets['gold_commodity']['target_weight']:.1%}、"
+        f"防御 {buckets['defensive']['target_weight']:.1%}"
+    )
+    if core_allocations.get("target_capped_by_investable"):
+        reasons.append(
+            f"[alloc] 目标受非核心持仓约束：总资产 {core_allocations['total_assets']:.2f}，"
+            f"非核心 {core_allocations['non_core_value']:.2f}，可投资产 {core_allocations['investable_assets']:.2f}；"
+            f"有效权益目标 {core_allocations['effective_equity_target']:.1%}（请求 {core_allocations['requested_equity_target']:.1%}）"
+        )
+    reasons.append(
+        f"[orders] 生成 {len(orders)} 笔订单（卖 {sum(1 for o in orders if o['side'] == 'sell')} / "
+        f"买 {sum(1 for o in orders if o['side'] == 'buy')}），T+1 执行日 {rebalance['trade_date']}"
+        f"（来源 {rebalance['trade_date_source']}），再平衡窗口内={rebalance['in_rebalance_window']}，"
+        f"现金 {rebalance['cash_before']:.2f} → {rebalance['cash_after']:.2f}"
+    )
+    if block_reason:
+        reasons.append(f"[orders] 买入阻断：{block_reason}")
+    if core_allocations.get("core_valuation_incomplete"):
+        label = str(core_allocations.get("core_valuation_label") or "核心")
+        reasons.append(
+            f"[valuation] {label}估值不完整（缺价："
+            + "、".join(core_allocations.get("core_missing_prices") or [])
+            + "）：买入/目标差额单停用；仅当执行目标为 0 时对已定价核心全额卖出，"
+            "执行目标 > 0 时按执行目标比例减仓已定价核心持仓"
+        )
+    if core_allocations.get("non_core_valuation_incomplete"):
+        reasons.append(
+            "[valuation] 非核心缺价仅告警（缺价："
+            + "、".join(core_allocations.get("non_core_missing_prices") or [])
+            + "）：允许按已知资产的目标差额买入（受剩余核心预算封顶），停用正常目标差额卖出以避免超卖；"
+            "护栏触发或执行目标为 0 的风险递减卖出仍放行"
+        )
+    if orders_blocked_reason:
+        reasons.append(f"[orders] 订单阻断：{orders_blocked_reason}")
+    current_equity_valuation_note = ""
+    if current_equity_valuation == "upper_bound":
+        current_equity_valuation_note = (
+            "非核心持仓缺价按 0 计入总资产，current_equity 为 upper_bound（上限估计）："
+            "偏差 = 缺失非核心市值 / (已知总资产 + 缺失非核心市值)，真实仓位 = "
+            "核心市值 / (已知总资产 + 缺失非核心市值) ≤ 当前值；目标差额卖出已停用，不会超卖"
+        )
+        reasons.append(f"[equity] {current_equity_valuation_note}")
+    if context.get("non_core_price_missing_holdings"):
+        reasons.append(
+            f"[prices] 非核心持仓缺少有效价格（不阻断核心订单）：{'、'.join(context['non_core_price_missing_holdings'])}"
+        )
+    unrecognized = core_allocations.get("unrecognized_equity_holdings") or []
+    if unrecognized:
+        reasons.append(
+            "[alloc] 存在未识别宽基持仓（非白名单且无法按 ref 识别，归非核心，硬约束下无法减仓）："
+            + "、".join(f"{item['code']}" for item in unrecognized)
+        )
+
+    return {
+        "schema": "decision_snapshot.v1",
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "as_of": str(ts.date()),
+        "policy_version": str(policy_obj.get("version") or ""),
+        "scope": {
+            "layer": "core_equity",
+            "includes": ["核心层权益目标", "核心层资产配置", "核心 ETF 调仓建议单"],
+            "excludes": ["红利", "价值", "行业", "主题", "Web UI", "交易执行", "非核心持仓自动清仓"],
+            "note": "本快照计算核心层权益目标、核心资产配置持仓感知调仓建议单；订单不执行交易、不下发券商，非核心持仓不自动清仓。",
+        },
+        "equity_target": round(target, 6),
+        "equity_target_pct": round(target * 100.0, 2),
+        "execution_target": round(execution_target, 6),
+        "execution_target_pct": round(execution_target * 100.0, 2),
+        "risk_score": round(float(risk_score), 6) if risk_score is not None else None,
+        "signal_coverage": combined["coverage"],
+        "confidence": combined["confidence"],
+        "current_equity": round(current_eq, 6) if current_eq is not None else None,
+        "current_equity_valuation": current_equity_valuation,
+        "current_equity_valuation_note": current_equity_valuation_note,
+        "current_equity_source": current_eq_source,
+        "valuation_incomplete": {
+            "any": bool(core_allocations.get("valuation_incomplete")),
+            "core": bool(core_allocations.get("core_valuation_incomplete")),
+            "non_core": bool(core_allocations.get("non_core_valuation_incomplete")),
+            "core_missing_prices": core_allocations.get("core_missing_prices") or [],
+            "non_core_missing_prices": core_allocations.get("non_core_missing_prices") or [],
+        },
+        "drawdown": round(portfolio_dd, 6) if portfolio_dd is not None else None,
+        "portfolio_drawdown": round(portfolio_dd, 6) if portfolio_dd is not None else None,
+        "market_drawdown": round(float(market_dd), 6) if market_dd is not None else None,
+        "drawdown_source": portfolio.get("source") if portfolio.get("status") == "ok" else "unavailable",
+        "portfolio": {
+            **portfolio,
+            "price_policy": {
+                "max_age_days": context["price_state"]["max_age_days"],
+                "max_age_basis": context["price_state"].get("max_age_basis", "calendar_days"),
+                "loaded_codes": sorted(context["price_records"].keys()),
+            },
+        },
+        "cash_basis": context["cash_info"],
+        "guardrail": guardrail,
+        "guardrail_control": control,
+        "signals": signals,
+        "budget": budget,
+        "reentry": reentry,
+        "core_allocations": core_allocations,
+        "config_loaded": config_loaded,
+        "config_load_error": config_load_error,
+        "orders": orders,
+        "rebalance": rebalance,
+        "data_ages": data_ages,
+        "reasons": reasons,
+    }

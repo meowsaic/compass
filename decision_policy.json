@@ -1,0 +1,338 @@
+{
+  "version": "1.0.0",
+  "description": "决策层 MVP 默认参数：核心权益总仓位（0–80%）、核心层配置与持仓感知调仓建议单（不执行交易）；含赔率/ERP/趋势/风险状态四信号与组合回撤护栏。",
+  "core_equity": {
+    "min": 0.0,
+    "max": 0.8,
+    "max_drawdown": 0.2
+  },
+  "portfolio": {
+    "min_history_points": 2
+  },
+  "prices": {
+    "max_age_days": 5,
+    "max_age_basis": "calendar_days",
+    "history_datasets": [
+      "etf_nav",
+      "etf_price",
+      "nt_prices"
+    ]
+  },
+  "signal_weights": {
+    "odds": 0.3,
+    "erp": 0.2,
+    "trend": 0.25,
+    "risk_state": 0.25
+  },
+  "confidence": {
+    "high": 0.8,
+    "medium": 0.5,
+    "freshness_full_age_ratio": 0.5
+  },
+  "odds": {
+    "min_months": 36,
+    "indicators": [
+      {
+        "key": "pb_median",
+        "name": "全A PB 中位数",
+        "dataset": "lg_valuation",
+        "ref": "all_a",
+        "field": "pb_median",
+        "direction": -1,
+        "lag_days": 0,
+        "max_age_days": 60,
+        "weight": 1.0,
+        "unit": "倍"
+      },
+      {
+        "key": "broken_net",
+        "name": "破净率",
+        "dataset": "lg_valuation",
+        "ref": "all_a",
+        "field": "broken_net_ratio",
+        "scale": 100.0,
+        "direction": 1,
+        "lag_days": 1,
+        "max_age_days": 15,
+        "weight": 1.0,
+        "unit": "%"
+      },
+      {
+        "key": "turnover",
+        "name": "换手率",
+        "dataset": "market_monthly",
+        "ref": "",
+        "field": "turnover_mcap",
+        "direction": -1,
+        "lag_days": 1,
+        "max_age_days": 60,
+        "weight": 1.0,
+        "unit": "倍"
+      },
+      {
+        "key": "fund_issuance",
+        "name": "基金发行量",
+        "dataset": "fund_issuance",
+        "ref": "",
+        "field": "shares_equity",
+        "fallback_dataset": "fund_issuance_daily",
+        "fallback_ref": "",
+        "fallback_field": "shares_equity",
+        "direction": -1,
+        "lag_days": 1,
+        "max_age_days": 60,
+        "weight": 1.0,
+        "unit": "亿份"
+      },
+      {
+        "key": "margin_yoy",
+        "name": "两融余额同比",
+        "dataset": "margin",
+        "ref": "",
+        "field": "margin_balance",
+        "transform": "yoy12",
+        "direction": -1,
+        "lag_days": 1,
+        "max_age_days": 15,
+        "weight": 1.0,
+        "unit": "%"
+      },
+      {
+        "key": "guarantee_ratio",
+        "name": "两融维持担保比例",
+        "dataset": "margin",
+        "ref": "",
+        "field": "avg_guarantee_ratio",
+        "direction": -1,
+        "lag_days": 1,
+        "max_age_days": 15,
+        "weight": 1.0,
+        "unit": "%"
+      }
+    ]
+  },
+  "erp": {
+    "pe_dataset": "cs_index_long",
+    "pe_ref": "000300",
+    "pe_field": "pe",
+    "pe_fallback_dataset": "legulegu_pe",
+    "pe_fallback_ref": "000300",
+    "pe_fallback_field": "static_pe",
+    "pe_lag_days": 0,
+    "pe_max_age_days": 60,
+    "y10_dataset": "treasury_long",
+    "y10_ref": "",
+    "y10_field": "cn10y",
+    "y10_lag_days": 0,
+    "y10_max_age_days": 15,
+    "min_months": 36,
+    "direction": 1
+  },
+  "trend": {
+    "source": "cs_index_long",
+    "ref": "000985",
+    "fallback_ref": "000300",
+    "field": "close",
+    "max_age_days": 10,
+    "components": [
+      {
+        "name": "close_gt_ma20",
+        "kind": "close_gt_ma",
+        "window": 20,
+        "weight": 0.25
+      },
+      {
+        "name": "close_gt_ma60",
+        "kind": "close_gt_ma",
+        "window": 60,
+        "weight": 0.25
+      },
+      {
+        "name": "close_gt_ma200",
+        "kind": "close_gt_ma",
+        "window": 200,
+        "weight": 0.25
+      },
+      {
+        "name": "ma60_gt_ma200",
+        "kind": "ma_gt_ma",
+        "fast": 60,
+        "slow": 200,
+        "weight": 0.25
+      }
+    ]
+  },
+  "risk_state": {
+    "source": "cs_index_long",
+    "ref": "000985",
+    "fallback_ref": "000300",
+    "field": "close",
+    "max_age_days": 10,
+    "drawdown_window": 252,
+    "drawdown_min_periods": 60,
+    "vol_window": 20,
+    "vol_min_periods": 252,
+    "vol_annualize": 252,
+    "weights": {
+      "drawdown": 0.5,
+      "volatility": 0.5
+    }
+  },
+  "budget": {
+    "stress_shock": 0.25,
+    "hard_constraint_mode": "zero",
+    "guardrail_max_decrease_per_month": 0.1,
+    "guardrails": [
+      {
+        "level": 1,
+        "threshold": 0.12,
+        "cap": 0.3,
+        "name": "一级组合回撤护栏",
+        "action": "stop_new_buys"
+      },
+      {
+        "level": 2,
+        "threshold": 0.18,
+        "cap": 0.05,
+        "name": "二级组合回撤护栏",
+        "action": "stop_new_buys_and_gradual_reduce"
+      },
+      {
+        "level": 3,
+        "threshold": 0.2,
+        "cap": 0.0,
+        "name": "三级组合回撤护栏（硬约束）",
+        "action": "hard_constraint"
+      }
+    ]
+  },
+  "reentry": {
+    "max_drawdown": 0.1,
+    "min_risk_score": 0.5,
+    "min_gap": 0.05,
+    "max_increase_per_month": 0.1
+  },
+  "core": {
+    "a_share_broad": {
+      "name": "A股宽基",
+      "enabled": true,
+      "allocation_rule": "equal_weight",
+      "etfs": [
+        {
+          "code": "510300",
+          "market": "sh",
+          "name": "沪深300ETF华泰柏瑞",
+          "ref": "cs:000300",
+          "substitutes": [
+            "510310",
+            "510330",
+            "510360",
+            "159919",
+            "515330"
+          ]
+        },
+        {
+          "code": "563360",
+          "market": "sh",
+          "name": "A500ETF华泰柏瑞",
+          "ref": "cs:000510",
+          "substitutes": [
+            "512050",
+            "563800",
+            "159352",
+            "159338",
+            "159361",
+            "159351",
+            "563220",
+            "560610",
+            "159353"
+          ]
+        },
+        {
+          "code": "510500",
+          "market": "sh",
+          "name": "中证500ETF南方",
+          "ref": "cs:000905",
+          "substitutes": [
+            "510580",
+            "510510",
+            "159922",
+            "512500"
+          ]
+        },
+        {
+          "code": "512100",
+          "market": "sh",
+          "name": "中证1000ETF南方",
+          "ref": "cs:000852",
+          "substitutes": [
+            "560010",
+            "159845",
+            "159633",
+            "159629"
+          ]
+        }
+      ]
+    },
+    "overseas_broad": {
+      "name": "海外宽基（可选）",
+      "enabled": true,
+      "default_weight": 0.0,
+      "target_weight": 0.0,
+      "max_weight": 0.15,
+      "allocation_rule": "equal_weight",
+      "etfs": [
+        {
+          "code": "513500",
+          "market": "sh",
+          "name": "标普500ETF博时",
+          "ref": "spx",
+          "substitutes": [
+            "159612"
+          ]
+        },
+        {
+          "code": "513100",
+          "market": "sh",
+          "name": "纳指ETF国泰",
+          "ref": "ndx",
+          "substitutes": [
+            "159941",
+            "513300"
+          ]
+        }
+      ]
+    },
+    "gold_commodity": {
+      "name": "黄金商品（可选）",
+      "enabled": true,
+      "default_weight": 0.0,
+      "target_weight": 0.0,
+      "max_weight": 0.1,
+      "allocation_rule": "equal_weight",
+      "etfs": [
+        {
+          "code": "518880",
+          "market": "sh",
+          "name": "黄金ETF华安",
+          "ref": "gold",
+          "substitutes": [
+            "159934",
+            "518800"
+          ]
+        }
+      ]
+    }
+  },
+  "rebalance": {
+    "lot_size": 100,
+    "min_trade_amount": 500.0,
+    "fee_rate": 0.0003,
+    "min_fee": 0.0,
+    "frequency": "quarterly",
+    "window_days": 10,
+    "outside_window_policy": "risk_reduction_only",
+    "settlement": "T+1",
+    "t_plus": 1
+  }
+}

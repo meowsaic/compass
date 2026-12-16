@@ -233,6 +233,7 @@ class MarketStore:
         *,
         with_release: bool = False,
         include_release_raw: bool = False,
+        refs: Iterable[str] | None = None,
     ) -> pd.DataFrame:
         columns = "dataset,ref,date,field,value"
         if with_release:
@@ -246,9 +247,19 @@ class MarketStore:
                 columns += ",COALESCE(release_date,date) AS available_date"
         sql = f"SELECT {columns} FROM observations WHERE dataset=?"
         args: list[Any] = [dataset]
-        if ref is not None:
+        ref_list: list[str] | None = None
+        if refs is not None:
+            ref_list = list(dict.fromkeys(str(item) for item in refs))
+            if not ref_list:
+                sql += " AND 1=0"
+            else:
+                sql += " AND ref IN ({})".format(",".join("?" for _ in ref_list))
+                args.extend(ref_list)
+        elif ref is not None:
             sql += " AND ref=?"
             args.append(ref)
+        if ref_list is not None and ref is not None and ref not in ref_list:
+            sql += " AND 1=0"
         if fields:
             sql += " AND field IN ({})".format(",".join("?" for _ in fields))
             args.extend(fields)
@@ -1162,6 +1173,15 @@ class PortfolioStore:
                 return self.cash(conn=own_conn)
         row = conn.execute("SELECT cash FROM account WHERE id=1").fetchone()
         return float(row["cash"]) if row else 0.0
+
+    def account_state(self) -> dict[str, Any]:
+        """现金余额及其最后更新时间；用于判断历史 as_of 现金是否可直接采用。"""
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
+            row = conn.execute("SELECT cash,updated_at FROM account WHERE id=1").fetchone()
+        return {
+            "cash": float(row["cash"]) if row else 0.0,
+            "updated_at": str(row["updated_at"]) if row and row["updated_at"] else None,
+        }
 
     def has_account(self) -> bool:
         """是否存在有效建账痕迹。

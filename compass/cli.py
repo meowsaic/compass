@@ -155,6 +155,92 @@ def cmd_check(args: argparse.Namespace) -> None:
             raise SystemExit(1)
 
 
+def cmd_decide(args: argparse.Namespace) -> None:
+    """决策层 MVP：只读计算核心权益风险预算与赔率分快照。"""
+    from compass.services.decision import build_decision_snapshot
+
+    store = _store(args, initialize=False)
+    snapshot = build_decision_snapshot(
+        store,
+        as_of=getattr(args, "as_of", None),
+        current_equity=getattr(args, "current_equity", None),
+        policy=getattr(args, "policy", None),
+        portfolio_nav=getattr(args, "portfolio_nav", None),
+        config=_config(args).raw,
+        opening_cash=getattr(args, "opening_cash", None),
+    )
+    if _json_output(args):
+        _print_json(snapshot)
+        return
+    conf = snapshot.get("confidence") or {}
+    guard = snapshot.get("guardrail") or {}
+    print(f"决策快照 {snapshot['as_of']}（核心层配置与调仓建议单，不执行交易）")
+    risk_text = "缺失" if snapshot.get("risk_score") is None else f"{float(snapshot['risk_score']):.3f}"
+    current_eq = snapshot.get("current_equity")
+    print(
+        f"核心权益目标：{snapshot['equity_target_pct']:.1f}%（本月执行目标 {float(snapshot.get('execution_target_pct') or 0):.1f}%"
+        f"；当前仓位 {'—' if current_eq is None else f'{float(current_eq):.1%}'}）"
+        f" | 风险分数 {risk_text}，覆盖率 {snapshot['signal_coverage']:.0%}，"
+        f"置信度 {conf.get('tier', '—')}"
+    )
+    for key, label in (("odds", "赔率"), ("erp", "ERP"), ("trend", "趋势"), ("risk_state", "风险状态")):
+        sig = (snapshot.get("signals") or {}).get(key) or {}
+        score = "—" if sig.get("score") is None else f"{float(sig['score']):.3f}"
+        age = "—" if sig.get("data_age_days") is None else f"{int(sig['data_age_days'])}天"
+        print(f"  {label:<4} 分数 {score} | 覆盖 {float(sig.get('coverage') or 0):.0%} | 数据年龄 {age}")
+    dd = snapshot.get("portfolio_drawdown")
+    market_dd = snapshot.get("market_drawdown")
+    cap_text = "—" if guard.get("cap") is None else f"{float(guard.get('cap')):.0%}"
+    print(
+        f"组合回撤：{'—' if dd is None else f'{float(dd):.1%}'}（来源 {snapshot.get('drawdown_source', '—')}）"
+        f" | 市场指数回撤：{'—' if market_dd is None else f'{float(market_dd):.1%}'}（仅用于风险状态信号）"
+    )
+    print(
+        f"护栏：{guard.get('name', '—')}（状态 {guard.get('status', '—')}，上限 {cap_text}，"
+        f"执行 {guard.get('executed_action', '—')}，允许新增买入 {guard.get('new_buys_allowed')}）"
+    )
+    print(f"护栏控制：{guard.get('control_reason', '—')}")
+    cash_basis = snapshot.get("cash_basis") or {}
+    cash_text = "—" if cash_basis.get("cash") is None else f"{float(cash_basis['cash']):.2f}"
+    cash_note = f"，{cash_basis['reason']}" if cash_basis.get("reason") else ""
+    print(
+        f"现金基准：{cash_text}（来源 {cash_basis.get('source', '—')}，"
+        f"账本最新可用日 {cash_basis.get('latest_ledger_date') or '—'}{cash_note}）"
+    )
+    print(f"再入场：{(snapshot.get('reentry') or {}).get('reason', '—')}")
+    allocations = snapshot.get("core_allocations") or {}
+    buckets = allocations.get("buckets") or {}
+    if buckets:
+        print(
+            "核心配置："
+            + " | ".join(
+                f"{buckets[key].get('name', key)} {float(buckets[key].get('target_weight') or 0):.1%}"
+                for key in ("a_share_broad", "overseas_broad", "gold_commodity", "defensive")
+                if key in buckets
+            )
+        )
+    orders = snapshot.get("orders") or []
+    rebalance = snapshot.get("rebalance") or {}
+    print(
+        f"调仓单：{len(orders)} 笔（卖 {sum(1 for o in orders if o.get('side') == 'sell')} / "
+        f"买 {sum(1 for o in orders if o.get('side') == 'buy')}），"
+        f"执行日 {rebalance.get('trade_date', '—')}（{rebalance.get('settlement', '—')}，"
+        f"来源 {rebalance.get('trade_date_source', '—')}），"
+        f"现金 {float(rebalance.get('cash_before') or 0):.2f} → {float(rebalance.get('cash_after') or 0):.2f}"
+    )
+    if rebalance.get("blocked_reason"):
+        print(f"买入阻断：{rebalance['blocked_reason']}")
+    if rebalance.get("orders_blocked_reason"):
+        print(f"订单阻断：{rebalance['orders_blocked_reason']}")
+    for order in orders[:12]:
+        print(
+            f"  · {order['side']} {order['code']} {order['name']} {order['shares']} 份 @ {order['price']:.3f}"
+            f"（金额 {order['notional']:.2f}，费用 {order['fee']:.2f}）"
+        )
+    for reason in snapshot.get("reasons") or []:
+        print(f"  · {reason}")
+
+
 def cmd_backtest(args: argparse.Namespace) -> dict[str, Any]:
     from compass.services.backtest import publish_backtest
 
@@ -730,6 +816,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.add_argument("--verify-docs", action="store_true")
     p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("decide", help="决策层 MVP：核心权益风险预算与赔率分快照（只读）")
+    p.add_argument("--json", action="store_true", help="输出 DecisionSnapshot JSON")
+    p.add_argument("--as-of", default=None, help="决策日 YYYY-MM-DD（默认取库内核心行情最新日期）")
+    p.add_argument("--current-equity", type=float, default=None, help="当前核心权益仓位 0–1（用于再入场/滞回约束）")
+    p.add_argument("--policy", default=None, help="决策参数 JSON 路径（默认仓库根 decision_policy.json）")
+    p.add_argument(
+        "--portfolio-nav",
+        default=None,
+        help="flow-adjusted 组合净值文件（CSV/JSON：date + nav/value），20% 护栏唯一来源",
+    )
+    p.add_argument(
+        "--opening-cash",
+        type=float,
+        default=None,
+        help="期初现金（交易流水之前）；历史 as_of 未提供时阻断买入，仅允许风险递减卖出",
+    )
+    p.set_defaults(func=cmd_decide)
 
     p = sub.add_parser("backtest", help="运行主回测")
     p.set_defaults(func=cmd_backtest)
