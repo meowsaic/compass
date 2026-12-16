@@ -342,10 +342,26 @@ def run_backtest(config: dict, panels: Panels) -> dict[str, Any]:
         cache=cache, wcache=wcache, tag="annual", cost_rate=cost_rate,
         fee_overrides=fees,
     )
-    lag_ret, _, _ = run_weights(
-        config, panels, start=start, fee=True, cache={}, wcache={}, tag="signal-lag-1m",
-        cost_rate=cost_rate, fee_overrides=fees, signal_lag_months=1,
-    )
+    sensitivity_notes: list[str] = []
+    excluded_sensitivities: list[dict[str, str]] = []
+    lag_ret: pd.Series | None = None
+    try:
+        lag_ret, _, _ = run_weights(
+            config, panels, start=start, fee=True, cache={}, wcache={}, tag="signal-lag-1m",
+            cost_rate=cost_rate, fee_overrides=fees, signal_lag_months=1,
+        )
+    except ValueError as exc:
+        # 只放过“信号滞后落入中证 PE 断档导致输入过期”这一种情况；
+        # 收益缺失、利率过期等其他错误必须继续抛出。
+        text = str(exc)
+        if not ("沪深300 PE最新值为" in text and "拒绝用停滞输入" in text):
+            raise
+        lag_note = (
+            "signal_lag_1m 信号滞后落入 PE 断档、输入过期，未回填"
+            f"（{text[:160]}）"
+        )
+        sensitivity_notes.append(lag_note)
+        excluded_sensitivities.append({"name": "signal_lag_1m", "reason": lag_note})
     adjusted_ret = panels.ret.copy()
     if "cs:000300" in adjusted_ret:
         adjusted_ret["cs:000300"] = adjusted_ret["cs:000300"] + 0.0052 / 12
@@ -438,7 +454,7 @@ def run_backtest(config: dict, panels: Panels) -> dict[str, Any]:
         "returns": returns,
         "weights": {"static_weights": weights},
         "turnover": {"static_weights": turnover},
-        "signal_lag": {"1m": lag_ret},
+        "signal_lag": {"1m": lag_ret} if lag_ret is not None else {},
         "proxy_adjusted": proxy_ret,
         "contribution": contribution,
         "freq": freq,
@@ -457,6 +473,8 @@ def run_backtest(config: dict, panels: Panels) -> dict[str, Any]:
         "years": years,
         "benchmark_notes": benchmark_notes,
         "excluded_benchmarks": excluded_benchmarks,
+        "sensitivity_notes": sensitivity_notes,
+        "excluded_sensitivities": excluded_sensitivities,
     }
 
 def build_backtest_payload(store, config_obj, *, policy: dict | None = None) -> BacktestRun:
@@ -568,6 +586,8 @@ def build_backtest_payload(store, config_obj, *, policy: dict | None = None) -> 
         "data_as_of": str(panels.all_dates.max().date()),
         "benchmark_notes": result.get("benchmark_notes", []),
         "excluded_benchmarks": result.get("excluded_benchmarks", []),
+        "sensitivity_notes": result.get("sensitivity_notes", []),
+        "excluded_sensitivities": result.get("excluded_sensitivities", []),
         "params": {
             "config_start": start,
             "effective_start": str(df.index.min().date()),

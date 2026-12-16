@@ -116,6 +116,63 @@ def test_erp_inputs_at_sees_cs_pe_gap_and_rejects_stale_input():
         assert_input_fresh("沪深300 PE", pe_date, t, MAX_PE_INPUT_STALE_DAYS)
 
 
+def test_blend_pe_erp_handles_empty_legulegu_without_columns():
+    days = pd.bdate_range("2011-06-01", "2011-08-31")
+    cs = pd.DataFrame({"date": days, "close": 3000.0, "pe": None})
+    cs.loc[cs["date"] >= "2011-07-01", "pe"] = 15.0
+    out = blend_pe_erp(cs, pd.DataFrame()).set_index("date")
+    assert pd.isna(out.loc["2011-06-30", "pe_erp"])
+    after = out.loc["2011-07-01":, "pe_erp"]
+    assert after.notna().all() and (after == 15.0).all()
+
+
+def test_build_panels_blends_pe_erp_before_pe_patch_and_keeps_column(store):
+    from compass.engine.panels import build_panels
+
+    cs_days = pd.bdate_range("2011-01-03", "2011-09-30")
+    cs = pd.DataFrame({"date": cs_days, "close": 3000.0, "pe": None})
+    cs.loc[(cs["date"] >= "2011-07-01") & (cs["date"] <= "2011-08-05"), "pe"] = 15.0
+    store.market.upsert_series("cs_index_long", "000300", cs, ["close", "pe"], name="沪深300")
+
+    lg_dates = pd.date_range("2011-01-31", "2011-06-30", freq="ME")
+    store.market.upsert_series(
+        "legulegu_pe", "000300",
+        pd.DataFrame({"date": lg_dates, "static_pe": 12.0}), ["static_pe"], name="乐咕",
+    )
+    months = pd.date_range("2011-01-31", "2011-09-30", freq="ME")
+    store.market.upsert_series(
+        "sw_monthly", "801050",
+        pd.DataFrame({
+            "date": months, "code": "801050", "close": 100.0,
+            "pe": 10.0, "pb": 1.0, "dy": 2.0,
+        }),
+        ["close", "pe", "pb", "dy"],
+    )
+    tr_days = pd.date_range("2008-01-01", "2011-09-30", freq="D")
+    store.market.upsert_series(
+        "treasury_long", "",
+        pd.DataFrame({"date": tr_days, "cn10y": 3.5, "cn2y": 2.0}), ["cn10y", "cn2y"],
+    )
+    store.market.upsert_series(
+        "spx", "", pd.DataFrame({"date": months, "close": 1500.0}), ["close"],
+    )
+    cfg = {
+        "buckets": [{"id": "gold", "base": 0.0, "min": 0.0, "max": 0.0, "members": []}],
+        "instruments": [],
+    }
+    panels = build_panels(store, cfg)
+    cs300 = panels.cs["000300"].set_index("date")
+    assert "pe_erp" in panels.cs["000300"].columns
+    # 先 blend 再 patch：pe_erp 列保留，开始前乐咕补历史，开始后断档留 NaN
+    assert cs300.loc["2011-06-30", "pe_erp"] == pytest.approx(12.0)
+    assert cs300.loc["2011-08-05", "pe_erp"] == pytest.approx(15.0)
+    assert pd.isna(cs300.loc["2011-09-30", "pe_erp"])
+    # pe 列仍按原口径由乐咕补中证开始前历史（估值分位用）
+    assert cs300.loc["2011-06-30", "pe"] == pytest.approx(12.0)
+    assert cs300.loc["2011-08-05", "pe"] == pytest.approx(15.0)
+    assert pd.isna(cs300.loc["2011-09-30", "pe"])
+
+
 def test_blend_pe_erp_without_any_cs_pe_does_not_fake_daily_pe():
     cs = pd.DataFrame({"date": pd.to_datetime(["2011-06-30", "2011-07-01"]), "close": 3000.0, "pe": None})
     lg = pd.DataFrame({"date": pd.to_datetime(["2011-06-30"]), "static_pe": 12.0})

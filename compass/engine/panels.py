@@ -100,11 +100,17 @@ def blend_pe_erp(cs: pd.DataFrame, lg: pd.DataFrame) -> pd.DataFrame:
     # 由下游明确报错，而不是在这里 KeyError。
     out["pe"] = pd.to_numeric(out["pe"], errors="coerce") if "pe" in out.columns else float("nan")
 
-    m = lg[["date", "static_pe"]].rename(columns={"static_pe": "pe_lg"})
-    m["date"] = pd.to_datetime(m["date"])
-    m["pe_lg"] = pd.to_numeric(m["pe_lg"], errors="coerce")
-    m = m.dropna(subset=["pe_lg"]).sort_values("date")
-    out = pd.merge_asof(out, m, on="date", direction="backward")
+    if lg is None or lg.empty or not {"date", "static_pe"} <= set(lg.columns):
+        out["pe_lg"] = float("nan")
+    else:
+        m = lg[["date", "static_pe"]].rename(columns={"static_pe": "pe_lg"})
+        m["date"] = pd.to_datetime(m["date"])
+        m["pe_lg"] = pd.to_numeric(m["pe_lg"], errors="coerce")
+        m = m.dropna(subset=["pe_lg"]).sort_values("date")
+        if m.empty:
+            out["pe_lg"] = float("nan")
+        else:
+            out = pd.merge_asof(out, m, on="date", direction="backward")
 
     cs_pe = out["pe"].where(out["pe"] > 0)
     lg_pe = out["pe_lg"].where(out["pe_lg"] > 0)
