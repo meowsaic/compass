@@ -41,6 +41,44 @@ def _release_on_or_before(release: pd.Timestamp, today: pd.Timestamp) -> pd.Time
     return min(pd.Timestamp(release).normalize(), today)
 
 
+def _cleanup_incomplete_months(store: Store, dataset: str, current: pd.Timestamp) -> int:
+    """清理当前未完成月及未来月份标签（period >= current_period）。"""
+    current_period = current.to_period("M")
+    stale: list[str] = []
+    for day in store.market.available_dates(dataset):
+        parsed = pd.to_datetime(day, errors="coerce")
+        if pd.isna(parsed):
+            continue
+        if pd.Timestamp(parsed).to_period("M") >= current_period:
+            stale.append(str(day))
+    if not stale:
+        return 0
+    removed = store.market.delete_periods(dataset, stale)
+    log(f"[基金发行] 清理 {dataset} 未完成月/未来月旧标签 {len(stale)} 个（{removed} 行）")
+    return removed
+
+
+def _cleanup_daily_future(store: Store, dataset: str, current: pd.Timestamp) -> int:
+    """清理成立日明细中当天及未来行（成立次日才可用，避免 release_date 不晚于 date）。"""
+    stale = [
+        str(day)
+        for day in store.market.available_dates(dataset)
+        if pd.notna(pd.to_datetime(day, errors="coerce"))
+        and pd.Timestamp(pd.to_datetime(day)).normalize() >= current
+    ]
+    if not stale:
+        return 0
+    removed = store.market.delete_periods(dataset, stale)
+    log(f"[基金发行] 清理 {dataset} 当天/未来成立日行 {len(stale)} 个日期（{removed} 行）")
+    return removed
+
+
+def _cleanup_local_stale(store: Store, current: pd.Timestamp) -> None:
+    """抓取前/失败时也必须清理本地未完成月、未来月与日度未来行。"""
+    _cleanup_incomplete_months(store, DATASET, current)
+    _cleanup_daily_future(store, DAILY_DATASET, current)
+
+
 def parse_fund_issuance(
     raw: pd.DataFrame, *, today: object = None
 ) -> pd.DataFrame:
@@ -60,9 +98,10 @@ def parse_fund_issuance(
     out["date"] = pd.to_datetime(out["date"], errors="coerce")
     out["shares"] = pd.to_numeric(out["shares"], errors="coerce")
     out = out.dropna(subset=["date", "shares"])
-    future = out["date"] > current
+    # 成立次日可用：今天及未来成立记录不能当天入库（否则 release_date 只能等于 date）。
+    future = out["date"] >= current
     if future.any():
-        log(f"[基金发行] 忽略未来成立日期 {int(future.sum())} 条（今天 {current.date()}）")
+        log(f"[基金发行] 忽略今天及未来成立日期 {int(future.sum())} 条（今天 {current.date()}）")
         out = out[~future]
     if out.empty:
         raise RuntimeError("[基金发行] 无有效成立记录")
@@ -114,7 +153,7 @@ def parse_fund_issuance_daily(
     out["date"] = pd.to_datetime(out["date"], errors="coerce")
     out["shares"] = pd.to_numeric(out["shares"], errors="coerce")
     out = out.dropna(subset=["date", "shares"])
-    out = out[out["date"] <= current]
+    out = out[out["date"] < current]
     out = out[_equity_mask(out["fund_type"])]
     if out.empty:
         return pd.DataFrame(columns=["date", "shares_equity", "count_equity", "release_date"])
@@ -146,20 +185,12 @@ def _append_daily_recent(store: Store, raw: pd.DataFrame) -> int:
 def refresh(store: Store) -> int:
     import akshare as ak
 
+    current = _resolve_today()
+    # 即使本轮抓取失败，也先清理本地未完成月/未来月/日度未来行，避免陈旧标签继续掩盖问题。
+    _cleanup_local_stale(store, current)
     try:
         raw = ak.fund_new_found_em()
-        current = _resolve_today()
         out = parse_fund_issuance(raw, today=current)
-        # 未完成月不进入正式月度序列；旧版本写入的未来月末标签也一并清理，
-        # 避免 date > today 继续伪装成已完成的月份并掩盖陈旧。
-        existing_future = [
-            day
-            for day in store.market.available_dates(DATASET)
-            if pd.Timestamp(day).normalize() > current
-        ]
-        if existing_future:
-            removed = store.market.delete_periods(DATASET, existing_future)
-            log(f"[基金发行] 清理未来日期/未完成月旧标签 {len(existing_future)} 个（{removed} 行）")
         partial = out[out["is_partial"]]
         complete = out[~out["is_partial"]]
         if not partial.empty:
@@ -347,7 +378,7 @@ def aggregate_daily_issuance(frame: pd.DataFrame, *, today: object = None) -> pd
     work["date"] = pd.to_datetime(work["date"])
     work["shares"] = pd.to_numeric(work["shares"], errors="coerce")
     work = work.dropna(subset=["date", "shares"])
-    work = work[work["date"] <= current]
+    work = work[work["date"] < current]
     grouped = work.groupby("date").agg(
         shares_equity=("shares", "sum"), count_equity=("shares", "size")
     )

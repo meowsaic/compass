@@ -128,52 +128,31 @@ def blend_pe_erp(cs: pd.DataFrame, lg: pd.DataFrame) -> pd.DataFrame:
     return out[["date", "close", "pe", "pe_erp", "name"]]
 
 
-def _positive_float(value: object) -> float:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return 0.0
-    return number if number > 0 else 0.0
+def gold_commodity_target_weight(
+    config: dict | None = None, policy: dict | None = None
+) -> float:
+    """黄金目标权重（与分配层 allocate_core_weights 共用判断口径）。
 
-
-def gold_commodity_target_weight(config: dict | None, policy: dict | None = None) -> float:
-    """黄金/商品目标权重：配置桶 base/目标权重 + 决策 policy gold_commodity。
-
-    当前默认配置 gold/commodity 均为 0，且黄金/商品 ETF 未启用；只有显式配置
-    正权重时才要求 gold 长历史必须存在。两边取和只用于判断是否 > 0，不参与
-    任何权重计算。
+    只看决策 policy 的 ``core.gold_commodity``：enabled、target_weight 优先于
+    default_weight、max_weight 上限；commodity（豆粕）是独立桶，不算黄金；
+    bucket 内 instrument weight 是桶内比例，不能当组合权重。
     """
-    total = 0.0
-    for bucket in (config or {}).get("buckets", []):
-        bucket_id = str(bucket.get("id") or bucket.get("key") or bucket.get("bucket") or "")
-        if bucket_id not in ("gold", "commodity", "gold_commodity"):
-            continue
-        total += max(
-            (_positive_float(bucket.get(key)) for key in ("base", "target_weight", "weight")),
-            default=0.0,
-        )
-    for instrument in (config or {}).get("instruments", []):
-        if (
-            str(instrument.get("bucket") or "") in ("gold", "commodity", "gold_commodity")
-            and instrument.get("active", True)
-        ):
-            total += _positive_float(instrument.get("weight"))
+    from compass.domain.decision.allocation import (
+        gold_commodity_target_weight as policy_gold_weight,
+    )
+
+    if policy is None and isinstance(config, dict) and "buckets" not in config and (
+        "core" in config or "core_equity" in config
+    ):
+        policy, config = config, None
     if policy is None:
         try:
             from compass.domain.decision.policy import load_decision_policy
 
             policy = load_decision_policy()
-        except Exception:  # noqa: BLE001 - policy 不可用时按配置判断
+        except Exception:  # noqa: BLE001 - policy 不可用时视为未配置黄金
             policy = {}
-    gold_commodity = ((policy or {}).get("core") or {}).get("gold_commodity") or {}
-    total += max(
-        (
-            _positive_float(gold_commodity.get("target_weight")),
-            _positive_float(gold_commodity.get("default_weight")),
-        ),
-        default=0.0,
-    )
-    return total
+    return policy_gold_weight(policy)
 
 
 def build_panels(
@@ -181,8 +160,9 @@ def build_panels(
     config: dict | None = None,
     sw_monthly: pd.DataFrame | None = None,
     patch_pe: bool = True,
+    policy: dict | None = None,
 ) -> Panels:
-    """构建回测面板；sw_monthly 可显式传入（测试/研究）。"""
+    """构建回测面板；sw_monthly 可显式传入（测试/研究），policy 可传入决策 policy。"""
     warnings: list[str] = []
     sw = sw_monthly if sw_monthly is not None else sw_frame(store)
     if sw is None or sw.empty:
@@ -244,7 +224,7 @@ def build_panels(
         or pd.to_numeric(gold["close"], errors="coerce").dropna().empty
     )
     if gold_missing:
-        gold_weight = gold_commodity_target_weight(config)
+        gold_weight = gold_commodity_target_weight(config, policy)
         if gold_weight > 0:
             raise ValueError(
                 "gold 缺失，禁止回测/建议：黄金/商品目标权重 > 0，"

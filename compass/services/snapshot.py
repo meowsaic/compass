@@ -24,11 +24,20 @@ FLOW_RANGES = ("1y", "3y", "5y", "all")
 FLOW_GRANULARITIES = ("day", "week", "month")
 QUALITY_KEYS = (
     "checked_at",
+    "analysis_ready",
     "decision_ready",
+    "blockers",
+    "warnings",
+    "decision_issues",
     "status",
+    "analysis_status",
+    "decision_status",
     "issue_count",
     "blocking_issue_count",
+    "decision_blocker_count",
+    "decision_warning_count",
     "issues",
+    "readiness_note",
 )
 TRANSACTION_KEYS = (
     "id",
@@ -138,7 +147,7 @@ def export_snapshot(
         "analysis": analysis,
         "portfolio": queries.portfolio_view(analysis),
         "freshness": queries.freshness(),
-        "quality": {k: quality[k] for k in QUALITY_KEYS},
+        "quality": {k: quality.get(k) for k in QUALITY_KEYS},
         "config_hash": fingerprint,
         # 静态快照没有后台任务，保持与实时 API 相同的字段形状。
         "analysis_status": {

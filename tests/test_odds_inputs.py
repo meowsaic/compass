@@ -126,15 +126,16 @@ def test_fund_issuance_aggregates_by_found_date() -> None:
     assert jan["shares_equity"] == 10.0
     assert jan["count_equity"] == 1
     assert jan["release_date"] == pd.Timestamp("2026-02-01")
+    assert jan["release_date"] > jan["date"]  # 成立次日可用
     assert not bool(jan["is_partial"])
 
 
 def test_fund_issuance_incomplete_month_is_partial_and_not_monthend() -> None:
     raw = pd.DataFrame(
         {
-            "成立日期": ["2026-11-05", "2026-12-05", "2026-12-10"],
-            "募集份额": [10.0, 20.0, 30.0],
-            "基金类型": ["股票型", "股票型", "混合型"],
+            "成立日期": ["2026-11-05", "2026-12-05", "2026-12-10", "2026-12-17"],
+            "募集份额": [10.0, 20.0, 30.0, 40.0],
+            "基金类型": ["股票型", "股票型", "混合型", "股票型"],
         }
     )
     today = "2026-12-17"
@@ -145,20 +146,20 @@ def test_fund_issuance_incomplete_month_is_partial_and_not_monthend() -> None:
     assert nov["release_date"] == nov["date"] + pd.Timedelta(days=1)
 
     partial = out[out["is_partial"]].iloc[0]
-    # 未完成月不打月末标签，且 release_date 不得晚于今天。
-    assert partial["date"] == pd.Timestamp("2026-12-10")
+    # 未完成月不打月末标签，且 release_date 不得晚于今天、并严格晚于 date。
+    assert partial["date"] == pd.Timestamp("2026-12-10")  # 当天成立记录被忽略
     assert partial["date"] != pd.Timestamp("2026-12-31")
     assert partial["release_date"] == pd.Timestamp(today)
     assert partial["release_date"] <= pd.Timestamp(today)
-    assert partial["release_date"] >= partial["date"]
+    assert partial["release_date"] > partial["date"]
 
 
 def test_fund_issuance_release_date_never_after_today() -> None:
     raw = pd.DataFrame(
         {
-            "成立日期": ["2026-12-17", "2026-12-18"],
-            "募集份额": [5.0, 9.0],
-            "基金类型": ["股票型", "股票型"],
+            "成立日期": ["2026-12-16", "2026-12-17", "2026-12-18"],
+            "募集份额": [5.0, 7.0, 9.0],
+            "基金类型": ["股票型", "股票型", "股票型"],
         }
     )
     today = "2026-12-17"
@@ -166,9 +167,28 @@ def test_fund_issuance_release_date_never_after_today() -> None:
     assert len(out) == 1
     row = out.iloc[0]
     assert bool(row["is_partial"])
-    assert row["shares_all"] == 5.0  # 未来成立记录被忽略
+    assert row["shares_all"] == 5.0  # 今天与未来成立记录均未到可用日
+    assert row["date"] == pd.Timestamp("2026-12-16")
+    assert row["release_date"] == pd.Timestamp(today)
+    assert row["release_date"] > row["date"]
     assert row["release_date"] <= pd.Timestamp(today)
-    assert row["date"] <= pd.Timestamp(today)
+
+
+def test_fund_issuance_daily_excludes_today_and_release_after_date() -> None:
+    raw = pd.DataFrame(
+        {
+            "成立日期": ["2026-12-16", "2026-12-17"],
+            "募集份额": [5.0, 7.0],
+            "基金简称": ["基金A", "基金B"],
+            "基金类型": ["股票型", "股票型"],
+        }
+    )
+    daily = fund_issuance.parse_fund_issuance_daily(raw, today="2026-12-17")
+    assert len(daily) == 1
+    row = daily.iloc[0]
+    assert row["date"] == pd.Timestamp("2026-12-16")
+    assert row["release_date"] == pd.Timestamp("2026-12-17")
+    assert row["release_date"] > row["date"]
 
 
 def test_fund_issuance_refresh_excludes_partial_month_and_future_rows(tmp_path, monkeypatch) -> None:
@@ -208,6 +228,74 @@ def test_fund_issuance_refresh_excludes_partial_month_and_future_rows(tmp_path, 
     assert (long["date"] <= today).all()
     assert (long["available_date"] <= today).all()
     assert not (long["date"] > today).any()
+    assert (long["available_date"] > long["date"]).all()
+
+
+def test_fund_issuance_refresh_cleans_current_month_on_month_end(tmp_path, monkeypatch) -> None:
+    import sys
+    import types
+
+    store = _store(tmp_path)
+    current = pd.Timestamp("2026-12-31")
+    monkeypatch.setattr(fund_issuance, "_resolve_today", lambda today=None: current)
+    # 旧版本留下的当月月末标签即使等于今天也必须清理（当前月未完成）。
+    store.market.upsert_series(
+        "fund_issuance", "",
+        pd.DataFrame({"date": ["2026-11-30", "2026-12-31"], "shares_equity": [100.0, 999.0]}),
+        ["shares_equity"],
+    )
+    store.market.upsert_series(
+        "fund_issuance_daily", "",
+        pd.DataFrame({"date": ["2026-12-30", "2026-12-31", "2027-01-05"], "shares_equity": [1.0, 2.0, 3.0]}),
+        ["shares_equity"],
+    )
+    raw = pd.DataFrame(
+        {
+            "成立日期": ["2026-11-05", "2026-11-20", "2026-12-10"],
+            "募集份额": [10.0, 20.0, 5.0],
+            "基金类型": ["股票型", "股票型", "混合型"],
+        }
+    )
+    monkeypatch.setitem(
+        sys.modules, "akshare",
+        types.SimpleNamespace(fund_new_found_em=lambda: raw),
+    )
+    fund_issuance.refresh(store)
+    frame = store.market.load_frame("fund_issuance", "")
+    assert frame.index.max() == pd.Timestamp("2026-11-30")
+    daily = store.market.load_frame("fund_issuance_daily", "")
+    assert list(pd.to_datetime(daily.index).strftime("%Y-%m-%d")) == ["2026-12-30"]
+
+
+def test_fund_issuance_refresh_cleans_local_labels_even_when_fetch_fails(tmp_path, monkeypatch) -> None:
+    import sys
+    import types
+
+    store = _store(tmp_path)
+    current = pd.Timestamp("2026-12-17")
+    monkeypatch.setattr(fund_issuance, "_resolve_today", lambda today=None: current)
+    store.market.upsert_series(
+        "fund_issuance", "",
+        pd.DataFrame({"date": ["2026-11-30", "2026-12-31", "2027-01-31"], "shares_equity": [100.0, 999.0, 999.0]}),
+        ["shares_equity"],
+    )
+    store.market.upsert_series(
+        "fund_issuance_daily", "",
+        pd.DataFrame({"date": ["2026-12-16", "2026-12-17", "2026-12-18"], "shares_equity": [1.0, 2.0, 3.0]}),
+        ["shares_equity"],
+    )
+
+    def boom():
+        raise RuntimeError("network down")
+
+    monkeypatch.setitem(sys.modules, "akshare", types.SimpleNamespace(fund_new_found_em=boom))
+    with pytest.raises(RuntimeError, match="基金发行"):
+        fund_issuance.refresh(store)
+    # 抓取失败仍清掉未完成月/未来月，但保留历史完整月。
+    frame = store.market.load_frame("fund_issuance", "")
+    assert frame.index.max() == pd.Timestamp("2026-11-30")
+    daily = store.market.load_frame("fund_issuance_daily", "")
+    assert list(pd.to_datetime(daily.index).strftime("%Y-%m-%d")) == ["2026-12-16"]
 
 
 # ---------------------------------------------------------------------------

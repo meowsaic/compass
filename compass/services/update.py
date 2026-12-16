@@ -207,11 +207,13 @@ def run_update(
         "decision_ready": quality["decision_ready"],
         "blockers": quality.get("blockers", []),
         "warnings": quality.get("warnings", []),
+        "decision_issues": quality.get("decision_issues", []),
         "status": quality["status"],
         "decision_status": quality.get("decision_status"),
         "issue_count": quality["issue_count"],
         "blocking_issue_count": quality["blocking_issue_count"],
         "decision_blocker_count": quality.get("decision_blocker_count", len(quality.get("blockers", []))),
+        "decision_warning_count": quality.get("decision_warning_count", len(quality.get("warnings", []))),
         "issues": quality["issues"],
     }
     analysis["data_snapshot"] = data_snapshot(store)

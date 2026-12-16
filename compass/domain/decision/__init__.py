@@ -4,6 +4,8 @@ from __future__ import annotations
 from compass.domain.decision.allocation import (
     allocate_core_weights,
     build_core_rebalance,
+    effective_bucket_configured_weight,
+    gold_commodity_target_weight,
     rebalance_window,
 )
 from compass.domain.decision.budget import (
@@ -50,6 +52,8 @@ __all__ = [
     "price_on",
     "allocate_core_weights",
     "build_core_rebalance",
+    "effective_bucket_configured_weight",
+    "gold_commodity_target_weight",
     "rebalance_window",
     "evaluate_guardrail",
     "evaluate_budget",

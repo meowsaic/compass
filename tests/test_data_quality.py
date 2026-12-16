@@ -192,7 +192,9 @@ def test_freshness_status_and_decision_impact_are_explicit(store: Store) -> None
     treasury = next(d for d in quality["datasets"] if d["key"] == "treasury")
     assert treasury["status"] == "error"
     assert treasury["freshness_status"] == "stale"
-    assert treasury["affects_decision_ready"] is True
+    # affects_decision_ready 由新决策门禁计算：treasury 陈旧属于 analysis critical error，
+    # 但决策 ERP 使用 treasury_long，因此不直接标记 treasury 影响 decision_ready。
+    assert treasury["affects_decision_ready"] is False
     # 非阻断的缺失/警告数据不标记为影响 readiness。
     gold = next(d for d in quality["datasets"] if d["key"] == "gold")
     assert gold["affects_decision_ready"] is False
@@ -322,17 +324,46 @@ def test_gold_missing_is_warning_when_weight_zero_and_blocker_when_positive(stor
     assert quality["decision_ready"] is True
     assert not any(b["input"] == "gold" for b in quality["blockers"])
 
-    positive = {
-        "buckets": [
-            {"id": "gold", "base": 0.1, "min": 0.0, "max": 0.1, "members": []},
-        ]
-    }
-    blocked = assess_data_quality(store, positive, now=NOW)
+    from compass.domain.decision.policy import load_decision_policy
+
+    policy = load_decision_policy()
+    policy["core"]["gold_commodity"]["target_weight"] = 0.05
+    blocked = assess_data_quality(store, {"buckets": []}, now=NOW, policy=policy)
     assert any(
         b["input"] == "gold" and b["code"] == "gold_missing" and b["severity"] == "error"
         for b in blocked["blockers"]
     )
     assert blocked["decision_ready"] is False
+    # 旧前端兼容：decision blocker 写入顶层 issues，blocking_issue_count 统计总阻断数。
+    assert blocked["blocking_issue_count"] == 1
+    assert blocked["decision_blocker_count"] == 1
+    assert any(
+        i.get("consumer") == "decision"
+        and i["code"] == "gold_missing"
+        and i["dataset"] == "gold"
+        and i["severity"] == "error"
+        for i in blocked["issues"]
+    )
+    assert blocked["decision_issues"]
+    gold = next(d for d in blocked["datasets"] if d["key"] == "gold")
+    assert gold["affects_decision_ready"] is True
+
+
+def test_decision_issues_are_tagged_with_consumer_and_analysis_ignores_them(store: Store) -> None:
+    _seed_decision_inputs(store)
+    from compass.domain.decision.policy import load_decision_policy
+
+    policy = load_decision_policy()
+    policy["core"]["gold_commodity"]["target_weight"] = 0.05
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW, policy=policy)
+    # 决策阻断进入顶层 issues / blocking_issue_count，但不影响 analysis_ready / run_update。
+    assert quality["decision_ready"] is False
+    assert quality["analysis_ready"] is True
+    assert quality["blocking_issue_count"] == 1
+    decision_issues = [i for i in quality["issues"] if i.get("consumer") == "decision"]
+    assert decision_issues and all(i["consumer"] == "decision" for i in decision_issues)
+    assert quality["decision_issues"] == decision_issues
+    assert all(i.get("consumer") == "dataset" for i in quality["issues"] if i not in decision_issues)
 
 
 def test_analysis_ready_and_decision_ready_are_separated(store: Store, tmp_path) -> None:

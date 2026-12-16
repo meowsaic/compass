@@ -136,7 +136,8 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
                 k: quality.get(k)
                 for k in (
                     "checked_at", "analysis_ready", "decision_ready",
-                    "blockers", "warnings", "status", "decision_status",
+                    "blockers", "warnings", "decision_issues", "status",
+                    "analysis_status", "decision_status",
                     "issue_count", "blocking_issue_count", "decision_blocker_count",
                     "decision_warning_count", "issues", "readiness_note",
                 )

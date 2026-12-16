@@ -212,17 +212,33 @@ def _gold_panel_store(tmp_path):
     return store
 
 
-def test_build_panels_gold_missing_with_zero_weight_returns_nan_and_warning(tmp_path, capsys) -> None:
-    from compass.engine.panels import build_panels
-
-    store = _gold_panel_store(tmp_path)
-    cfg = {
+def _panel_config() -> dict:
+    return {
         "buckets": [
             {"id": "gold", "base": 0.0, "min": 0.0, "max": 0.0, "members": []},
             {"id": "commodity", "base": 0.0, "min": 0.0, "max": 0.0, "members": []},
         ],
-        "instruments": [],
+        "instruments": [
+            {"bucket": "gold", "code": "518880", "weight": 1.0, "active": True},
+            {"bucket": "commodity", "code": "159985", "weight": 1.0, "active": True},
+        ],
     }
+
+
+def _positive_gold_policy(target: float = 0.05, **gold_overrides) -> dict:
+    from compass.domain.decision.policy import load_decision_policy
+
+    policy = load_decision_policy()
+    policy["core"]["gold_commodity"]["target_weight"] = target
+    policy["core"]["gold_commodity"].update(gold_overrides)
+    return policy
+
+
+def test_build_panels_gold_missing_with_zero_weight_returns_nan_and_warning(tmp_path, capsys) -> None:
+    from compass.engine.panels import build_panels
+
+    store = _gold_panel_store(tmp_path)
+    cfg = _panel_config()
     panels = build_panels(store, cfg)
     assert "gold" in panels.ret.columns
     assert panels.ret["gold"].isna().all()
@@ -238,18 +254,144 @@ def test_build_panels_gold_missing_with_zero_weight_returns_nan_and_warning(tmp_
     assert not series.empty and series.notna().all()
 
 
-def test_build_panels_gold_missing_with_positive_weight_raises_clear_error(tmp_path) -> None:
+def test_build_panels_gold_missing_with_positive_policy_raises_clear_error(tmp_path) -> None:
     from compass.engine.panels import build_panels
 
     store = _gold_panel_store(tmp_path)
-    cfg = {
-        "buckets": [
-            {"id": "gold", "base": 0.1, "min": 0.0, "max": 0.1, "members": []},
-        ],
-        "instruments": [],
-    }
     with pytest.raises(ValueError, match="gold 缺失，禁止回测/建议"):
-        build_panels(store, cfg)
+        build_panels(store, _panel_config(), policy=_positive_gold_policy(0.05))
+
+
+def test_gold_weight_matches_allocation_policy_semantics(tmp_path) -> None:
+    from compass.domain.decision.allocation import allocate_core_weights, gold_commodity_target_weight
+    from compass.engine.panels import build_panels
+    from compass.engine.panels import gold_commodity_target_weight as panel_gold_weight
+
+    store = _gold_panel_store(tmp_path)
+    cfg = _panel_config()
+
+    # enabled=false：即使目标权重 > 0 也不算黄金。
+    disabled = _positive_gold_policy(0.05, enabled=False)
+    assert gold_commodity_target_weight(disabled) == 0.0
+    assert panel_gold_weight(cfg, disabled) == 0.0
+    assert allocate_core_weights(0.5, disabled)["buckets"]["gold_commodity"]["target_weight"] == 0.0
+    panels = build_panels(store, cfg, policy=disabled)
+    assert panels.ret["gold"].isna().all()
+
+    # target_weight=0 优先于 default_weight>0。
+    zero_target = _positive_gold_policy(0.0, default_weight=0.05)
+    assert gold_commodity_target_weight(zero_target) == 0.0
+    assert panel_gold_weight(cfg, zero_target) == 0.0
+    assert allocate_core_weights(0.5, zero_target)["buckets"]["gold_commodity"]["target_weight"] == 0.0
+    build_panels(store, cfg, policy=zero_target)
+
+    # default_weight 只在 target_weight 缺省时生效。
+    default_only = _positive_gold_policy(0.05)
+    del default_only["core"]["gold_commodity"]["target_weight"]
+    default_only["core"]["gold_commodity"]["default_weight"] = 0.05
+    assert gold_commodity_target_weight(default_only) == pytest.approx(0.05)
+    assert allocate_core_weights(0.5, default_only)["buckets"]["gold_commodity"]["target_weight"] == pytest.approx(0.05)
+    with pytest.raises(ValueError, match="gold 缺失，禁止回测/建议"):
+        build_panels(store, cfg, policy=default_only)
+
+    # commodity（豆粕）与 active instrument 权重都不能被算成黄金组合权重。
+    commodity_cfg = {
+        **_panel_config(),
+        "buckets": [
+            {"id": "gold", "base": 0.0, "min": 0.0, "max": 0.0, "members": []},
+            {"id": "commodity", "base": 0.10, "min": 0.0, "max": 0.10, "members": []},
+        ],
+    }
+    default_policy = load_decision_policy_default()
+    assert panel_gold_weight(commodity_cfg, default_policy) == 0.0
+    assert gold_commodity_target_weight(default_policy) == 0.0
+    commodity_panels = build_panels(store, commodity_cfg, policy=default_policy)
+    assert commodity_panels.ret["gold"].isna().all()
+
+
+def load_decision_policy_default() -> dict:
+    from compass.domain.decision.policy import load_decision_policy
+
+    return load_decision_policy()
+
+
+def _backtest_panels():
+    dates = pd.date_range("2016-01-31", "2020-12-31", freq="ME")
+    n = len(dates)
+    returns = pd.DataFrame(
+        {
+            "cs:000300": [0.004 + 0.0001 * (i % 5) for i in range(n)],
+            "defensive": [0.001] * n,
+            "gold": [float("nan")] * n,
+        },
+        index=dates,
+    )
+    cs300 = pd.DataFrame({
+        "date": dates, "close": [3000.0 + i for i in range(n)],
+        "pe": [12.0] * n, "pe_erp": [12.0] * n,
+    })
+    treasury = pd.DataFrame({"date": dates, "cn10y": [2.5] * n})
+    sw = pd.DataFrame(columns=["date", "code", "close", "dy"])
+    return Panels(
+        sw=sw,
+        sw_first=pd.Series(dtype="datetime64[ns]"),
+        cs={"000300": cs300},
+        cs_ret={},
+        cs_first={"000300": dates[0]},
+        treasury=treasury,
+        ret=returns,
+        all_dates=dates,
+    )
+
+
+def test_run_backtest_skips_gold_benchmark_when_gold_missing() -> None:
+    from compass.config import load_config
+    from compass.engine.backtest import run_backtest
+
+    cfg = load_config().raw
+    cfg = {**cfg, "engine": {**dict(cfg.get("engine") or {}), "start": "2016-06-30"}}
+    result = run_backtest(cfg, _backtest_panels())
+    assert "60/35/5(黄金可得后)" not in result["returns"].columns
+    assert any("黄金基准因 gold 缺失未纳入" in note for note in result["benchmark_notes"])
+    assert result["excluded_benchmarks"][0]["reason"] == "黄金基准因 gold 缺失未纳入"
+
+
+def test_build_backtest_payload_and_report_record_gold_benchmark_exclusion(tmp_path, monkeypatch) -> None:
+    from dataclasses import replace
+
+    from compass.config import load_config
+    from compass.engine import backtest as backtest_module
+    from compass.engine import weekly as weekly_module
+    from compass.engine.backtest import build_backtest_payload, run_backtest
+    from compass.render import backtest_report
+
+    panels = _backtest_panels()
+    sw_row = pd.DataFrame({
+        "date": [panels.all_dates[-1]], "code": ["801050"], "close": [100.0],
+        "pe": [10.0], "pb": [1.0], "dy": [2.0],
+    })
+    panels_payload = replace(
+        panels, sw=sw_row, sw_first=pd.Series({"801050": panels.all_dates[-1]}),
+    )
+    store = __import__("compass.storage.repositories", fromlist=["Store"]).Store(tmp_path / "bt.db")
+    store.init()
+    monkeypatch.setattr(backtest_module, "build_panels", lambda *a, **k: panels_payload)
+    monkeypatch.setattr(weekly_module, "build_weekly_curve", lambda *a, **k: {})
+    cfg = load_config()
+    cfg.raw["engine"] = {**dict(cfg.raw.get("engine") or {}), "start": "2016-06-30"}
+    result = run_backtest(cfg.raw, panels)
+    monkeypatch.setattr(backtest_module, "run_backtest", lambda config, panels: result)
+    run = build_backtest_payload(store, cfg)
+    assert "60/35/5(黄金可得后)" not in run.result["returns"].columns
+    assert any("黄金基准因 gold 缺失未纳入" in note for note in run.payload["benchmark_notes"])
+    assert "黄金基准因 gold 缺失未纳入" in run.payload["params"]["benchmark"]
+    assert run.payload["excluded_benchmarks"][0]["name"] == "60/35/5(黄金可得后)"
+
+    target = tmp_path / "report.html"
+    monkeypatch.setattr(backtest_report, "OUTPUT_HTML", target)
+    out = backtest_report.generate_report(run.result, run.stats)
+    assert out.exists()
+    assert "黄金基准因 gold 缺失未纳入" in out.read_text(encoding="utf-8")
 
 
 @pytest.mark.integration

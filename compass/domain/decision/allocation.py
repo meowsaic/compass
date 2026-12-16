@@ -30,6 +30,37 @@ def _core_bounds(policy: dict[str, Any]) -> tuple[float, float]:
     return float(core.get("min", 0.0)), float(core.get("max", 0.8))
 
 
+def _bucket_configured_weight(bucket_cfg: dict[str, Any]) -> float:
+    """target_weight 优先（显式 0 即禁用），缺省才回退 default_weight。"""
+    if "target_weight" in bucket_cfg and bucket_cfg.get("target_weight") is not None:
+        return float(bucket_cfg.get("target_weight"))
+    return float(bucket_cfg.get("default_weight", 0.0))
+
+
+def _bucket_cap(bucket_cfg: dict[str, Any], cap_default: float) -> float:
+    return min(float(cap_default), float(bucket_cfg.get("max_weight", cap_default)))
+
+
+def effective_bucket_configured_weight(bucket_cfg: dict[str, Any], cap_default: float) -> float:
+    """策略里某可选桶可配置的正权重：受 enabled 与 max_weight 约束。"""
+    if not bool(bucket_cfg.get("enabled", True)):
+        return 0.0
+    configured = _bucket_configured_weight(bucket_cfg)
+    cap = _bucket_cap(bucket_cfg, cap_default)
+    return min(max(0.0, configured), max(0.0, cap))
+
+
+def gold_commodity_target_weight(policy: dict[str, Any] | None) -> float:
+    """决策 policy 中黄金商品（gold_commodity）桶的有效配置权重。
+
+    与 ``allocate_core_weights`` 共用 enabled / target_weight-default_weight 优先级 /
+    max_weight 上限口径；不包含独立的商品（豆粕）桶，也不把 bucket 内 ETF weight
+    当成组合权重。返回 0 表示该策略不会配置黄金。
+    """
+    gold_cfg = ((policy or {}).get("core") or {}).get("gold_commodity") or {}
+    return effective_bucket_configured_weight(gold_cfg, 0.10)
+
+
 def _within_weights(etfs: list[dict[str, Any]], rule: str) -> list[float]:
     if not etfs:
         return []
@@ -68,16 +99,16 @@ def allocate_core_weights(
     gold_cfg = bucket_cfg("gold_commodity")
 
     ov_enabled = bool(ov_cfg.get("enabled", True))
-    ov_configured = float(ov_cfg.get("target_weight", ov_cfg.get("default_weight", 0.0)))
-    ov_cap = min(0.15, float(ov_cfg.get("max_weight", 0.15)))
+    ov_configured = _bucket_configured_weight(ov_cfg)
+    ov_cap = _bucket_cap(ov_cfg, 0.15)
     ov_weight = min(max(0.0, ov_configured), ov_cap, target) if ov_enabled else 0.0
 
     a_enabled = bool(a_cfg.get("enabled", True))
     a_weight = max(0.0, target - ov_weight) if a_enabled else 0.0
 
     gold_enabled = bool(gold_cfg.get("enabled", True))
-    gold_configured = float(gold_cfg.get("target_weight", gold_cfg.get("default_weight", 0.0)))
-    gold_cap = min(0.10, float(gold_cfg.get("max_weight", 0.10)))
+    gold_configured = _bucket_configured_weight(gold_cfg)
+    gold_cap = _bucket_cap(gold_cfg, 0.10)
     non_equity_room = max(0.0, 1.0 - a_weight - ov_weight)
     gold_weight = min(max(0.0, gold_configured), gold_cap, non_equity_room) if gold_enabled else 0.0
     defensive_weight = max(0.0, 1.0 - a_weight - ov_weight - gold_weight)

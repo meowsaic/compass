@@ -234,6 +234,7 @@ def _assess_decision_inputs(
         date: Any,
         message: str,
     ) -> None:
+        date_text = None if date is None else str(date)[:10]
         item = {
             "code": code,
             "severity": severity,
@@ -241,7 +242,9 @@ def _assess_decision_inputs(
             "dataset": dataset,
             "ref": ref,
             "field": field,
-            "date": None if date is None else str(date)[:10],
+            "date": date_text,
+            # 兼容旧前端问题表（读取 last_date）。
+            "last_date": date_text,
             "message": message,
         }
         (blockers if severity == "error" else warnings).append(item)
@@ -833,30 +836,46 @@ def assess_data_quality(
     category_rank = {name: idx for idx, name in enumerate(CATEGORY_ORDER)}
     items.sort(key=lambda d: (category_rank.get(str(d.get("category") or "其他"), len(CATEGORY_ORDER)), str(d.get("key"))))
 
-    blocking = [i for i in issue_rows if i["severity"] == "error"]
-    analysis_ready = not blocking
+    dataset_issues = [
+        {**issue, "consumer": issue.get("consumer", "dataset")} for issue in issue_rows
+    ]
+    dataset_blocking = [i for i in dataset_issues if i["severity"] == "error"]
+    # analysis_ready 只用非 decision issues 计算，run_update 不受决策门禁影响。
+    analysis_ready = not dataset_blocking
     decision = _assess_decision_inputs(store, cfg, policy_obj, current)
+    blockers = [{**item, "consumer": "decision"} for item in decision["blockers"]]
+    warnings = [{**item, "consumer": "decision"} for item in decision["warnings"]]
+    decision_issues = blockers + warnings
+    # 兼容旧前端：决策阻断/警告同样进入顶层 issues 与 blocking_issue_count。
+    all_issues = dataset_issues + decision_issues
+    blocking = [i for i in all_issues if i["severity"] == "error"]
+    blocker_datasets = {str(i.get("dataset") or "") for i in blockers}
+    for item in items:
+        item["affects_decision_ready"] = bool(item.get("key") in blocker_datasets)
     return {
         "checked_at": current.isoformat(timespec="seconds"),
         "analysis_ready": analysis_ready,
         "decision_ready": decision["decision_ready"],
-        # blockers/warnings 属于新决策输入门禁；issues 仍保留分析层全量数据集问题。
-        "blockers": decision["blockers"],
-        "warnings": decision["warnings"],
+        "blockers": blockers,
+        "warnings": warnings,
+        "decision_issues": decision_issues,
         "readiness_note": {
-            "analysis_ready": "旧 analysis 门禁（critical 数据集无 error），run_update 用它阻断分析",
+            "analysis_ready": "旧 analysis 门禁（非 decision 数据集无 error），run_update 用它阻断分析",
             "decision_ready": "新决策输入门禁（赔率/ERP/趋势/风险状态/价格净值/gold），不阻断 analysis 重算",
+            "consumer": "issue.consumer=dataset/decision 用于区分两套门禁",
         },
-        "status": "error" if blocking else ("warning" if issue_rows else "ok"),
-        "analysis_status": "error" if blocking else ("warning" if issue_rows else "ok"),
+        "status": "error" if blocking else ("warning" if all_issues else "ok"),
+        "analysis_status": (
+            "error" if dataset_blocking else ("warning" if dataset_issues else "ok")
+        ),
         "decision_status": (
-            "error" if decision["blockers"] else ("warning" if decision["warnings"] else "ok")
+            "error" if blockers else ("warning" if warnings else "ok")
         ),
         "blocking_issue_count": len(blocking),
-        "decision_blocker_count": len(decision["blockers"]),
-        "decision_warning_count": len(decision["warnings"]),
-        "issue_count": len(issue_rows),
-        "issues": issue_rows,
+        "decision_blocker_count": len(blockers),
+        "decision_warning_count": len(warnings),
+        "issue_count": len(all_issues),
+        "issues": all_issues,
         "datasets": items,
         "definitions": DATASETS,
     }
