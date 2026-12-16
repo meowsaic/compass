@@ -638,6 +638,79 @@ def test_decision_endpoint_returns_full_snapshot_and_caches(store, tmp_path, mon
         assert calls["n"] == 2
 
 
+def test_decision_endpoint_rejects_unparseable_as_of(client) -> None:
+    response = client.get("/api/decision?as_of=bad-date")
+    assert response.status_code == 400
+    body = response.json()
+    assert body["error"]["code"] == "invalid_input"
+    assert "as_of" in body["error"]["message"]
+
+
+def test_cached_decision_snapshot_resolves_default_config(store, monkeypatch) -> None:
+    import json
+    from types import SimpleNamespace
+
+    import compass.config as config_module
+    import compass.services.decision as decision_service
+    from compass.paths import CONFIG
+
+    _seed_quality_inputs(store)
+    raw_gold_on = json.loads(CONFIG.read_text(encoding="utf-8"))
+    for bucket in raw_gold_on.get("buckets") or []:
+        if bucket.get("id") == "gold":
+            bucket["base"] = 0.05
+    raw_gold_off = json.loads(CONFIG.read_text(encoding="utf-8"))
+    current = {"raw": raw_gold_on}
+
+    def fake_load_config(*args, **kwargs):
+        return SimpleNamespace(raw=current["raw"])
+
+    monkeypatch.setattr(config_module, "load_config", fake_load_config)
+
+    with_gold = decision_service.cached_decision_snapshot(store, config=None)
+    assert with_gold["config_loaded"] is True
+    # 质量评估必须使用解析后的正式 config：config 黄金桶 > 0 而 gold 缺失 → 阻断 analysis
+    assert with_gold["data_quality"]["analysis_ready"] is False
+    assert any(
+        item.get("code") == "gold_missing_config"
+        for item in with_gold["data_quality"]["blocking_issues"]
+    )
+    assert with_gold["config_conflicts"]
+    # 配置指纹参与缓存键：切换到黄金权重为 0 的 config 后不能命中旧缓存。
+    current["raw"] = raw_gold_off
+    without_gold = decision_service.cached_decision_snapshot(store, config=None)
+    assert without_gold["data_quality"]["analysis_ready"] is True
+    assert not any(
+        item.get("code") == "gold_missing_config"
+        for item in without_gold["data_quality"]["blocking_issues"]
+    )
+
+
+def test_export_snapshot_relative_paths_do_not_false_positive_privacy_check(
+    store, tmp_path, monkeypatch
+) -> None:
+    import json
+
+    from compass.config import save_config
+    from compass.paths import CONFIG
+    from compass.services.snapshot import export_snapshot
+    from compass.storage.db import backup
+
+    _seed_quality_inputs(store)
+    raw = json.loads(CONFIG.read_text(encoding="utf-8"))
+    save_config(raw, tmp_path / "config.json")
+    (tmp_path / "data").mkdir()
+    backup(store.path, tmp_path / "data" / "compass.db")
+    monkeypatch.chdir(tmp_path)
+    output = tmp_path / "snapshot"
+    result = export_snapshot(output, db_path="data/compass.db", config_path="config.json")
+    assert result["file_count"] > 0
+    decision_file = output / "decision.json"
+    assert decision_file.exists()
+    decision_payload = json.loads(decision_file.read_text(encoding="utf-8"))
+    assert decision_payload["schema"] == "decision_snapshot.v1"
+
+
 def test_decision_endpoint_maps_policy_error_to_400(client, monkeypatch) -> None:
     import compass.services.decision as decision_service
     from compass.domain.decision.policy import PolicyError

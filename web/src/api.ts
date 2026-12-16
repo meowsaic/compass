@@ -258,3 +258,5 @@ export const signed = (value: unknown, digits = 1) => {
   return `${n > 0 ? '+' : ''}${n.toFixed(digits)}`
 }
 export const shortDate = (value: unknown) => value ? String(value).slice(0, 10) : '—'
+export const readinessText = (value: unknown) => value === true ? '可用' : value === false ? '阻断' : '未知（旧快照未提供）'
+export const readinessTone = (value: unknown): 'good' | 'bad' | 'neutral' => value === true ? 'good' : value === false ? 'bad' : 'neutral'

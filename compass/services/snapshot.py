@@ -84,8 +84,8 @@ def _normalize(value: Any) -> Any:
 
 
 class _Sanitizer:
-    def __init__(self) -> None:
-        roots = (Path.cwd(), Path.home(), DB.parent, CONFIG.parent)
+    def __init__(self, extra_roots: tuple[Path, ...] = ()) -> None:
+        roots = (Path.cwd(), Path.home(), DB.parent, CONFIG.parent, *extra_roots)
         replacements: set[str] = set()
         for root in roots:
             text = str(root.resolve())
@@ -128,17 +128,23 @@ def export_snapshot(
     config_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """导出全部只读页面所需 JSON，返回不含个人明细的文件统计。"""
-    database = Path(db_path or DB)
+    # 先解析为绝对路径：相对路径（如 data/compass.db）的 parent 只是 "data"，
+    # 直接作为隐私检查 forbidden 子串会把快照里的正常词误判为本机路径。
+    database = Path(db_path or DB).resolve()
     if not database.exists():
         raise FileNotFoundError(f"数据库不存在：{database}")
+    config_file = Path(config_path).resolve() if config_path else None
 
     # 视图缓存默认会写入 data/cache；快照导出不需要更新任何缓存文件。
     frame_cache._dump = lambda *args, **kwargs: None  # type: ignore[method-assign]
 
     store = Store(database, readonly=True)
-    config = load_config(Path(config_path) if config_path else None)
+    config = load_config(config_file)
     queries = Queries(store, config)
-    sanitize = _Sanitizer().clean
+    sanitizer_roots = [database.parent]
+    if config_file is not None:
+        sanitizer_roots.append(config_file.parent)
+    sanitize = _Sanitizer(tuple(sanitizer_roots)).clean
     fingerprint = policy_fingerprint(config.raw)
 
     analysis = queries.analysis()
@@ -246,7 +252,9 @@ def export_snapshot(
         manifest.append({"file": target.name, "bytes": target.stat().st_size})
 
     # 在构建前再次检查落盘文本，避免本机路径因字符串形式变化而泄露。
-    forbidden = [str(Path.cwd()), str(Path.home()), str(database.parent)]
+    forbidden = [str(Path.cwd().resolve()), str(Path.home().resolve()), str(database.parent)]
+    if config_file is not None:
+        forbidden.append(str(config_file.parent))
     for item in manifest:
         path = output / item["file"]
         text = path.read_text(encoding="utf-8")

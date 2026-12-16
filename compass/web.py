@@ -206,6 +206,23 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
     def decision(as_of: str | None = None):
         # 只读计算完整决策快照；策略仅使用服务端默认 decision_policy.json，
         # 不接受请求方传入任意 policy 路径。
+        if as_of is not None:
+            import pandas as pd
+
+            try:
+                parsed = pd.Timestamp(as_of)
+            except Exception:  # noqa: BLE001 - 非法日期统一映射为 400 invalid_input
+                parsed = None
+            if parsed is None or pd.isna(parsed):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": {
+                            "code": "invalid_input",
+                            "message": f"as_of 不是可解析日期：{as_of}",
+                        }
+                    },
+                )
         from compass.services.decision import cached_decision_snapshot
 
         return cached_decision_snapshot(

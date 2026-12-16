@@ -1504,12 +1504,24 @@ def cached_decision_snapshot(
         )
     except Exception:  # noqa: BLE001 - 非法日期留给 build_decision_snapshot 抛出原错误
         as_of_key = str(as_of)
+    # 与 build_decision_snapshot 使用同一方式解析正式 config，确保质量评估、
+    # 冲突检测与缓存指纹都基于同一份实际配置，而不是空配置。
+    resolved_config = config
+    config_load_error: str | None = None
+    if resolved_config is None:
+        try:
+            from compass.config import load_config
+
+            resolved_config = load_config().raw
+        except Exception as exc:  # noqa: BLE001 - 配置不可用时按空配置降级并 fail-closed
+            resolved_config = {}
+            config_load_error = str(exc)
     config_key = ""
-    if isinstance(config, dict) and config:
+    if isinstance(resolved_config, dict) and resolved_config:
         try:
             from compass.config import policy_fingerprint
 
-            config_key = policy_fingerprint(config)
+            config_key = policy_fingerprint(resolved_config)
         except Exception:  # noqa: BLE001 - 配置指纹仅用于缓存失效
             config_key = ""
 
@@ -1517,7 +1529,7 @@ def cached_decision_snapshot(
         from compass.services import data_quality as data_quality_module
 
         try:
-            quality = data_quality_module.assess_data_quality(store, config or {})
+            quality = data_quality_module.assess_data_quality(store, resolved_config or {})
         except Exception as exc:  # noqa: BLE001 - 质量检查失败按阻断处理
             quality = {
                 "analysis_ready": False,
@@ -1534,12 +1546,16 @@ def cached_decision_snapshot(
                     }
                 ],
             }
+        extra_kwargs: dict[str, Any] = {}
+        if config_load_error:
+            extra_kwargs["config_load_error"] = config_load_error
         return build_decision_snapshot(
             store,
             as_of=as_of,
-            config=config,
+            config=resolved_config,
             policy=policy_obj,
             data_quality=quality,
+            **extra_kwargs,
         )
 
     return frame_cache.cached_frame(
