@@ -1,16 +1,20 @@
-"""组合/核心权益 sleeve 的 flow-adjusted 净值与峰值回撤。
+"""组合/完整账户的 flow-adjusted 净值与峰值回撤。
 
-护栏只使用组合自身回撤，不使用市场指数回撤替代：
-- 外部可直接提供 flow-adjusted 净值序列（date, nav/value）；
-- 也可从交易记录 + 价格序列重建核心权益 sleeve 的 flow-adjusted 净值：
-  t 日收益 = (t 日市值 - t 日净流入) / t-1 日市值 - 1，再累乘成净值；
-  买入/卖出只作为资金流，不计入收益，避免加仓被误判为创新高。
+护栏只使用组合自身回撤，不使用市场指数回撤替代，也不把单一 broad sleeve 当组合：
+- 首选显式 `portfolio_nav`（已是 flow-adjusted 净值）；
+- 或仅当能重建完整账户（现金 + 防御/海外/黄金等全部持仓）且所有持仓都有足够新、
+  point-in-time 的价格历史时，才从交易与现金重建；
+- ETF 买卖是账户内部资产转换，不是外部资金流；只有外部出入金才计 flow（当前无外部
+  流水表，重建时 flow=0）；
+- 做不到就返回 unavailable / drawdown=null，不使用最后成交价/成本价续平，也不伪造 0 回撤。
 """
 from __future__ import annotations
 
 from typing import Any
 
 import pandas as pd
+
+EPS = 1e-9
 
 
 def _to_series(frame: Any, value_columns: tuple[str, ...] = ("nav", "value", "close")) -> pd.Series:
@@ -21,7 +25,8 @@ def _to_series(frame: Any, value_columns: tuple[str, ...] = ("nav", "value", "cl
         series = pd.to_numeric(frame, errors="coerce")
         index = pd.to_datetime(series.index, errors="coerce")
         out = pd.Series(series.to_numpy(dtype=float), index=pd.DatetimeIndex(index))
-        return out[~out.index.isna()].sort_index()
+        out = out[~out.index.isna()].sort_index()
+        return out[~out.index.duplicated(keep="last")]
     if isinstance(frame, pd.DataFrame):
         work = frame.copy()
         if "date" in work.columns:
@@ -103,78 +108,53 @@ def flow_adjusted_drawdown(
     }
 
 
-def _price_map(
-    price_history: Any,
-    transactions: list[dict[str, Any]],
-    quotes: Any,
-    as_of: pd.Timestamp,
-) -> dict[str, pd.Series]:
-    """合并价格来源：price_history > quote > 交易价（同一天覆盖）。"""
-    raw: dict[str, dict[pd.Timestamp, float]] = {}
-
-    def put(code: str, date: Any, value: Any) -> None:
-        ts = pd.to_datetime(date, errors="coerce")
-        num = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
-        if pd.isna(ts) or pd.isna(num) or float(num) <= 0:
-            return
-        ts = pd.Timestamp(ts).normalize()
-        if ts > as_of:
-            return
-        raw.setdefault(str(code), {})[ts] = float(num)
-
-    for tx in transactions:
-        put(str(tx["code"]), tx["date"], tx["price"])
-
-    quote_items = quotes.items() if isinstance(quotes, dict) else []
-    for _key, quote in quote_items:
-        if not isinstance(quote, dict):
-            continue
-        code = str(quote.get("code") or "")
-        if not code:
-            continue
-        when = quote.get("updated_at") or quote.get("time") or quote.get("date")
-        if when:
-            put(code, when, quote.get("price"))
-
-    if isinstance(price_history, dict):
-        for code, frame in price_history.items():
-            series = _to_series(frame, ("close", "price", "value", "nav"))
-            for ts, value in series.items():
-                put(str(code), ts, value)
-    return {
-        code: pd.Series(points, dtype=float).sort_index()
-        for code, points in raw.items()
-        if points
-    }
-
-
-def _qt_value(series: pd.Series | None, when: pd.Timestamp) -> float | None:
+def price_on(series: pd.Series | None, day: pd.Timestamp, max_age_days: int) -> tuple[float | None, str | None, int | None]:
+    """取 day 及之前、且年龄不超过上限的最后价格；不无限续平。"""
     if series is None or series.empty:
-        return None
-    sub = series[series.index <= when]
+        return None, None, None
+    sub = series[series.index <= day]
     if sub.empty:
-        return None
-    return float(sub.iloc[-1])
+        return None, None, None
+    when = pd.Timestamp(sub.index[-1]).normalize()
+    age = int((pd.Timestamp(day).normalize() - when).days)
+    if max_age_days is not None and age > int(max_age_days):
+        return None, str(when.date()), age
+    value = float(sub.iloc[-1])
+    if value <= 0:
+        return None, str(when.date()), age
+    return value, str(when.date()), age
 
 
-def sleeve_nav_from_transactions(
+def normalize_price_history(price_history: Any) -> dict[str, pd.Series]:
+    """规范化价格历史字典：{code: date -> positive price}。"""
+    out: dict[str, pd.Series] = {}
+    if not isinstance(price_history, dict):
+        return out
+    for code, frame in price_history.items():
+        series = _to_series(frame, ("nav", "close", "price", "value"))
+        series = series[series > 0]
+        if not series.empty:
+            out[str(code)] = series.sort_index()
+    return out
+
+
+def account_nav_from_transactions(
     transactions: list[dict[str, Any]],
     *,
     as_of: pd.Timestamp | str | None = None,
-    sleeve_buckets: list[str] | tuple[str, ...] | None = ("broad",),
-    instrument_buckets: dict[str, str] | None = None,
-    price_history: Any = None,
-    quotes: Any = None,
-) -> pd.DataFrame:
-    """从交易历史重建核心权益 sleeve 的 flow-adjusted 净值序列。"""
-    columns = ["date", "nav", "market_value", "flow"]
-    if not transactions:
-        return pd.DataFrame(columns=columns)
+    cash_at_as_of: float,
+    price_history: Any,
+    max_age_days: int = 5,
+    min_points: int = 2,
+) -> dict[str, Any]:
+    """完整账户重建：现金 + 全部持仓；仅在价格历史完整时返回 NAV 回撤。
+
+    ETF 买卖视为内部资产转换（现金 ↔ 持仓），只有外部出入金计 flow；当前没有外部
+    现金流记录，因此重建序列 flow=0，不把交易当外部 flow。
+    """
     cutoff = pd.Timestamp(as_of).normalize() if as_of is not None else None
-    instrument_buckets = instrument_buckets or {}
-    bucket_filter = set(str(item) for item in sleeve_buckets) if sleeve_buckets is not None else None
     txs: list[dict[str, Any]] = []
-    for item in transactions:
+    for item in transactions or []:
         tx = dict(item)
         date = pd.to_datetime(tx.get("date"), errors="coerce")
         if pd.isna(date):
@@ -182,73 +162,113 @@ def sleeve_nav_from_transactions(
         date = pd.Timestamp(date).normalize()
         if cutoff is not None and date > cutoff:
             continue
-        code = str(tx.get("code") or "")
-        bucket = str(tx.get("bucket") or instrument_buckets.get(code) or "")
-        if bucket_filter is not None and bucket not in bucket_filter:
-            continue
         tx["_date"] = date
-        tx["_code"] = code
         tx["_seq"] = tx.get("seq") if tx.get("seq") is not None else 2**63 - 1
+        tx["_code"] = str(tx.get("code") or "")
         txs.append(tx)
     if not txs:
-        return pd.DataFrame(columns=columns)
+        return {
+            "status": "unavailable",
+            "drawdown": None,
+            "source": "ledger_full_account",
+            "points": 0,
+            "reason": "缺少组合净值与完整账户交易历史，无法重建组合回撤",
+        }
     txs.sort(key=lambda item: (item["_date"], item["_seq"]))
+    prices = normalize_price_history(price_history)
+    codes = sorted({tx["_code"] for tx in txs})
+    missing_codes = [code for code in codes if code not in prices or prices[code].empty]
+    if missing_codes:
+        return {
+            "status": "unavailable",
+            "drawdown": None,
+            "source": "ledger_full_account",
+            "points": 0,
+            "reason": f"完整账户价格历史缺失：{'、'.join(missing_codes)}（不使用成交价/成本价续平）",
+        }
 
-    prices = _price_map(price_history, txs, quotes, cutoff or pd.Timestamp.max.normalize())
-    dates: set[pd.Timestamp] = {tx["_date"] for tx in txs}
+    # 候选估值日：价格历史日 ∪ 交易日 ∪ as_of；必须有完整持仓价格覆盖
+    candidate: set[pd.Timestamp] = set()
     for series in prices.values():
-        dates.update(pd.Timestamp(index).normalize() for index in series.index)
+        candidate.update(pd.Timestamp(index).normalize() for index in series.index)
+    candidate.update(tx["_date"] for tx in txs)
     if cutoff is not None:
-        dates.add(cutoff)
+        candidate.add(cutoff)
     first_date = txs[0]["_date"]
-    valuation_dates = sorted(day for day in dates if day >= first_date and (cutoff is None or day <= cutoff))
+    candidate = sorted(day for day in candidate if day >= first_date and (cutoff is None or day <= cutoff))
 
     shares: dict[str, float] = {}
-    shares_last: dict[str, float] = {}
-    rows: list[dict[str, Any]] = []
     tx_idx = 0
-    nav = 1.0
-    initialized = False
-    prev_mv = 0.0
-    for day in valuation_dates:
-        day_flow = 0.0
+    values: list[tuple[pd.Timestamp, float, float, float]] = []
+    for day in candidate:
         while tx_idx < len(txs) and txs[tx_idx]["_date"] <= day:
             tx = txs[tx_idx]
             tx_idx += 1
             code = tx["_code"]
             qty = float(tx.get("shares") or 0.0)
-            price = float(tx.get("price") or 0.0)
-            fee = float(tx.get("fee") or 0.0)
             if str(tx.get("side")) == "sell":
                 shares[code] = max(0.0, shares.get(code, 0.0) - qty)
-                if tx["_date"] == day:
-                    day_flow -= qty * price - fee
             else:
                 shares[code] = shares.get(code, 0.0) + qty
-                if tx["_date"] == day:
-                    day_flow += qty * price + fee
-            if price > 0:
-                shares_last[code] = price
+        held = [code for code, qty in shares.items() if qty > EPS]
         market_value = 0.0
-        for code, qty in shares.items():
-            if qty <= 1e-12:
-                continue
-            price = _qt_value(prices.get(code), day)
+        complete = True
+        for code in held:
+            price, _price_date, _age = price_on(prices[code], day, max_age_days)
             if price is None:
-                price = shares_last.get(code, 0.0)
-            market_value += qty * price
-        if not initialized:
-            if market_value <= 0 and day_flow == 0:
+                complete = False
+                break
+            market_value += shares[code] * price
+        if not complete:
+            continue
+        # 用 as_of 现金倒推历史现金：ETF 买卖只是内部转换；未记录外部出入金，flow=0
+        future_flows = 0.0
+        for tx in txs:
+            if tx["_date"] <= day:
                 continue
-            nav = 1.0
-            initialized = True
-        elif prev_mv > 0:
-            r = (market_value - day_flow) / prev_mv - 1.0
-            nav = nav * (1.0 + r)
-        rows.append(
-            {"date": day, "nav": nav, "market_value": market_value, "flow": day_flow}
-        )
-        prev_mv = market_value
-    if not rows:
-        return pd.DataFrame(columns=columns)
-    return pd.DataFrame(rows, columns=columns)
+            qty = float(tx.get("shares") or 0.0)
+            price = float(tx.get("price") or 0.0)
+            fee = float(tx.get("fee") or 0.0)
+            flow = (-(qty * price + fee)) if str(tx.get("side")) != "sell" else (qty * price - fee)
+            future_flows += flow
+        cash_day = float(cash_at_as_of) - future_flows
+        if cash_day < -1e-6:
+            return {
+                "status": "unavailable",
+                "drawdown": None,
+                "source": "ledger_full_account",
+                "points": int(len(values)),
+                "reason": f"{day.date()} 重建现金为负，无法重建完整账户净值",
+            }
+        total = cash_day + market_value
+        if total > 0:
+            values.append((day, total, cash_day, market_value))
+    if len(values) < min_points:
+        return {
+            "status": "unavailable",
+            "drawdown": None,
+            "source": "ledger_full_account",
+            "points": int(len(values)),
+            "reason": f"完整账户价格历史不足（有效 {len(values)} 点，至少需要 {min_points} 个）",
+        }
+    first_total = values[0][1]
+    nav_series = pd.Series(
+        [item[1] / first_total for item in values],
+        index=pd.DatetimeIndex([item[0] for item in values]),
+    )
+    result = flow_adjusted_drawdown(
+        nav_series,
+        cutoff,
+        min_points=min_points,
+        source="ledger_full_account",
+    )
+    result["method"] = "full_account_nav_internal_trades_not_flow"
+    result["cost_basis_rebuilt"] = True
+    result["flow_note"] = "ETF 买卖按内部资产转换处理（非外部资金流）；未记录外部出入金"
+    result["points"] = int(len(values))
+    if result.get("status") == "ok":
+        result["date_range"] = {
+            "first": str(values[0][0].date()),
+            "last": str(values[-1][0].date()),
+        }
+    return result

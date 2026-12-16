@@ -210,7 +210,7 @@ def apply_reentry(
     current = float(current_equity)
     if current < 0 or current > 1:
         raise ValueError("当前权益仓位必须在 0–1 之间")
-    current = _clamp(current, min_equity, max_equity)
+    # 保留真实仓位（可高于 80% 上限），仅最终目标做上下限约束，避免 85% 被当成 80% 计算降仓步长
     gap = desired - current
     dd_value = max(0.0, abs(float(drawdown))) if drawdown is not None else None
     dd_ok = dd_value is not None and dd_value < dd_limit - EPS
@@ -292,7 +292,7 @@ def apply_guardrail_control(
         value = float(current_equity)
         if value < 0 or value > 1:
             raise ValueError("当前权益仓位必须在 0–1 之间")
-        current = _clamp(value, min_equity, max_equity)
+        current = value
     status = str(guardrail.get("status") or "ok")
     hard_mode = str(budget_cfg.get("hard_constraint_mode", "zero"))
     max_decrease = float(budget_cfg.get("guardrail_max_decrease_per_month", 0.10))
@@ -304,28 +304,32 @@ def apply_guardrail_control(
         "hard_constraint_triggered": bool(guardrail.get("hard_constraint_triggered")),
         "forced_zero": False,
         "current_equity": round(current, 6) if current is not None else None,
+        "target": round(desired, 6),
+        "execution_target": round(desired, 6),
     }
 
     if status == "unavailable":
         new_buys_allowed = False
         if current is not None and desired > current + EPS:
-            target = current
+            execution_target = current
             applied = True
             reason = (
                 "guardrail unavailable：缺少组合净值/持仓历史，不启用回撤护栏；"
                 f"仅限制新增买入（目标 {desired:.1%} 压回当前 {current:.1%}）"
             )
         else:
-            target = desired
+            execution_target = desired
             applied = False
             scope = "未提供当前仓位，仅标记禁止新增买入" if current is None else "当前目标不高于现有仓位，限制新增买入"
             reason = f"guardrail unavailable：缺少组合净值/持仓历史，不启用回撤护栏；{scope}"
+        clamped_target = _clamp(execution_target, min_equity, max_equity)
         return {
             **base,
             "action": "restrict_new_buys",
             "new_buys_allowed": new_buys_allowed,
             "applied": applied,
-            "target": round(_clamp(target, min_equity, max_equity), 6),
+            "target": round(clamped_target, 6),
+            "execution_target": round(clamped_target, 6),
             "reason": reason,
         }
 
@@ -335,71 +339,81 @@ def apply_guardrail_control(
             "action": "none",
             "new_buys_allowed": True,
             "applied": False,
-            "target": round(desired, 6),
             "reason": "组合回撤护栏未触发",
         }
 
     hard = bool(guardrail.get("hard_constraint"))
     name = str(guardrail.get("name") or "组合回撤护栏")
     cap = guardrail.get("cap")
-    if hard and hard_mode == "zero":
-        changed = abs(desired) > EPS or (current is not None and current > EPS)
-        return {
-            **base,
-            "action": "hard_zero",
-            "new_buys_allowed": False,
-            "applied": changed,
-            "forced_zero": True,
-            "target": 0.0,
-            "reason": (
-                f"{name}触发：组合回撤达到 20% 硬约束，默认强制清零核心权益目标（只减不增）；"
+    if hard:
+        # 20% 硬约束：目标始终封顶 0；gradual 只影响执行步长，不能抬高目标
+        policy_target = 0.0
+        if hard_mode == "zero" or current is None:
+            execution_target = 0.0
+            action = "hard_zero" if hard_mode == "zero" else "stop_new_buys_and_gradual_reduce"
+            reason = (
+                f"{name}触发：组合回撤达到 20% 硬约束，目标封顶 0；"
                 "已有持仓的实际卖出执行不在本块生成调仓单"
-            ),
-        }
-
-    # 一级/二级护栏：优先停止新增、逐步降仓；硬约束 gradual 模式同样逐月降
-    if current is None:
-        target = desired
-        action = "stop_new_buys_and_gradual_reduce" if hard else str(guardrail.get("action") or "stop_new_buys")
-        if abs(desired) <= EPS and hard:
-            action = "hard_zero"
+            )
+        else:
+            execution_target = _clamp(max(0.0, current - max_decrease), min_equity, max_equity)
+            action = "stop_new_buys_and_gradual_reduce"
+            reason = (
+                f"{name}触发：组合回撤达到 20% 硬约束，目标封顶 0；"
+                f"gradual 仅逐步执行（当前 {current:.1%} → 本月执行 {execution_target:.1%}，每月最多降 {max_decrease:.0%}）"
+            )
+        changed = abs(desired) > EPS or (current is not None and current > EPS)
         return {
             **base,
             "action": action,
             "new_buys_allowed": False,
-            "applied": False,
-            "target": round(_clamp(target, min_equity, max_equity), 6),
-            "reason": (
-                f"{name}触发：未提供当前仓位，按护栏上限 {desired:.1%} 压缩并禁止新增买入"
-                + ("；20% 硬约束仍生效" if hard else "")
-            ),
+            "applied": changed,
+            "forced_zero": True,
+            "target": policy_target,
+            "execution_target": round(execution_target, 6),
+            "reason": reason,
         }
-    if desired > current + EPS:
+
+    # 一级/二级护栏：目标按护栏上限压缩；执行上优先停止新增、逐步降
+    policy_target = _clamp(desired, min_equity, max_equity)
+    if current is None:
+        execution_target = policy_target
+        return {
+            **base,
+            "action": str(guardrail.get("action") or "stop_new_buys"),
+            "new_buys_allowed": False,
+            "applied": False,
+            "target": round(policy_target, 6),
+            "execution_target": round(execution_target, 6),
+            "reason": f"{name}触发：未提供当前仓位，按护栏上限 {policy_target:.1%} 压缩并禁止新增买入",
+        }
+    if policy_target > current + EPS:
+        execution_target = current
         return {
             **base,
             "action": "stop_new_buys",
             "new_buys_allowed": False,
             "applied": False,
-            "target": round(current, 6),
+            "target": round(policy_target, 6),
+            "execution_target": round(execution_target, 6),
             "reason": (
-                f"{name}触发：停止新增买入，目标维持当前仓位 {current:.1%}"
-                f"（风险预算/护栏上限 {desired:.1%} 高于当前）"
+                f"{name}触发：停止新增买入，执行目标维持当前仓位 {current:.1%}"
+                f"（风险预算/护栏上限 {policy_target:.1%} 高于当前）"
             ),
         }
-    if desired < current - EPS:
-        target = _clamp(max(desired, current - max_decrease), min_equity, max_equity)
+    if policy_target < current - EPS:
+        execution_target = _clamp(max(policy_target, current - max_decrease), min_equity, max_equity)
         reason = (
             f"{name}触发：停止新增，按每月最多降 {max_decrease:.0%} 逐步降仓"
-            f"（当前 {current:.1%} → 本月目标 {target:.1%}，护栏上限 {float(cap):.1%}）"
+            f"（当前 {current:.1%} → 本月执行 {execution_target:.1%}，护栏上限 {float(cap):.1%}）"
         )
-        if hard:
-            reason += "；20% 硬约束处于 gradual 模式，需持续降仓直至归零"
         return {
             **base,
             "action": "stop_new_buys_and_gradual_reduce",
             "new_buys_allowed": False,
             "applied": True,
-            "target": round(target, 6),
+            "target": round(policy_target, 6),
+            "execution_target": round(execution_target, 6),
             "reason": reason,
         }
     return {
@@ -407,7 +421,8 @@ def apply_guardrail_control(
         "action": "stop_new_buys",
         "new_buys_allowed": False,
         "applied": False,
-        "target": round(desired, 6),
+        "target": round(policy_target, 6),
+        "execution_target": round(policy_target, 6),
         "reason": f"{name}触发：目标与当前一致，停止新增买入",
     }
 
@@ -439,7 +454,7 @@ def apply_position_controls(
             "applied": False,
             "current_equity": round(float(current_equity), 6) if current_equity is not None else None,
             "desired_target": round(_clamp(desired_target, *_core_bounds(policy)), 6),
-            "target": control["target"],
+            "target": control["execution_target"],
             "monthly_increase_cap": float(reentry_cfg.get("max_increase_per_month", 0.10)),
             "conditions": {
                 "drawdown_below_threshold": {
@@ -462,6 +477,7 @@ def apply_position_controls(
         }
         return {
             "target": control["target"],
+            "execution_target": control["execution_target"],
             "guardrail_control": control,
             "reentry": reentry,
         }
@@ -483,10 +499,12 @@ def apply_position_controls(
         "hard_constraint_triggered": False,
         "current_equity": reentry.get("current_equity"),
         "target": reentry["target"],
+        "execution_target": reentry["target"],
         "reason": "组合回撤护栏未触发，按再入场/滞回规则执行",
     }
     return {
         "target": reentry["target"],
+        "execution_target": reentry["target"],
         "guardrail_control": control,
         "reentry": reentry,
     }

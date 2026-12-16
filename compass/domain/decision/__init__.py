@@ -20,8 +20,10 @@ from compass.domain.decision.policy import (
     validate_policy,
 )
 from compass.domain.decision.portfolio import (
+    account_nav_from_transactions,
     flow_adjusted_drawdown,
-    sleeve_nav_from_transactions,
+    normalize_price_history,
+    price_on,
 )
 from compass.domain.decision.signals import (
     build_erp_score,
@@ -44,7 +46,9 @@ __all__ = [
     "build_risk_state_score",
     "combine_risk_score",
     "flow_adjusted_drawdown",
-    "sleeve_nav_from_transactions",
+    "account_nav_from_transactions",
+    "normalize_price_history",
+    "price_on",
     "allocate_core_weights",
     "build_core_rebalance",
     "rebalance_window",

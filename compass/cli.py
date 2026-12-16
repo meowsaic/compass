@@ -173,11 +173,14 @@ def cmd_decide(args: argparse.Namespace) -> None:
         return
     conf = snapshot.get("confidence") or {}
     guard = snapshot.get("guardrail") or {}
-    print(f"决策快照 {snapshot['as_of']}（核心层权益总仓位，不选 ETF）")
+    print(f"决策快照 {snapshot['as_of']}（核心层配置与调仓建议单，不执行交易）")
+    risk_text = "缺失" if snapshot.get("risk_score") is None else f"{float(snapshot['risk_score']):.3f}"
+    current_eq = snapshot.get("current_equity")
     print(
-        f"核心权益目标：{snapshot['equity_target_pct']:.1f}%"
-        f"（风险分数 {snapshot['risk_score']:.3f}，覆盖率 {snapshot['signal_coverage']:.0%}，"
-        f"置信度 {conf.get('tier', '—')}）"
+        f"核心权益目标：{snapshot['equity_target_pct']:.1f}%（本月执行目标 {float(snapshot.get('execution_target_pct') or 0):.1f}%"
+        f"；当前仓位 {'—' if current_eq is None else f'{float(current_eq):.1%}'}）"
+        f" | 风险分数 {risk_text}，覆盖率 {snapshot['signal_coverage']:.0%}，"
+        f"置信度 {conf.get('tier', '—')}"
     )
     for key, label in (("odds", "赔率"), ("erp", "ERP"), ("trend", "趋势"), ("risk_state", "风险状态")):
         sig = (snapshot.get("signals") or {}).get(key) or {}
@@ -213,9 +216,12 @@ def cmd_decide(args: argparse.Namespace) -> None:
     print(
         f"调仓单：{len(orders)} 笔（卖 {sum(1 for o in orders if o.get('side') == 'sell')} / "
         f"买 {sum(1 for o in orders if o.get('side') == 'buy')}），"
-        f"执行日 {rebalance.get('trade_date', '—')}（{rebalance.get('settlement', '—')}），"
+        f"执行日 {rebalance.get('trade_date', '—')}（{rebalance.get('settlement', '—')}，"
+        f"来源 {rebalance.get('trade_date_source', '—')}），"
         f"现金 {float(rebalance.get('cash_before') or 0):.2f} → {float(rebalance.get('cash_after') or 0):.2f}"
     )
+    if rebalance.get("blocked_reason"):
+        print(f"调仓单阻断：{rebalance['blocked_reason']}")
     for order in orders[:12]:
         print(
             f"  · {order['side']} {order['code']} {order['name']} {order['shares']} 份 @ {order['price']:.3f}"

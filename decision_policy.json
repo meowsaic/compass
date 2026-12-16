@@ -1,16 +1,21 @@
 {
   "version": "1.0.0",
-  "description": "决策层 MVP 默认参数：核心权益总仓位（0–80%）与赔率/ERP/趋势/风险状态四信号；不选具体 ETF，不含红利/价值/行业/主题。",
+  "description": "决策层 MVP 默认参数：核心权益总仓位（0–80%）、核心层配置与持仓感知调仓建议单（不执行交易）；含赔率/ERP/趋势/风险状态四信号与组合回撤护栏。",
   "core_equity": {
     "min": 0.0,
     "max": 0.8,
     "max_drawdown": 0.2
   },
   "portfolio": {
-    "sleeve_buckets": [
-      "broad"
-    ],
     "min_history_points": 2
+  },
+  "prices": {
+    "max_age_days": 5,
+    "history_datasets": [
+      "etf_nav",
+      "etf_price",
+      "nt_prices"
+    ]
   },
   "signal_weights": {
     "odds": 0.3,
@@ -207,12 +212,6 @@
     "max_increase_per_month": 0.1
   },
   "core": {
-    "excluded_sleeves": [
-      "dividend",
-      "value",
-      "industry",
-      "theme"
-    ],
     "a_share_broad": {
       "name": "A股宽基",
       "enabled": true,

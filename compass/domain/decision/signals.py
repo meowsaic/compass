@@ -82,18 +82,19 @@ def _decision_calendar(
     return pd.DatetimeIndex(sorted(set(points)))
 
 
-def _align_pit(
+def _align_pit_fresh(
     obs: pd.DataFrame,
     calendar: pd.DatetimeIndex,
     *,
     max_age_days: int | None,
-) -> pd.Series:
-    """把观测按可用日落到日历：t 只用 available_date <= t 且未超龄的最后一条。"""
+) -> tuple[pd.Series, pd.Series]:
+    """PIT 对齐，并标出每个日历点是否匹配到一条新观测（非前向填充）。"""
     if len(calendar) == 0:
-        return pd.Series(dtype=float)
+        return pd.Series(dtype=float), pd.Series(dtype=bool)
     out = pd.Series(np.nan, index=calendar, dtype=float)
+    fresh = pd.Series(False, index=calendar, dtype=bool)
     if obs is None or obs.empty:
-        return out
+        return out, fresh
     right = obs[["available_date", "date", "value"]].sort_values(["available_date", "date"])
     left = pd.DataFrame({"t": calendar})
     merged = pd.merge_asof(left, right, left_on="t", right_on="available_date", direction="backward")
@@ -103,7 +104,21 @@ def _align_pit(
         valid &= age <= int(max_age_days)
     values = merged["value"].where(valid)
     out.iloc[:] = pd.to_numeric(values, errors="coerce").to_numpy(dtype=float)
-    return out
+    previous = merged["available_date"].shift(1)
+    fresh_mask = valid & merged["available_date"].notna() & (merged["available_date"] != previous)
+    fresh.iloc[:] = fresh_mask.fillna(False).to_numpy(dtype=bool)
+    return out, fresh
+
+
+def _align_pit(
+    obs: pd.DataFrame,
+    calendar: pd.DatetimeIndex,
+    *,
+    max_age_days: int | None,
+) -> pd.Series:
+    """把观测按可用日落到日历：t 只用 available_date <= t 且未超龄的最后一条。"""
+    values, _ = _align_pit_fresh(obs, calendar, max_age_days=max_age_days)
+    return values
 
 
 def _latest_observation(obs: pd.DataFrame, as_of: pd.Timestamp) -> dict[str, Any] | None:
@@ -236,7 +251,7 @@ def build_odds_score(
         max_age = spec.get("max_age_days")
         max_age_int = int(max_age) if max_age is not None else None
         weight = float(spec.get("weight", 1.0))
-        aligned = _align_pit(obs, calendar, max_age_days=max_age_int)
+        aligned, fresh = _align_pit_fresh(obs, calendar, max_age_days=max_age_int)
         transform = str(spec.get("transform") or "")
         if transform == "yoy12":
             values = aligned.pct_change(12, fill_method=None) * 100.0
@@ -245,7 +260,11 @@ def build_odds_score(
         else:
             values = aligned
         direction = int(spec.get("direction", 1))
-        scores = expanding_percentile_score(values, min_periods=min_months, direction=direction)
+        # 只有新观测进入扩展分位样本，避免同一前向填充值被重复计数
+        scores_unique = expanding_percentile_score(
+            values.where(fresh), min_periods=min_months, direction=direction
+        )
+        scores = scores_unique.ffill().where(values.notna())
         meta = _latest_observation(obs, ts)
         stale = bool(
             meta is not None and max_age_int is not None and meta["age_days"] > max_age_int
@@ -260,7 +279,7 @@ def build_odds_score(
             min_months=min_months,
             max_age_days=max_age_int,
         )
-        usable_periods = int(scores.notna().sum())
+        usable_periods = int(scores_unique.notna().sum())
         hist_coverage = (usable_periods / len(calendar)) if len(calendar) else 0.0
         freshness = _freshness(meta["age_days"] if meta else None, max_age_int, policy)
         if status == "ok" and current_score is not None:
@@ -356,14 +375,25 @@ def build_erp_score(
     scores = expanding_percentile_score(erp, min_periods=min_months, direction=direction)
     current_erp = _latest_value(erp)
     current_score = _latest_value(scores)
-    meta_pe = _latest_observation(pe_obs if not pe_obs.empty else pe_fb, ts)
+    meta_pe_primary = _latest_observation(pe_obs, ts)
+    meta_pe_fallback = _latest_observation(pe_fb, ts)
+    current_pe_primary = _latest_value(pe_primary)
+    current_pe_fallback = _latest_value(pe_backup)
+    if current_pe_primary is not None:
+        meta_pe = meta_pe_primary
+        pe_source = "primary"
+    elif current_pe_fallback is not None:
+        meta_pe = meta_pe_fallback
+        pe_source = "fallback"
+    else:
+        meta_pe = meta_pe_primary or meta_pe_fallback
+        pe_source = None
     meta_y10 = _latest_observation(y10_obs, ts)
     max_age_pe = cfg.get("pe_max_age_days", 60)
     max_age_y10 = cfg.get("y10_max_age_days", 15)
-    stale = bool(
-        (meta_pe is not None and meta_pe["age_days"] > int(max_age_pe))
-        or (meta_y10 is not None and meta_y10["age_days"] > int(max_age_y10))
-    )
+    stale_pe = bool(meta_pe is not None and meta_pe["age_days"] > int(max_age_pe))
+    stale_y10 = bool(meta_y10 is not None and meta_y10["age_days"] > int(max_age_y10))
+    stale = stale_pe or stale_y10
     status = "ok"
     reason = ""
     if meta_pe is None or meta_y10 is None:
@@ -387,7 +417,6 @@ def build_erp_score(
     age_days = max(ages) if ages else None
     freshness = _freshness(age_days, max(int(max_age_pe), int(max_age_y10)), policy)
     usable_periods = int(scores.notna().sum())
-    pe_source = "primary" if _latest_value(pe_primary) is not None else ("fallback" if _latest_value(pe_backup) is not None else None)
     reasons = [reason] if reason else []
     if current_score is not None:
         reasons.append(f"ERP {current_erp:.2f}% → 得分 {current_score:.3f}")
@@ -629,20 +658,28 @@ def combine_risk_score(
             freshness_sum += weight * float(item.get("freshness") or 0.0)
         else:
             missing.append(key)
-    score = weighted_signal / total_weight if total_weight > 0 else 0.0
     coverage = coverage_weighted / total_weight if total_weight > 0 else 0.0
     available_coverage = available_weight / total_weight if total_weight > 0 else 0.0
     freshness = freshness_sum / available_weight if available_weight > 0 else 0.0
-    confidence_score = _clamp(coverage * freshness)
+    score = weighted_signal / total_weight if (available_weight > 0 and total_weight > 0) else None
+    limiting_coverage = min(
+        (float((signals.get(key) or {}).get("coverage") or 0.0) for key in weights),
+        default=0.0,
+    )
+    # 总置信度不能高于任一权重信号的覆盖率（例如赔率覆盖 50% 时不得标高）
+    confidence_score = _clamp(min(coverage * freshness, limiting_coverage))
     reasons: list[str] = []
+    if score is None:
+        reasons.append("全部信号缺失，风险分数保持缺失")
     if missing:
         reasons.append(f"缺失信号：{'、'.join(missing)}；缺失项按 0 计入，不按可得权重归一化")
+    score_text = "缺失" if score is None else f"{score:.3f}"
     reasons.append(
-        f"风险分数 {score:.3f}（信号覆盖率 {coverage:.0%}、信号可用权重 {available_coverage:.0%}、"
+        f"风险分数 {score_text}（信号覆盖率 {coverage:.0%}、信号可用权重 {available_coverage:.0%}、"
         f"置信度 {_confidence_tier(confidence_score, policy)}）"
     )
     return {
-        "score": _clamp(score),
+        "score": _clamp(score) if score is not None else None,
         "coverage": round(coverage, 4),
         "available_coverage": round(available_coverage, 4),
         "confidence": {
