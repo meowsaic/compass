@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from compass import SCHEMA_VERSION, __version__
 from compass.application import AppContext
 from compass.config import ConfigError, policy_fingerprint
+from compass.domain.decision.policy import PolicyError
 from compass.domain.ledger import PortfolioError
 from compass.paths import ROOT
 from compass.services.tasks import TaskManager
@@ -100,6 +101,7 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
 
     @app.exception_handler(PortfolioError)
     @app.exception_handler(ConfigError)
+    @app.exception_handler(PolicyError)
     async def value_error_handler(request: Request, exc: ValueError):
         return JSONResponse(status_code=400, content={"error": {"code": "invalid_input", "message": str(exc)}})
 
@@ -199,6 +201,18 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
         from compass.services.flows import fund_industry_view
 
         return fund_industry_view(context.store, context.config)
+
+    @app.get("/api/decision")
+    def decision(as_of: str | None = None):
+        # 只读计算完整决策快照；策略仅使用服务端默认 decision_policy.json，
+        # 不接受请求方传入任意 policy 路径。
+        from compass.services.decision import cached_decision_snapshot
+
+        return cached_decision_snapshot(
+            context.store,
+            as_of=as_of,
+            config=context.config.raw,
+        )
 
     @app.get("/api/decision-snapshots")
     def decision_snapshots(limit: int = 12):

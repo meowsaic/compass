@@ -26,6 +26,7 @@ from compass.domain.decision import (
     load_decision_policy,
 )
 from compass.domain.decision.portfolio import normalize_price_history, price_on
+from compass.services import frame_cache
 from compass.storage.repositories import Store
 
 EPS = 1e-9
@@ -1375,13 +1376,30 @@ def build_decision_snapshot(
             for issue in issues
             if isinstance(issue, dict) and issue.get("severity") == "error"
         ]
+        quality_blockers = [
+            item for item in data_quality.get("blockers") or [] if isinstance(item, dict)
+        ]
+        quality_warnings = [
+            item for item in data_quality.get("warnings") or [] if isinstance(item, dict)
+        ]
         data_quality_summary = {
+            "analysis_ready": data_quality.get("analysis_ready"),
             "decision_ready": data_quality.get("decision_ready"),
             "status": data_quality.get("status"),
+            "analysis_status": data_quality.get("analysis_status"),
+            "decision_status": data_quality.get("decision_status"),
             "issue_count": data_quality.get("issue_count", len(issues)),
             "blocking_issue_count": data_quality.get(
                 "blocking_issue_count", len(blocking_issues)
             ),
+            "decision_blocker_count": data_quality.get(
+                "decision_blocker_count", len(quality_blockers)
+            ),
+            "decision_warning_count": data_quality.get(
+                "decision_warning_count", len(quality_warnings)
+            ),
+            "blockers": quality_blockers,
+            "warnings": quality_warnings,
             "check_failed": bool(quality_check_failed),
             "allow_incomplete": bool(allow_incomplete),
             "allow_incomplete_applied": bool(allow_incomplete_applied),
@@ -1439,6 +1457,7 @@ def build_decision_snapshot(
         "cash_basis": context["cash_info"],
         "initial_buildup": bool(initial_buildup),
         "initial_buildup_cap": round(initial_buildup_cap_value, 6) if initial_buildup else None,
+        "initial_buildup_policy_cap": round(initial_buildup_cap_value, 6),
         "initial_buildup_reason": initial_buildup_reason if initial_buildup else None,
         "initial_buildup_executed": bool(initial_buildup_executed),
         "orders_skipped_reason": orders_skipped_reason,
@@ -1459,7 +1478,73 @@ def build_decision_snapshot(
         "allow_incomplete_reason": allow_incomplete_reason,
         "orders_blocked_reason": orders_blocked_reason,
         "orders": orders,
+        "skipped": list(rebalance.get("skipped") or []),
         "rebalance": rebalance,
         "data_ages": data_ages,
         "reasons": reasons,
     }
+
+
+def cached_decision_snapshot(
+    store: Store,
+    *,
+    as_of: str | datetime | pd.Timestamp | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """读时缓存决策快照：失效键为 data_stamp（由 frame_cache 版本带入）+ 策略指纹 + as_of。
+
+    `as_of` 为空表示服务端默认日期（数据库最新核心行情日）；缓存快照同时包含
+    数据质量门禁结论，因此调用方不需要在每次请求时重新全量加载与评估。
+    """
+    policy_obj = load_decision_policy()
+    policy_key = decision_policy_fingerprint(policy_obj)
+    try:
+        as_of_key = (
+            str(pd.Timestamp(as_of).normalize().date()) if as_of is not None else ""
+        )
+    except Exception:  # noqa: BLE001 - 非法日期留给 build_decision_snapshot 抛出原错误
+        as_of_key = str(as_of)
+    config_key = ""
+    if isinstance(config, dict) and config:
+        try:
+            from compass.config import policy_fingerprint
+
+            config_key = policy_fingerprint(config)
+        except Exception:  # noqa: BLE001 - 配置指纹仅用于缓存失效
+            config_key = ""
+
+    def build() -> dict[str, Any]:
+        from compass.services import data_quality as data_quality_module
+
+        try:
+            quality = data_quality_module.assess_data_quality(store, config or {})
+        except Exception as exc:  # noqa: BLE001 - 质量检查失败按阻断处理
+            quality = {
+                "analysis_ready": False,
+                "decision_ready": False,
+                "status": "error",
+                "check_failed": True,
+                "issue_count": 1,
+                "blocking_issue_count": 1,
+                "issues": [
+                    {
+                        "code": "data_quality_check_failed",
+                        "severity": "error",
+                        "message": f"数据质量检查失败：{exc}",
+                    }
+                ],
+            }
+        return build_decision_snapshot(
+            store,
+            as_of=as_of,
+            config=config,
+            policy=policy_obj,
+            data_quality=quality,
+        )
+
+    return frame_cache.cached_frame(
+        ("decision_snapshot", policy_key, as_of_key),
+        store,
+        build,
+        extra=(config_key,),
+    )

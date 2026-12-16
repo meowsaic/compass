@@ -156,13 +156,22 @@ export interface DatasetItem {
 
 export interface DataQualityPayload {
   checked_at?: string
+  analysis_ready?: boolean
   decision_ready?: boolean
+  blockers?: DatasetIssue[]
+  warnings?: DatasetIssue[]
+  decision_issues?: DatasetIssue[]
   status?: string
+  analysis_status?: string
+  decision_status?: string
   issue_count?: number
   blocking_issue_count?: number
+  decision_blocker_count?: number
+  decision_warning_count?: number
   issues?: DatasetIssue[]
   datasets?: DatasetItem[]
   definitions?: Record<string, any>
+  readiness_note?: Record<string, string>
   fetch_log?: Record<string, any>[]
   artifacts?: Record<string, any>[]
   verification?: Record<string, any>
@@ -176,6 +185,7 @@ const SNAPSHOT_FILES: Record<string, string> = {
   '/api/industries': 'industries',
   '/api/portfolio': 'portfolio',
   '/api/backtest': 'backtest',
+  '/api/decision': 'decision',
   '/api/decision-snapshots': 'decision-snapshots',
   '/api/industry-position': 'industry-position',
   '/api/source-health': 'source-health',

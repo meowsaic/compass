@@ -100,11 +100,30 @@ export default function DataSettings() {
   if (loading && !data) return <Loading />
   if (error) return <ErrorBox error={error} onRetry={reload} />
   const verification = data?.verification || {}
+  const analysisReady = data?.analysis_ready !== false
+  const decisionReady = data?.decision_ready !== false
+  const qualityBlockers = Array.isArray(data?.blockers) ? data!.blockers : []
+  const qualityWarnings = Array.isArray(data?.warnings) ? data!.warnings : []
+  const errorIssues = issues.filter((i: any) => i.severity === 'error')
+  const analysisErrors = errorIssues.filter((i: any) => i.consumer !== 'decision')
+  const decisionBlockerMessages = (qualityBlockers.length ? qualityBlockers : errorIssues).map((i: any) => i.message).filter(Boolean)
+  const analysisBlockerMessages = (analysisErrors.length ? analysisErrors : errorIssues).map((i: any) => i.message).filter(Boolean)
+  const warningMessages = (qualityWarnings.length ? qualityWarnings : issues.filter((i: any) => i.severity === 'warning')).map((i: any) => i.message).filter(Boolean)
   return <>
     <PageHeader eyebrow="DATA / 数据与维护" description="原始观测、抓取日志与派生结果分开保存。" actions={<><button className="button secondary" disabled={!!busy} onClick={() => runTask('recalculate')}>{busy === 'recalculate' ? '重算中…' : '仅本地重算'}</button><button className="button primary" disabled={!!busy} onClick={() => runTask('update')}>{busy === 'update' ? '更新中…' : '在线更新核心数据'}</button></>} />
     {message && <div className={`notice ${message.includes('失败') ? 'bad' : 'info'}`} role="status">{message}{taskId && <span className="mono"> · 任务 {taskId}</span>}</div>}
+    {data?.analysis_ready === false && <div className="notice bad">分析门禁未通过（analysis_ready=false，阻断 {data?.blocking_issue_count ?? analysisBlockerMessages.length} 项）。{analysisBlockerMessages.slice(0, 10).join('；')}</div>}
+    {data?.decision_ready === false && <div className="notice bad">决策门禁未通过（decision_ready=false，阻断 {data?.decision_blocker_count ?? qualityBlockers.length} 项）。{decisionBlockerMessages.slice(0, 10).join('；')}</div>}
+    {data?.analysis_ready !== false && data?.decision_ready !== false && warningMessages.length > 0 && <div className="notice warn">数据门禁可用，但有 {data?.decision_warning_count ?? warningMessages.length} 项警告。{warningMessages.slice(0, 5).join('；')}</div>}
     <div className="metric-grid compact">
-      <div className="mini-card"><span>数据决策状态</span><Status tone={data?.decision_ready ? 'good' : 'bad'}>{data?.decision_ready ? '核心覆盖可用' : `${data?.blocking_issue_count ?? 0} 项阻断`}</Status></div>
+      <div className="mini-card">
+        <span>门禁状态</span>
+        <div style={{ display: 'grid', gap: 6 }}>
+          <Status tone={data?.analysis_ready === undefined ? 'neutral' : analysisReady ? 'good' : 'bad'}>分析门禁：{data?.analysis_ready === undefined ? '未知' : analysisReady ? '可用' : '阻断'}</Status>
+          <Status tone={data?.decision_ready === undefined ? 'neutral' : decisionReady ? 'good' : 'bad'}>决策门禁：{data?.decision_ready === undefined ? '未知' : decisionReady ? '可用' : '阻断'}</Status>
+        </div>
+        <small>阻断 {data?.decision_blocker_count ?? qualityBlockers.length} · 警告 {data?.decision_warning_count ?? qualityWarnings.length}</small>
+      </div>
       <div className="mini-card"><span>质量问题</span><b>{data?.issue_count || 0}</b><small>{issues.filter((i: any) => i.severity === 'warning').length} 个警告</small></div>
       <div className="mini-card"><span>SQLite 完整性</span><Status tone={verification.checks?.integrity ? 'good' : 'bad'}>{verification.checks?.integrity ? 'ok' : '异常'}</Status></div>
       <div className="mini-card"><span>外键 / 元数据</span><Status tone={verification.ok ? 'good' : 'warn'}>{verification.ok ? '通过' : '有不一致'}</Status></div>

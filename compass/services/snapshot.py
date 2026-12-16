@@ -16,6 +16,7 @@ from compass import SCHEMA_VERSION, __version__
 from compass.config import POLICY_KEYS, load_config, policy_fingerprint
 from compass.paths import CONFIG, DB
 from compass.services import frame_cache
+from compass.services.decision import cached_decision_snapshot
 from compass.services.flows import fund_industry_view
 from compass.services.queries import Queries
 from compass.storage.repositories import Store
@@ -220,6 +221,7 @@ def export_snapshot(
         },
         "portfolio": portfolio,
         "backtest": backtest,
+        "decision": cached_decision_snapshot(store, config=config.raw),
         "decision-snapshots": queries.decision_snapshots(limit=12),
         "industry-position": fund_industry_view(store, config),
     }
