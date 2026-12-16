@@ -257,6 +257,28 @@ def test_confirmed_holdings_reports_mixed_periods(store) -> None:
     assert confirmed["periods"] == {"2025-12-31": 1, "2025-06-30": 1}
 
 
+def test_share_flow_proxy_as_of_matches_broad_summary(store) -> None:
+    config = load_config()
+    broad_codes = [
+        item["code"] for item in config.flows["national_team"]["etfs"] if item.get("kind") == "broad"
+    ][:2]
+    store.market.upsert_series(
+        "nt_shares", broad_codes[0],
+        pd.DataFrame({"date": ["2026-02-19", "2026-02-27"], "shares": [1e8, 1.1e8]}), ["shares"],
+    )
+    store.market.upsert_series(
+        "nt_shares", broad_codes[1],
+        pd.DataFrame({"date": ["2026-02-19"], "shares": [2e8]}), ["shares"],
+    )
+    view = national_team_view(store, config, as_of="2026-03-01")
+    broad = view["broad"]
+    proxy = view["share_flow_proxy"]
+    # 代理截止日与顶部宽基汇总一致（成员最后观测日的最小值），不是全库最大观测日。
+    assert broad["as_of"] == "2026-02-19"
+    assert proxy["as_of"] == broad["as_of"]
+    assert view["as_of"]["shares"] == "2026-02-27"
+
+
 def test_window_net_flow_is_unknown_if_any_component_price_missing(store) -> None:
     config = load_config()
     codes = [item["code"] for item in config.flows["national_team"]["etfs"][:2]]

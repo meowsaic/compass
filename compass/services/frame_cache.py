@@ -14,6 +14,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from compass import __version__
 from compass.storage import db as db_module
 from compass.storage.repositories import Store
 
@@ -52,7 +53,10 @@ def _dump(store: Store, key: tuple, version: tuple, value: Any) -> None:
 
 
 def cached_frame(key: tuple, store: Store, build, extra: tuple = ()):
-    version = (str(store.path), *db_module.data_stamp(store.path), *extra)
+    # 磁盘缓存跨进程/跨升级复用：版本必须同时包含程序版本，避免代码改动但
+    # 数据库未变时命中旧结构的缓存。单次结构性改动仍应像 national_team v2
+    # 一样显式换 key，以覆盖同一版本号内的滚动升级。
+    version = (__version__, str(store.path), *db_module.data_stamp(store.path), *extra)
     with _FRAME_LOCK:
         hit = _FRAME_CACHE.get(key)
         if hit is not None and hit[0] == version:

@@ -158,8 +158,10 @@ class Queries:
                 "margin": margin_view(self.store, trend_range=trend_range, granularity=granularity),
                 # 国家队面板要逐 ETF 扫描份额/价格长表，跨进程复用上次结果；
                 # 配置里的 ETF 池与窗口会影响输出，因此并入缓存键。
+                # v2：share_flow_proxy 改为固定 broad 作用域并新增 scope/scope_count，
+                # 旧缓存结构不含这些字段，必须换键失效，不能只依赖数据库 data_stamp。
                 "national_team": _cached_frame(
-                    ("national_team", trend_range, granularity, flows_tag[:12], today),
+                    ("national_team", "v2", trend_range, granularity, flows_tag[:12], today),
                     self.store,
                     lambda: national_team_view(
                         self.store, self.config, trend_range=trend_range, granularity=granularity

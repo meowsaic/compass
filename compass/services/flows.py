@@ -814,7 +814,6 @@ def national_team_view(
     trend: list[dict[str, Any]] = []
     trend_note = ""
     trend_window_start: pd.Timestamp | None = None
-    broad_latest_date: pd.Timestamp | None = None
     broad_index_trend: dict[str, Any] = {
         "dates": [],
         "shares": {},
@@ -835,7 +834,6 @@ def national_team_view(
         ]
 
         latest_date = pd.Timestamp(broad_flow["date"].max())
-        broad_latest_date = latest_date
         requested_start = _trend_start(latest_date, trend_range)
         data_first = pd.Timestamp(shares["date"].min())
         # 固定可比样本的窗口不能早于数据首日；否则“5 年”会因没有任何 ETF
@@ -1060,7 +1058,7 @@ def national_team_view(
         "empty_reason": (
             "no_share_data"
             if shares.empty
-            else ("no_broad_share_data" if broad_latest_date is None else None)
+            else ("no_broad_share_data" if broad.get("as_of") is None else None)
         ),
         "series": series,
         "monthly_flow": monthly_flow,
@@ -1104,7 +1102,9 @@ def national_team_view(
             "scope_label": "宽基 ETF（配置池 kind=broad）",
             "scope_count": len(broad_codes),
             "configured_count": len(all_codes),
-            "as_of": None if broad_latest_date is None else str(broad_latest_date.date()),
+            # 与顶部“宽基 ETF 份额”使用同一口径的截止日（成员最后观测日的最小值）；
+            # monthly_flow 则按 broad 作用域内全部有效观测聚合，两者都限定 broad。
+            "as_of": broad.get("as_of"),
             "etf_count": broad.get("etf_count", 0),
             "priced_count": broad.get("priced_count", 0),
             "missing_price_count": broad.get("missing_price_count", 0),

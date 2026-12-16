@@ -247,7 +247,7 @@ export default function Flows() {
   const confirmedPeriods = confirmed.periods || holderTotal.periods || {}
   const periodSummary = Object.entries(confirmedPeriods).map(([period, count]) => `${period}: ${count} 只`).join(' · ')
   const proxyScope = proxy.scope || 'broad'
-  const proxyScopeCount = proxy.scope_count ?? 0
+  const proxyScopeCount = proxy.scope_count ?? nt.broad?.etf_count ?? 0
   const proxyConfiguredCount = proxy.configured_count ?? nt.configured_count ?? 0
   const marginChange = margin.change || {}
   const marginYoy = margin.yoy || {}
