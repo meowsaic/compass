@@ -94,6 +94,65 @@ def test_engine_does_not_depend_on_render() -> None:
     assert violations == []
 
 
+def test_advisory_domain_is_independent() -> None:
+    # 建议层是独立只读链路：domain/advisory 只做纯计算，不依赖存储/服务/引擎/Web/框架，
+    # 也不反向依赖核心决策层，避免建议与核心策略耦合。
+    forbidden = (
+        "compass.storage",
+        "compass.services",
+        "compass.sources",
+        "compass.render",
+        "compass.engine",
+        "compass.web",
+        "compass.cli",
+        "compass.domain.decision",
+        "fastapi",
+    )
+    violations = []
+    for path in (ROOT / "compass" / "domain" / "advisory").rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module]
+            for name in names:
+                if name == "compass.domain.advisory" or name.startswith("compass.domain.advisory."):
+                    continue
+                if name.startswith(forbidden):
+                    violations.append(f"{path.name}:{node.lineno}: {name}")
+    assert violations == []
+
+
+def test_core_decision_and_backtest_do_not_depend_on_advisory() -> None:
+    # 建议层不得进入核心决策/回测口径：核心模块不能 import advisory。
+    targets = [
+        ROOT / "compass" / "services" / "decision.py",
+        ROOT / "compass" / "domain" / "ledger.py",
+        *sorted((ROOT / "compass" / "domain" / "decision").rglob("*.py")),
+        *sorted((ROOT / "compass" / "engine").rglob("*.py")),
+    ]
+    violations = []
+    for path in targets:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module]
+            for name in names:
+                if (
+                    name == "compass.domain.advisory"
+                    or name.startswith("compass.domain.advisory.")
+                    or name == "compass.services.advisory"
+                    or name.startswith("compass.services.advisory.")
+                ):
+                    violations.append(f"{path.relative_to(ROOT)}:{node.lineno}: {name}")
+    assert violations == []
+
+
 def test_services_do_not_touch_sql_directly() -> None:
     # 用例层只通过 storage 仓库层读写数据库：直接 conn.execute 会把事务边界和
     # 表结构口径散落到 services，并绕开 PortfolioStore 的行级语义。

@@ -4,6 +4,7 @@ import { Drawer, Loading, Status } from './components'
 
 const Overview = lazy(() => import('./pages/Overview'))
 const Decision = lazy(() => import('./pages/Decision'))
+const Advisory = lazy(() => import('./pages/Advisory'))
 const Allocation = lazy(() => import('./pages/Allocation'))
 const Portfolio = lazy(() => import('./pages/Portfolio'))
 const Industries = lazy(() => import('./pages/Industries'))
@@ -14,6 +15,7 @@ const DataSettings = lazy(() => import('./pages/DataSettings'))
 const PAGES = [
   { id: 'overview', label: '总览', key: '1', group: '决策' },
   { id: 'decision', label: '决策', key: '8', group: '决策' },
+  { id: 'advisory', label: '建议', key: '9', group: '研究' },
   { id: 'allocation', label: '配置', key: '2', group: '决策' },
   { id: 'portfolio', label: '持仓', key: '3', group: '执行' },
   { id: 'industries', label: '行业', key: '4', group: '研究' },
@@ -100,6 +102,7 @@ export default function App() {
         <Suspense fallback={<Loading />}>
           {page === 'overview' && <Overview navigate={navigate} />}
           {page === 'decision' && <Decision />}
+          {page === 'advisory' && <Advisory />}
           {page === 'allocation' && <Allocation />}
           {page === 'portfolio' && <Portfolio />}
           {page === 'industries' && <Industries />}

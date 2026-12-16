@@ -186,6 +186,7 @@ const SNAPSHOT_FILES: Record<string, string> = {
   '/api/portfolio': 'portfolio',
   '/api/backtest': 'backtest',
   '/api/decision': 'decision',
+  '/api/advisory': 'advisory',
   '/api/decision-snapshots': 'decision-snapshots',
   '/api/industry-position': 'industry-position',
   '/api/source-health': 'source-health',

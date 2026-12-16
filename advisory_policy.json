@@ -1,0 +1,166 @@
+{
+  "version": "1.0.0",
+  "description": "建议层 MVP 参数：只给研究建议，不生成订单、不占核心权重、不进核心回测；仅覆盖显式白名单内的 A 股场内权益 ETF。",
+  "scope": {
+    "layer": "advisory",
+    "produces_orders": false,
+    "affects_core_weight": false,
+    "enters_core_backtest": false,
+    "note": "只给研究建议，不占核心权重、不进核心回测、不生成订单"
+  },
+  "groups": [
+    {"id": "dividend_value", "name": "红利低波/价值"},
+    {"id": "industry", "name": "行业"},
+    {"id": "theme", "name": "主题"}
+  ],
+  "weights": {
+    "valuation": 0.35,
+    "trend": 0.25,
+    "relative_strength": 0.25,
+    "flow": 0.15
+  },
+  "grades": {
+    "attention": {"stance": "关注", "direction": "positive", "score_min": 0.60, "coverage_min": 0.75},
+    "not_now": {"stance": "暂不关注", "direction": "negative", "score_max": 0.40, "coverage_min": 0.50},
+    "insufficient": {"stance": "数据不足", "direction": "insufficient", "coverage_below": 0.50},
+    "observe": {"stance": "观察", "direction": "neutral"}
+  },
+  "valuation": {
+    "min_months": 36,
+    "negative_earnings_flag": "negative_earnings",
+    "sw": {
+      "dataset": "sw_monthly",
+      "metrics": [
+        {"field": "pe", "direction": -1, "weight": 0.5},
+        {"field": "pb", "direction": -1, "weight": 0.3},
+        {"field": "dy", "direction": 1, "weight": 0.2}
+      ]
+    },
+    "cs": {
+      "dataset": "cs_index_long",
+      "metrics": [
+        {"field": "pe", "direction": -1, "weight": 1.0}
+      ]
+    }
+  },
+  "trend": {
+    "fast_ma_months": 6,
+    "slow_ma_months": 12,
+    "min_months": 12
+  },
+  "relative_strength": {
+    "benchmark": {"dataset": "cs_index_long", "ref": "000985", "field": "close"},
+    "lookback_months": 6,
+    "min_months": 24,
+    "method": "lookback_return_diff"
+  },
+  "flow": {
+    "datasets": ["nt_shares", "etf_universe_shares"],
+    "field": "shares",
+    "window_days": 20,
+    "min_points": 21,
+    "max_age_days": 10,
+    "available_lag_days": 1,
+    "score_scale_pct": 0.10
+  },
+  "vehicle": {
+    "min_aum_yi": 5.0,
+    "min_listed_days": 180,
+    "max_price_age_days": 10,
+    "max_alternatives": 2,
+    "liquidity_basis": "aum_proxy",
+    "liquidity_verified": false
+  },
+  "exposures": [
+    {
+      "id": "dividend_lowvol_100",
+      "name": "红利低波100",
+      "group": "dividend_value",
+      "kind": "index",
+      "benchmark": {"type": "cs", "ref": "930955"},
+      "tracking_exact": ["中证红利低波动100指数"],
+      "watch_only": false
+    },
+    {
+      "id": "dividend_lowvol",
+      "name": "红利低波",
+      "group": "dividend_value",
+      "kind": "index",
+      "benchmark": {"type": "cs", "ref": "H30269"},
+      "tracking_exact": ["中证红利低波动指数"],
+      "watch_only": false
+    },
+    {
+      "id": "semiconductor",
+      "name": "半导体",
+      "group": "industry",
+      "kind": "index",
+      "benchmark": {"type": "cs", "ref": "H30184"},
+      "tracking_exact": ["中证全指半导体产品与设备指数"],
+      "watch_only": false
+    },
+    {
+      "id": "star50",
+      "name": "科创50",
+      "group": "theme",
+      "kind": "index",
+      "benchmark": {"type": "cs", "ref": "000688"},
+      "tracking_exact": ["上证科创板50成份指数"],
+      "watch_only": false
+    },
+    {
+      "id": "sw_electronics",
+      "name": "电子",
+      "group": "industry",
+      "kind": "industry",
+      "benchmark": {"type": "sw", "ref": "801080"},
+      "tracking_exact": ["中证电子指数", "中证电子50指数"],
+      "watch_only": false
+    },
+    {
+      "id": "sw_banks",
+      "name": "银行",
+      "group": "industry",
+      "kind": "industry",
+      "benchmark": {"type": "sw", "ref": "801780"},
+      "tracking_exact": ["中证银行指数"],
+      "watch_only": false
+    },
+    {
+      "id": "sw_pharma",
+      "name": "医药",
+      "group": "industry",
+      "kind": "industry",
+      "benchmark": {"type": "sw", "ref": "801150"},
+      "tracking_exact": ["沪深300医药卫生指数", "中证全指医药卫生指数", "中证医药卫生指数"],
+      "watch_only": false
+    },
+    {
+      "id": "sw_food_beverage",
+      "name": "食品饮料",
+      "group": "industry",
+      "kind": "industry",
+      "benchmark": {"type": "sw", "ref": "801120"},
+      "tracking_exact": ["中证食品饮料指数", "细分食品", "国证食品饮料行业指数"],
+      "watch_only": false
+    },
+    {
+      "id": "theme_ai",
+      "name": "人工智能（观察名单）",
+      "group": "theme",
+      "kind": "theme",
+      "benchmark": null,
+      "tracking_exact": ["中证人工智能主题指数", "中证人工智能产业指数"],
+      "watch_only": true
+    },
+    {
+      "id": "theme_robotics",
+      "name": "机器人（观察名单）",
+      "group": "theme",
+      "kind": "theme",
+      "benchmark": null,
+      "tracking_exact": ["中证机器人指数"],
+      "watch_only": true
+    }
+  ]
+}

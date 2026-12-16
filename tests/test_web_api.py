@@ -312,6 +312,16 @@ def test_api_data_and_overview_decision_gold_blocker_contract(store, tmp_path, m
         assert decision_snap["data_quality"]["decision_ready"] is False
         assert "blockers" in decision_snap["data_quality"]
         assert "skipped" in decision_snap
+        advisory_path = snapshot_dir / "advisory.json"
+        assert advisory_path.exists()
+        advisory_snap = json.loads(advisory_path.read_text(encoding="utf-8"))
+        assert advisory_snap["schema"] == "advisory_snapshot.v1"
+        assert isinstance(advisory_snap["items"], list)
+        assert advisory_snap["items"]
+        assert isinstance(advisory_snap["summary"], dict)
+        assert advisory_snap["scope"]["produces_orders"] is False
+        assert advisory_snap["scope"]["affects_core_weight"] is False
+        assert advisory_snap["scope"]["enters_core_backtest"] is False
     assert policy["core"]["gold_commodity"]["target_weight"] == 0.05
 
 
