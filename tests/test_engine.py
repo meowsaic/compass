@@ -185,6 +185,73 @@ def test_stale_rate_input_blocks_rebalance() -> None:
         assert_input_fresh("10Y 国债收益率", tr_date, dates[-1], MAX_RATE_INPUT_STALE_DAYS)
 
 
+def _gold_panel_store(tmp_path):
+    """最小面板库：申万月度 + 国债长历史 + 标普，刻意不写 gold。"""
+    from compass.storage.repositories import Store
+
+    store = Store(tmp_path / "gold-panel.db")
+    store.init()
+    sw = pd.DataFrame({
+        "date": ["2026-10-31", "2026-11-30"],
+        "close": [100.0, 101.0],
+        "pe": [10.0, 10.1],
+        "pb": [1.0, 1.01],
+        "dy": [2.0, 2.0],
+    })
+    store.market.upsert_series("sw_monthly", "801050", sw, ["close", "pe", "pb", "dy"])
+    days = pd.date_range(end="2026-12-08", periods=1200, freq="D")
+    store.market.upsert_series(
+        "treasury_long", "",
+        pd.DataFrame({"date": days, "cn10y": 2.5, "cn2y": 1.8}), ["cn10y", "cn2y"],
+    )
+    spx_days = pd.date_range(end="2026-12-08", periods=90, freq="D")
+    store.market.upsert_series(
+        "spx", "",
+        pd.DataFrame({"date": spx_days, "close": 5000.0}), ["close"],
+    )
+    return store
+
+
+def test_build_panels_gold_missing_with_zero_weight_returns_nan_and_warning(tmp_path, capsys) -> None:
+    from compass.engine.panels import build_panels
+
+    store = _gold_panel_store(tmp_path)
+    cfg = {
+        "buckets": [
+            {"id": "gold", "base": 0.0, "min": 0.0, "max": 0.0, "members": []},
+            {"id": "commodity", "base": 0.0, "min": 0.0, "max": 0.0, "members": []},
+        ],
+        "instruments": [],
+    }
+    panels = build_panels(store, cfg)
+    assert "gold" in panels.ret.columns
+    assert panels.ret["gold"].isna().all()
+    assert panels.warnings and "gold" in panels.warnings[0]
+    assert "WARNING" in capsys.readouterr().out
+    # 权重为 0 时，不使用 gold 的回测可正常推进。
+    from compass.engine.backtest import run_static
+
+    series = run_static(
+        {"defensive": 1.0}, panels, start=str(panels.all_dates.min().date()),
+        rebalance_months=(10, 11), fee=False,
+    )
+    assert not series.empty and series.notna().all()
+
+
+def test_build_panels_gold_missing_with_positive_weight_raises_clear_error(tmp_path) -> None:
+    from compass.engine.panels import build_panels
+
+    store = _gold_panel_store(tmp_path)
+    cfg = {
+        "buckets": [
+            {"id": "gold", "base": 0.1, "min": 0.0, "max": 0.1, "members": []},
+        ],
+        "instruments": [],
+    }
+    with pytest.raises(ValueError, match="gold 缺失，禁止回测/建议"):
+        build_panels(store, cfg)
+
+
 @pytest.mark.integration
 def test_rebalance_records_actual_input_dates(db_store) -> None:
     from compass.config import load_config

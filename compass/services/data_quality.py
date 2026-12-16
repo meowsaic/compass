@@ -1,8 +1,11 @@
 """数据集目录、新鲜度、覆盖和抓取健康度。"""
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any
+
+import pandas as pd
 
 from compass.config import Config
 from compass.storage.repositories import Store
@@ -95,16 +98,484 @@ def _freshness_status(rows: int, issues: list[dict[str, Any]], age: int | None, 
 
 
 def _parse_date(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
     try:
-        return datetime.strptime(str(value)[:10], "%Y-%m-%d")
+        return datetime.strptime(text[:10], "%Y-%m-%d")
     except (TypeError, ValueError):
+        pass
+    # quotes.updated_at 等紧凑时间戳：YYYYMMDD[HHMMSS]
+    if len(text) >= 8 and text[:8].isdigit():
+        try:
+            return datetime.strptime(text[:8], "%Y%m%d")
+        except ValueError:
+            return None
+    try:
+        parsed = pd.to_datetime(text, errors="coerce")
+        return None if pd.isna(parsed) else parsed.to_pydatetime()
+    except Exception:  # noqa: BLE001
         return None
 
 
-def assess_data_quality(store: Store, config: Config | dict | None = None, *, now: datetime | None = None) -> dict[str, Any]:
-    """按数据集和标的给出可定位问题；now 可用于固定时钟测试。"""
+def _decision_policy(policy: dict[str, Any] | None = None) -> dict[str, Any]:
+    if isinstance(policy, dict):
+        return policy
+    try:
+        from compass.domain.decision.policy import load_decision_policy
+
+        return load_decision_policy()
+    except Exception:  # noqa: BLE001 - policy 不可读时退化为空规则
+        return {}
+
+
+def _load_input_frame(
+    store: Store,
+    dataset: str,
+    ref: str,
+    field: str,
+    cache: dict[tuple[str, str, str], pd.DataFrame],
+) -> pd.DataFrame:
+    key = (dataset, ref or "", field)
+    if key in cache:
+        return cache[key]
+    try:
+        frame = store.market.load_series(
+            dataset,
+            ref=ref,
+            fields=[field],
+            with_release=True,
+        )
+    except Exception:  # noqa: BLE001 - 可选输入缺失按空帧处理
+        frame = pd.DataFrame()
+    if frame is None or frame.empty:
+        result = pd.DataFrame(columns=["date", "value", "available_date"])
+    else:
+        result = frame.copy()
+        result["date"] = pd.to_datetime(result["date"], errors="coerce")
+        if "available_date" in result.columns:
+            result["available_date"] = pd.to_datetime(result["available_date"], errors="coerce")
+        else:
+            result["available_date"] = result["date"]
+        result["available_date"] = result["available_date"].fillna(result["date"])
+        result["value"] = pd.to_numeric(result["value"], errors="coerce")
+        result = result.dropna(subset=["date", "value"]).sort_values(["date", "available_date"])
+    cache[key] = result
+    return result
+
+
+def _input_metrics(frame: pd.DataFrame, current: datetime) -> dict[str, Any]:
+    """按今天截断后的最新值、可用日龄、月份数与历史行数。"""
+    cutoff = pd.Timestamp(current).normalize()
+    if frame is None or frame.empty:
+        return {
+            "rows": 0, "months": 0, "latest_value": None,
+            "latest_date": None, "latest_available": None, "age_days": None,
+            "latest_raw_date": None, "is_current_period": False, "future_date": False,
+        }
+    dates = pd.to_datetime(frame["date"], errors="coerce")
+    available = pd.to_datetime(frame["available_date"], errors="coerce").fillna(dates)
+    raw_latest = dates.max()
+    valid = frame[(dates <= cutoff) & (available <= cutoff)]
+    if valid.empty:
+        return {
+            "rows": 0, "months": 0, "latest_value": None,
+            "latest_date": None, "latest_available": None, "age_days": None,
+            "latest_raw_date": None if pd.isna(raw_latest) else raw_latest, "is_current_period": False,
+            "future_date": bool(pd.notna(raw_latest) and raw_latest > cutoff),
+        }
+    valid_dates = pd.to_datetime(valid["date"])
+    valid_available = pd.to_datetime(valid["available_date"]).fillna(valid_dates)
+    latest_date = valid_dates.max()
+    latest_available = valid_available.max()
+    age = (cutoff - latest_available.normalize()).days
+    return {
+        "rows": int(len(valid)),
+        "months": int(valid_dates.dt.to_period("M").nunique()),
+        "latest_value": float(pd.to_numeric(valid["value"], errors="coerce").iloc[-1]),
+        "latest_date": latest_date,
+        "latest_available": latest_available,
+        "age_days": int(age),
+        "latest_raw_date": None if pd.isna(raw_latest) else raw_latest,
+        "is_current_period": bool(
+            pd.notna(raw_latest) and raw_latest.to_period("M") >= cutoff.to_period("M")
+        ),
+        "future_date": bool(pd.notna(raw_latest) and raw_latest > cutoff),
+    }
+
+
+def _assess_decision_inputs(
+    store: Store,
+    config: dict[str, Any],
+    policy: dict[str, Any],
+    current: datetime,
+) -> dict[str, Any]:
+    """按决策实际输入评估可决策性；与分析层旧门禁（critical 数据集）分离。
+
+    - 阻断级（blockers）：ERP 的 PE/10Y 缺失/超龄/历史不足、趋势或风险状态
+      核心指数缺失/超龄/历史不足、赔率六项全部不可用、显式正权重时 gold 缺失、
+      有持仓时核心 ETF 缺价。
+    - 警告级（warnings）：pb_median 缺失、fund_issuance 历史不足/未完成月、
+      单项赔率缺失/超龄/历史不足、gold 权重 0 时缺失、价格/净值缺失（无持仓）、
+      风险状态波动率历史不足等；警告不阻断决策但必须可见。
+    """
+    cache: dict[tuple[str, str, str], pd.DataFrame] = {}
+    blockers: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    today_str = current.date().isoformat()
+
+    def record(
+        severity: str,
+        code: str,
+        input_key: str,
+        dataset: str,
+        ref: str,
+        field: str,
+        date: Any,
+        message: str,
+    ) -> None:
+        item = {
+            "code": code,
+            "severity": severity,
+            "input": input_key,
+            "dataset": dataset,
+            "ref": ref,
+            "field": field,
+            "date": None if date is None else str(date)[:10],
+            "message": message,
+        }
+        (blockers if severity == "error" else warnings).append(item)
+
+    def frame_for(dataset: str, ref: str, field: str) -> pd.DataFrame:
+        return _load_input_frame(store, dataset, ref, field, cache)
+
+    # 1) 赔率六项（policy.odds.indicators）
+    odds_cfg = policy.get("odds") or {}
+    min_months = int(odds_cfg.get("min_months", 36))
+    specs = list(odds_cfg.get("indicators") or [])
+    odds_usable = 0
+    for spec in specs:
+        key = str(spec.get("key") or "")
+        dataset = str(spec.get("dataset") or "")
+        ref = str(spec.get("ref") or "")
+        field = str(spec.get("field") or "value")
+        frame = frame_for(dataset, ref, field)
+        used_dataset, used_field = dataset, field
+        if frame.empty and spec.get("fallback_dataset"):
+            used_dataset = str(spec["fallback_dataset"])
+            used_field = str(spec.get("fallback_field") or field)
+            frame = frame_for(used_dataset, str(spec.get("fallback_ref") or ""), used_field)
+        metrics = _input_metrics(frame, current)
+        max_age = spec.get("max_age_days")
+        transform = str(spec.get("transform") or "")
+        required_months = min_months + (12 if transform == "yoy12" else 0)
+        if key == "pb_median" and (metrics["rows"] == 0 or metrics["latest_value"] is None):
+            record(
+                "warning", "missing_indicator", key, used_dataset, ref, used_field, None,
+                "pb_median 缺失：赔率分按 6 项权重保守计算（缺失项不插补、不按可得权重归一化）",
+            )
+            continue
+        if metrics["rows"] == 0 or metrics["latest_value"] is None:
+            record(
+                "warning", "missing_indicator", key, used_dataset, ref, used_field, None,
+                f"{key} 缺失：无可用观测（赔率分按 6 项权重保守计算）",
+            )
+            continue
+        if key == "fund_issuance" and metrics["is_current_period"]:
+            record(
+                "warning", "partial_month", key, used_dataset, ref, used_field,
+                metrics["latest_raw_date"],
+                f"fund_issuance 最新月 {pd.Timestamp(metrics['latest_raw_date']).date()} "
+                f"为未完成月/未来日期（今天 {today_str}），应排除在正式序列外",
+            )
+        if metrics["age_days"] is not None and max_age is not None and metrics["age_days"] > int(max_age):
+            record(
+                "warning", "stale_indicator", key, used_dataset, ref, used_field,
+                metrics["latest_available"],
+                f"{key} 最新可用日 {pd.Timestamp(metrics['latest_available']).date()} "
+                f"已 {metrics['age_days']} 天未更新（阈值 {int(max_age)} 天）",
+            )
+            continue
+        history_ok = metrics["months"] >= required_months
+        short_fund = key == "fund_issuance" and metrics["months"] < 60
+        if not history_ok or short_fund:
+            need = required_months
+            note = "（接口仅保留近三年，历史较短）" if key == "fund_issuance" else ""
+            record(
+                "warning", "insufficient_history", key, used_dataset, ref, used_field,
+                metrics["latest_available"],
+                f"{key} 历史不足：仅 {metrics['months']} 个月（建议/需要至少 {max(need, 60 if short_fund else need)} 个月）{note}",
+            )
+            if history_ok:
+                odds_usable += 1
+            continue
+        odds_usable += 1
+    if specs and odds_usable == 0:
+        record(
+            "error", "odds_unavailable", "odds", "lg_valuation", "", "", None,
+            "赔率六项指标均不可用（缺失/超龄/历史不足），无法计算赔率分",
+        )
+
+    # 2) ERP：沪深300 PE 与 10Y 国债
+    erp_cfg = policy.get("erp") or {}
+    erp_min_months = int(erp_cfg.get("min_months", 36))
+    pe_max_age = int(erp_cfg.get("pe_max_age_days", 60))
+    y10_max_age = int(erp_cfg.get("y10_max_age_days", 15))
+    pe_dataset = str(erp_cfg.get("pe_dataset") or "cs_index_long")
+    pe_ref = str(erp_cfg.get("pe_ref") or "000300")
+    pe_field = str(erp_cfg.get("pe_field") or "pe")
+    pe_frame = frame_for(pe_dataset, pe_ref, pe_field)
+    pe_metrics = _input_metrics(pe_frame, current)
+    pe_ok = bool(
+        pe_metrics["rows"] > 0
+        and pe_metrics["latest_value"] is not None
+        and pe_metrics["latest_value"] > 0
+        and (pe_metrics["age_days"] is None or pe_metrics["age_days"] <= pe_max_age)
+    )
+    pe_history_ok = pe_metrics["months"] >= erp_min_months
+    if not pe_ok:
+        reason = (
+            f"已 {pe_metrics['age_days']} 天未更新（阈值 {pe_max_age} 天）"
+            if pe_metrics["rows"] > 0 and pe_metrics["age_days"] is not None and pe_metrics["age_days"] > pe_max_age
+            else "无有效正值"
+        )
+        fallback_ok = False
+        fb_frame = pd.DataFrame()
+        if erp_cfg.get("pe_fallback_dataset"):
+            fb_dataset = str(erp_cfg["pe_fallback_dataset"])
+            fb_ref = str(erp_cfg.get("pe_fallback_ref") or pe_ref)
+            fb_field = str(erp_cfg.get("pe_fallback_field") or "static_pe")
+            fb_frame = frame_for(fb_dataset, fb_ref, fb_field)
+            fb_metrics = _input_metrics(fb_frame, current)
+            fallback_ok = bool(
+                fb_metrics["rows"] > 0
+                and fb_metrics["latest_value"] is not None
+                and fb_metrics["latest_value"] > 0
+                and (fb_metrics["age_days"] is None or fb_metrics["age_days"] <= pe_max_age)
+                and fb_metrics["months"] >= erp_min_months
+            )
+            if fallback_ok:
+                pe_metrics = fb_metrics
+                pe_history_ok = True
+                record(
+                    "warning", "erp_pe_fallback", "erp.pe", fb_dataset, fb_ref, fb_field,
+                    fb_metrics["latest_available"],
+                    f"沪深300 主 PE 不可用（{reason}），暂由乐咕静态 PE 兜底",
+                )
+        if not pe_ok and not fallback_ok:
+            record(
+                "error", "erp_pe_unavailable", "erp.pe", pe_dataset, pe_ref, pe_field,
+                pe_metrics["latest_available"],
+                f"ERP 的沪深300 PE 不可用：{reason}",
+            )
+    if pe_metrics["rows"] > 0 and not pe_history_ok:
+        record(
+            "error", "erp_history_insufficient", "erp.pe", pe_dataset, pe_ref, pe_field,
+            pe_metrics["latest_available"],
+            f"ERP 的 PE 历史不足：仅 {pe_metrics['months']} 个月（至少 {erp_min_months} 个月）",
+        )
+
+    y10_dataset = str(erp_cfg.get("y10_dataset") or "treasury_long")
+    y10_ref = str(erp_cfg.get("y10_ref") or "")
+    y10_field = str(erp_cfg.get("y10_field") or "cn10y")
+    y10_metrics = _input_metrics(frame_for(y10_dataset, y10_ref, y10_field), current)
+    if y10_metrics["rows"] == 0 or y10_metrics["latest_value"] is None:
+        record(
+            "error", "erp_y10_unavailable", "erp.y10", y10_dataset, y10_ref, y10_field,
+            None, f"ERP 的 10Y 国债缺失（{y10_dataset}/{y10_field}）",
+        )
+    elif y10_metrics["age_days"] is not None and y10_metrics["age_days"] > y10_max_age:
+        record(
+            "error", "erp_y10_stale", "erp.y10", y10_dataset, y10_ref, y10_field,
+            y10_metrics["latest_available"],
+            f"ERP 的 10Y 国债已 {y10_metrics['age_days']} 天未更新（阈值 {y10_max_age} 天）",
+        )
+    elif y10_metrics["months"] < erp_min_months:
+        record(
+            "error", "erp_history_insufficient", "erp.y10", y10_dataset, y10_ref, y10_field,
+            y10_metrics["latest_available"],
+            f"ERP 的 10Y 国债历史不足：仅 {y10_metrics['months']} 个月（至少 {erp_min_months} 个月）",
+        )
+
+    # 3) 趋势 / 4) 风险状态：同一核心指数收盘价来源
+    def index_metrics(cfg: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
+        source = str(cfg.get("source") or "cs_index_long")
+        field = str(cfg.get("field") or "close")
+        primary_ref = str(cfg.get("ref") or "000985")
+        frame = frame_for(source, primary_ref, field)
+        metrics = _input_metrics(frame, current)
+        if metrics["rows"] == 0 and cfg.get("fallback_ref"):
+            fallback_ref = str(cfg["fallback_ref"])
+            frame = frame_for(source, fallback_ref, field)
+            metrics = _input_metrics(frame, current)
+            return source, fallback_ref, field, metrics
+        return source, primary_ref, field, metrics
+
+    trend_cfg = policy.get("trend") or {}
+    trend_source, trend_ref, trend_field, trend_metrics = index_metrics(trend_cfg)
+    trend_max_age = int(trend_cfg.get("max_age_days", 10))
+    windows = []
+    for comp in trend_cfg.get("components") or []:
+        for key in ("window", "slow", "fast"):
+            if comp.get(key):
+                windows.append(int(comp[key]))
+    trend_need = max(windows) if windows else 200
+    if trend_metrics["rows"] == 0:
+        record(
+            "error", "trend_unavailable", "trend", trend_source, trend_ref, trend_field,
+            None, f"趋势输入缺失：{trend_source}/{trend_ref} 无收盘价",
+        )
+    elif trend_metrics["age_days"] is not None and trend_metrics["age_days"] > trend_max_age:
+        record(
+            "error", "trend_stale", "trend", trend_source, trend_ref, trend_field,
+            trend_metrics["latest_available"],
+            f"趋势输入已 {trend_metrics['age_days']} 天未更新（阈值 {trend_max_age} 天）",
+        )
+    elif trend_metrics["rows"] < trend_need:
+        record(
+            "error", "trend_history_insufficient", "trend", trend_source, trend_ref, trend_field,
+            trend_metrics["latest_available"],
+            f"趋势输入历史不足：{trend_metrics['rows']} 个交易日（至少 {trend_need} 个）",
+        )
+
+    risk_cfg = policy.get("risk_state") or {}
+    risk_source, risk_ref, risk_field, risk_metrics = index_metrics(risk_cfg)
+    risk_max_age = int(risk_cfg.get("max_age_days", 10))
+    dd_min = int(risk_cfg.get("drawdown_min_periods", 60))
+    vol_min = int(risk_cfg.get("vol_min_periods", 252))
+    if risk_metrics["rows"] == 0:
+        record(
+            "error", "risk_state_unavailable", "risk_state", risk_source, risk_ref, risk_field,
+            None, f"风险状态输入缺失：{risk_source}/{risk_ref} 无收盘价",
+        )
+    elif risk_metrics["age_days"] is not None and risk_metrics["age_days"] > risk_max_age:
+        record(
+            "error", "risk_state_stale", "risk_state", risk_source, risk_ref, risk_field,
+            risk_metrics["latest_available"],
+            f"风险状态输入已 {risk_metrics['age_days']} 天未更新（阈值 {risk_max_age} 天）",
+        )
+    elif risk_metrics["rows"] < dd_min:
+        record(
+            "error", "risk_state_history_insufficient", "risk_state", risk_source, risk_ref, risk_field,
+            risk_metrics["latest_available"],
+            f"风险状态回撤历史不足：{risk_metrics['rows']} 个交易日（至少 {dd_min} 个）",
+        )
+    elif risk_metrics["rows"] < vol_min:
+        record(
+            "warning", "risk_state_history_partial", "risk_state", risk_source, risk_ref, risk_field,
+            risk_metrics["latest_available"],
+            f"风险状态波动率历史不足：{risk_metrics['rows']} 个交易日（至少 {vol_min} 个），当前仅回撤分可用",
+        )
+
+    # 5) gold：权重为 0 时缺失只警告，正权重时阻断
+    from compass.engine.panels import gold_commodity_target_weight
+
+    gold_weight = gold_commodity_target_weight(config, policy)
+    gold_metrics = _input_metrics(frame_for("gold", "", "close"), current)
+    if gold_metrics["rows"] == 0:
+        if gold_weight > 0:
+            record(
+                "error", "gold_missing", "gold", "gold", "", "close", None,
+                "gold 缺失，禁止回测/建议：黄金/商品目标权重 > 0（不允许用其他品种冒充上金所）",
+            )
+        else:
+            record(
+                "warning", "gold_missing_weight_zero", "gold", "gold", "", "close", None,
+                "gold 缺失，但黄金/商品目标权重为 0：不阻断决策/回测（禁止用其他品种冒充上金所）",
+            )
+    elif gold_metrics["age_days"] is not None and gold_metrics["age_days"] > 45:
+        severity = "error" if gold_weight > 0 else "warning"
+        record(
+            severity, "gold_stale", "gold", "gold", "", "close", gold_metrics["latest_available"],
+            f"gold 已 {gold_metrics['age_days']} 天未更新（阈值 45 天，权重 {gold_weight:g}）",
+        )
+
+    # 6) 价格/净值：核心 ETF 报价或历史价格数据集
+    prices_cfg = policy.get("prices") or {}
+    price_max_age = int(prices_cfg.get("max_age_days", 5))
+    history_datasets = [str(item) for item in prices_cfg.get("history_datasets") or []]
+    core_codes = {
+        str(etf.get("code") or "")
+        for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity")
+        for etf in ((policy.get("core") or {}).get(bucket_id) or {}).get("etfs") or []
+        if etf.get("enabled", True) and etf.get("code")
+    }
+    fresh_codes: set[str] = set()
+    quote_count = 0
+    try:
+        quotes = store.portfolio.quotes()
+    except Exception:  # noqa: BLE001
+        quotes = {}
+    for key, quote in quotes.items():
+        if quote.price is None or quote.price <= 0:
+            continue
+        quote_day = _parse_date(quote.updated_at)
+        if quote_day is None:
+            continue
+        quote_date = quote_day.date()
+        if quote_date > current.date():
+            continue
+        age = (current.date() - quote_date).days
+        if age <= price_max_age:
+            code = str(quote.code or key)
+            fresh_codes.add(code)
+            quote_count += 1
+    for dataset in history_datasets:
+        for ref, row in (store.market.coverage_map().get(dataset) or {}).items():
+            if not row.get("last_date"):
+                continue
+            last = _parse_date(row["last_date"])
+            if last is None or last.date() > current.date():
+                continue
+            if (current.date() - last.date()).days <= price_max_age:
+                match = re.search(r"(\d{6})", str(ref))
+                if match:
+                    fresh_codes.add(match.group(1))
+    missing_prices = sorted(code for code in core_codes if code not in fresh_codes)
+    try:
+        has_transactions = bool(store.portfolio.transactions())
+    except Exception:  # noqa: BLE001
+        has_transactions = False
+    if not fresh_codes and quote_count == 0:
+        record(
+            "warning", "prices_missing", "prices", "quotes", "", "", None,
+            f"价格/净值缺失：quotes 与 {history_datasets or ['history']} 均无近 {price_max_age} 天数据",
+        )
+    elif missing_prices:
+        severity = "error" if has_transactions else "warning"
+        record(
+            severity, "price_missing_codes", "prices", "quotes", "", "", None,
+            f"核心 ETF 缺少近 {price_max_age} 天价格/净值：{', '.join(missing_prices)}",
+        )
+
+    return {
+        "decision_ready": not blockers,
+        "blockers": blockers,
+        "warnings": warnings,
+    }
+
+
+def assess_data_quality(
+    store: Store,
+    config: Config | dict | None = None,
+    *,
+    now: datetime | None = None,
+    policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """按数据集和标的给出可定位问题；now 可用于固定时钟测试。
+
+    返回两套 READY 语义（不可混用）：
+
+    - ``analysis_ready``：旧 analysis 门禁口径（critical 数据集无 error），
+      ``run_update`` 以它决定是否重算分析产物。
+    - ``decision_ready``：新决策输入门禁口径，按决策层实际输入（赔率 6 项、
+      ERP 的 PE/10Y、趋势、风险状态、价格/净值、gold 权重）判定；缺失/超龄/
+      历史不足分别列为 ``blockers``/``warnings``。它不阻断 analysis 重算，
+      前端/调用方若展示决策建议应以它为准。
+    """
     current = now or datetime.now()
     cfg = config.raw if isinstance(config, Config) else (config or {})
+    policy_obj = _decision_policy(policy)
     core_refs = {
         str(m.get("ref", "")).split(":", 1)[1]
         for b in cfg.get("buckets", []) for m in b.get("members", [])
@@ -143,6 +614,35 @@ def assess_data_quality(store: Store, config: Config | dict | None = None, *, no
             severity = "error" if definition["critical"] else "warning"
             issue = {"code": code, "severity": severity, "message": f"最后日期 {info.last_date}，已 {age} 天未更新（阈值 {max_age} 天）", "ref": "", "last_date": info.last_date}
             issues.append(issue)
+        if last is not None and last.date() > current.date():
+            # 未来日期会让 age_days 变成负数并掩盖陈旧；单列告警/错误。
+            severity = "error" if definition["critical"] else "warning"
+            issues.append({
+                "code": "future_date",
+                "severity": severity,
+                "ref": "",
+                "last_date": info.last_date,
+                "message": (
+                    f"最后日期 {info.last_date} 晚于今天 {current.date()}，"
+                    "疑似未来日期或未完成月被打成期末标签"
+                ),
+            })
+        elif (
+            info.key == "fund_issuance"
+            and last is not None
+            and last.date().year == current.date().year
+            and last.date().month == current.date().month
+        ):
+            issues.append({
+                "code": "partial_month",
+                "severity": "warning",
+                "ref": "",
+                "last_date": info.last_date,
+                "message": (
+                    f"最新月 {info.last_date} 为当前未完成月（今天 {current.date()}），"
+                    "应显式标 is_partial 并排除在正式序列外"
+                ),
+            })
 
         log = latest_logs.get(info.key)
         if log and log.get("status") == "failed":
@@ -334,11 +834,27 @@ def assess_data_quality(store: Store, config: Config | dict | None = None, *, no
     items.sort(key=lambda d: (category_rank.get(str(d.get("category") or "其他"), len(CATEGORY_ORDER)), str(d.get("key"))))
 
     blocking = [i for i in issue_rows if i["severity"] == "error"]
+    analysis_ready = not blocking
+    decision = _assess_decision_inputs(store, cfg, policy_obj, current)
     return {
         "checked_at": current.isoformat(timespec="seconds"),
-        "decision_ready": not blocking,
+        "analysis_ready": analysis_ready,
+        "decision_ready": decision["decision_ready"],
+        # blockers/warnings 属于新决策输入门禁；issues 仍保留分析层全量数据集问题。
+        "blockers": decision["blockers"],
+        "warnings": decision["warnings"],
+        "readiness_note": {
+            "analysis_ready": "旧 analysis 门禁（critical 数据集无 error），run_update 用它阻断分析",
+            "decision_ready": "新决策输入门禁（赔率/ERP/趋势/风险状态/价格净值/gold），不阻断 analysis 重算",
+        },
         "status": "error" if blocking else ("warning" if issue_rows else "ok"),
+        "analysis_status": "error" if blocking else ("warning" if issue_rows else "ok"),
+        "decision_status": (
+            "error" if decision["blockers"] else ("warning" if decision["warnings"] else "ok")
+        ),
         "blocking_issue_count": len(blocking),
+        "decision_blocker_count": len(decision["blockers"]),
+        "decision_warning_count": len(decision["warnings"]),
         "issue_count": len(issue_rows),
         "issues": issue_rows,
         "datasets": items,

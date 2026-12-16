@@ -128,6 +128,54 @@ def blend_pe_erp(cs: pd.DataFrame, lg: pd.DataFrame) -> pd.DataFrame:
     return out[["date", "close", "pe", "pe_erp", "name"]]
 
 
+def _positive_float(value: object) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if number > 0 else 0.0
+
+
+def gold_commodity_target_weight(config: dict | None, policy: dict | None = None) -> float:
+    """黄金/商品目标权重：配置桶 base/目标权重 + 决策 policy gold_commodity。
+
+    当前默认配置 gold/commodity 均为 0，且黄金/商品 ETF 未启用；只有显式配置
+    正权重时才要求 gold 长历史必须存在。两边取和只用于判断是否 > 0，不参与
+    任何权重计算。
+    """
+    total = 0.0
+    for bucket in (config or {}).get("buckets", []):
+        bucket_id = str(bucket.get("id") or bucket.get("key") or bucket.get("bucket") or "")
+        if bucket_id not in ("gold", "commodity", "gold_commodity"):
+            continue
+        total += max(
+            (_positive_float(bucket.get(key)) for key in ("base", "target_weight", "weight")),
+            default=0.0,
+        )
+    for instrument in (config or {}).get("instruments", []):
+        if (
+            str(instrument.get("bucket") or "") in ("gold", "commodity", "gold_commodity")
+            and instrument.get("active", True)
+        ):
+            total += _positive_float(instrument.get("weight"))
+    if policy is None:
+        try:
+            from compass.domain.decision.policy import load_decision_policy
+
+            policy = load_decision_policy()
+        except Exception:  # noqa: BLE001 - policy 不可用时按配置判断
+            policy = {}
+    gold_commodity = ((policy or {}).get("core") or {}).get("gold_commodity") or {}
+    total += max(
+        (
+            _positive_float(gold_commodity.get("target_weight")),
+            _positive_float(gold_commodity.get("default_weight")),
+        ),
+        default=0.0,
+    )
+    return total
+
+
 def build_panels(
     store: Store,
     config: dict | None = None,
@@ -135,6 +183,7 @@ def build_panels(
     patch_pe: bool = True,
 ) -> Panels:
     """构建回测面板；sw_monthly 可显式传入（测试/研究）。"""
+    warnings: list[str] = []
     sw = sw_monthly if sw_monthly is not None else sw_frame(store)
     if sw is None or sw.empty:
         raise RuntimeError("[面板] 申万月度数据为空，无法构建回测面板")
@@ -189,7 +238,28 @@ def build_panels(
     # 显式 fill_method=None：pandas 默认 pad 会把内部缺失月伪装成 0 收益。
     spx_ret = to_monthly(spx, "close").pct_change(fill_method=None)
     ov_ret = spx_ret
-    gold_ret = to_monthly(gold, "close").pct_change(fill_method=None)
+    gold_missing = (
+        gold.empty
+        or "close" not in gold.columns
+        or pd.to_numeric(gold["close"], errors="coerce").dropna().empty
+    )
+    if gold_missing:
+        gold_weight = gold_commodity_target_weight(config)
+        if gold_weight > 0:
+            raise ValueError(
+                "gold 缺失，禁止回测/建议：黄金/商品目标权重 > 0，"
+                "但 gold 长历史为 0 行；请补齐上金所/黄金数据，或显式把权重设为 0。"
+                "禁止用其他品种冒充上金所数据。"
+            )
+        warning = (
+            "gold 缺失，但黄金/商品目标权重为 0：返回全 NaN 的 gold 收益列，"
+            "不参与回测/建议（禁止用其他品种冒充上金所）"
+        )
+        warnings.append(warning)
+        log(f"[面板] WARNING: {warning}")
+        gold_ret = pd.Series(float("nan"), index=sw_close.index, dtype=float)
+    else:
+        gold_ret = to_monthly(gold, "close").pct_change(fill_method=None)
     soy = store.market.load_frame("soybean", ref="").reset_index()
     soy_ret = to_monthly(soy, "close").pct_change(fill_method=None) if not soy.empty else None
 
@@ -219,6 +289,7 @@ def build_panels(
         ret=ret,
         all_dates=all_dates,
         pe_source=pe_source,
+        warnings=warnings,
     )
 
 

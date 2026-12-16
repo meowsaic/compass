@@ -120,12 +120,94 @@ def test_fund_issuance_aggregates_by_found_date() -> None:
             "基金类型": ["股票型", "债券型", "混合型"],
         }
     )
-    out = fund_issuance.parse_fund_issuance(raw)
+    out = fund_issuance.parse_fund_issuance(raw, today="2026-12-17")
     jan = out[out["date"] == pd.Timestamp("2026-01-31")].iloc[0]
     assert jan["shares_all"] == 30.0
     assert jan["shares_equity"] == 10.0
     assert jan["count_equity"] == 1
     assert jan["release_date"] == pd.Timestamp("2026-02-01")
+    assert not bool(jan["is_partial"])
+
+
+def test_fund_issuance_incomplete_month_is_partial_and_not_monthend() -> None:
+    raw = pd.DataFrame(
+        {
+            "成立日期": ["2026-11-05", "2026-12-05", "2026-12-10"],
+            "募集份额": [10.0, 20.0, 30.0],
+            "基金类型": ["股票型", "股票型", "混合型"],
+        }
+    )
+    today = "2026-12-17"
+    out = fund_issuance.parse_fund_issuance(raw, today=today)
+    nov = out[out["date"] == pd.Timestamp("2026-11-30")].iloc[0]
+    assert not bool(nov["is_partial"])
+    assert nov["release_date"] == pd.Timestamp("2026-12-01")
+    assert nov["release_date"] == nov["date"] + pd.Timedelta(days=1)
+
+    partial = out[out["is_partial"]].iloc[0]
+    # 未完成月不打月末标签，且 release_date 不得晚于今天。
+    assert partial["date"] == pd.Timestamp("2026-12-10")
+    assert partial["date"] != pd.Timestamp("2026-12-31")
+    assert partial["release_date"] == pd.Timestamp(today)
+    assert partial["release_date"] <= pd.Timestamp(today)
+    assert partial["release_date"] >= partial["date"]
+
+
+def test_fund_issuance_release_date_never_after_today() -> None:
+    raw = pd.DataFrame(
+        {
+            "成立日期": ["2026-12-17", "2026-12-18"],
+            "募集份额": [5.0, 9.0],
+            "基金类型": ["股票型", "股票型"],
+        }
+    )
+    today = "2026-12-17"
+    out = fund_issuance.parse_fund_issuance(raw, today=today)
+    assert len(out) == 1
+    row = out.iloc[0]
+    assert bool(row["is_partial"])
+    assert row["shares_all"] == 5.0  # 未来成立记录被忽略
+    assert row["release_date"] <= pd.Timestamp(today)
+    assert row["date"] <= pd.Timestamp(today)
+
+
+def test_fund_issuance_refresh_excludes_partial_month_and_future_rows(tmp_path, monkeypatch) -> None:
+    import sys
+    import types
+
+    store = _store(tmp_path)
+    today = pd.Timestamp.now().normalize()
+    prev_month_end = (today.replace(day=1) - pd.Timedelta(days=1)).normalize()
+    raw = pd.DataFrame(
+        {
+            "成立日期": [
+                (prev_month_end - pd.Timedelta(days=10)).strftime("%Y-%m-%d"),
+                prev_month_end.strftime("%Y-%m-%d"),
+                today.strftime("%Y-%m-%d"),
+            ],
+            "募集份额": [10.0, 20.0, 5.0],
+            "基金类型": ["股票型", "股票型", "混合型"],
+        }
+    )
+    # 模拟旧版本已写入的未来月末标签，刷新后应被清理。
+    future_label = (today.replace(day=1) + pd.offsets.MonthEnd(0)).normalize()
+    store.market.upsert_series(
+        "fund_issuance", "",
+        pd.DataFrame({"date": [future_label], "shares_equity": [999.0]}),
+        ["shares_equity"],
+    )
+    monkeypatch.setitem(
+        sys.modules, "akshare",
+        types.SimpleNamespace(fund_new_found_em=lambda: raw),
+    )
+    count = fund_issuance.refresh(store)
+    assert count == 3  # 仅完整月写入，3 个字段 × 1 个完整月
+    frame = store.market.load_frame("fund_issuance", "")
+    assert frame.index.max() == prev_month_end
+    long = store.market.load_series("fund_issuance", "", with_release=True)
+    assert (long["date"] <= today).all()
+    assert (long["available_date"] <= today).all()
+    assert not (long["date"] > today).any()
 
 
 # ---------------------------------------------------------------------------

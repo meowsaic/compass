@@ -692,19 +692,34 @@ def test_build_raw_sees_stale_cs_pe_instead_of_fresh_legulegu_fallback(store) ->
         build_raw(store, load_config())
 
 
-def _quality_payload(*, blocked: bool) -> dict:
+def _quality_payload(*, blocked: bool, decision_ready: bool | None = None) -> dict:
     issues = []
     if blocked:
         issues.append({
             "dataset": "treasury", "ref": "", "code": "stale", "field": None,
             "severity": "error", "last_date": "2026-01-01", "message": "10Y 国债已 300 天未更新",
         })
+    decision = (not blocked) if decision_ready is None else decision_ready
+    blockers = [] if decision else [{
+        "input": "erp.y10", "dataset": "treasury_long", "ref": "", "field": "cn10y",
+        "code": "erp_y10_stale", "severity": "error", "message": "10Y 国债已超龄",
+    }]
+    warnings = [{
+        "input": "gold", "dataset": "gold", "ref": "", "field": "close",
+        "code": "gold_missing_weight_zero", "severity": "warning", "message": "gold 缺失但权重为 0",
+    }]
     return {
         "checked_at": "2026-12-14T12:00:00",
-        "decision_ready": not blocked,
+        "analysis_ready": not blocked,
+        "decision_ready": decision,
+        "blockers": blockers,
+        "warnings": warnings,
         "status": "error" if blocked else "ok",
+        "decision_status": "error" if blockers else "warning",
         "issue_count": len(issues),
         "blocking_issue_count": len(issues),
+        "decision_blocker_count": len(blockers),
+        "decision_warning_count": len(warnings),
         "issues": issues,
         "datasets": [],
         "definitions": {},
@@ -738,3 +753,28 @@ def test_run_update_writes_analysis_when_ready(store, monkeypatch) -> None:
     analysis = upd.run_update(store, config, fetch=False, log=lambda message: None)
     assert analysis["erp"] == 1.0
     assert store.artifacts.get("analysis") is not None
+
+
+def test_run_update_uses_analysis_ready_not_decision_ready(store, monkeypatch) -> None:
+    """决策门禁失败（如 pb_median 缺失）不能误阻断 analysis 重算。"""
+    from compass.services import update as upd
+
+    config = load_config()
+    monkeypatch.setattr(upd, "build_raw", lambda s, c: {"as_of": {"sw": "2026-12-11"}})
+    monkeypatch.setattr(
+        upd, "build_analysis",
+        lambda raw, cfg: {"erp": 1.0, "equity_target": 0.5, "as_of": {"sw": "2026-12-11"}},
+    )
+    monkeypatch.setattr(
+        upd, "assess_data_quality",
+        lambda s, c: _quality_payload(blocked=False, decision_ready=False),
+    )
+    monkeypatch.setattr(upd, "data_snapshot", lambda s: {})
+    monkeypatch.setattr(upd, "erp_diagnostics", lambda s: {})
+    analysis = upd.run_update(store, config, fetch=False, log=lambda message: None)
+    assert analysis["erp"] == 1.0
+    saved = store.artifacts.get("analysis")
+    assert saved is not None
+    assert saved["data_quality"]["analysis_ready"] is True
+    assert saved["data_quality"]["decision_ready"] is False
+    assert saved["data_quality"]["blockers"]
