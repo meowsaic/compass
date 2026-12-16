@@ -52,6 +52,9 @@ def _clean_obs(
     avail = avail.fillna(dates) + pd.Timedelta(days=int(lag_days))
     values = pd.to_numeric(work["value"], errors="coerce")
     out = pd.DataFrame({"date": dates, "value": values, "available_date": avail})
+    extra_columns = [col for col in ("ref", "field") if col in work.columns]
+    for col in extra_columns:
+        out[col] = work[col]
     out = out.replace([np.inf, -np.inf], np.nan).dropna(subset=["date", "available_date", "value"])
     if not math.isclose(scale, 1.0):
         out["value"] = out["value"] * float(scale)
@@ -59,10 +62,13 @@ def _clean_obs(
         cutoff = pd.Timestamp(as_of).normalize()
         out = out[(out["date"] <= cutoff) & (out["available_date"] <= cutoff)]
     if out.empty:
-        return pd.DataFrame(columns=columns)
-    out = out.sort_values(["available_date", "date", "value"])
-    out = out.drop_duplicates(subset=["available_date"], keep="last")
-    return out[columns].reset_index(drop=True)
+        return pd.DataFrame(columns=columns + extra_columns)
+    # 业务键去重：同一报告期/指标按最新可用日保留，不按 value 大小排序，
+    # 且同一天可用的不同报告期/指标不会被误删。
+    business_key = ["date", *extra_columns]
+    out = out.sort_values(["available_date", "date"], kind="mergesort")
+    out = out.drop_duplicates(subset=business_key, keep="last")
+    return out[columns + extra_columns].reset_index(drop=True)
 
 
 def _decision_calendar(

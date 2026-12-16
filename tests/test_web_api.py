@@ -38,6 +38,23 @@ def test_health_and_empty_read_models(client) -> None:
     assert client.get("/api/data").status_code == 200
 
 
+def test_config_exposes_decision_policy_fingerprint_and_conflicts(client) -> None:
+    from compass.domain.decision import decision_policy_fingerprint, load_decision_policy
+
+    response = client.get("/api/config")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["decision_policy_fingerprint"] == decision_policy_fingerprint(load_decision_policy())
+    assert body["decision_policy_error"] is None
+    conflicts = body["config_conflicts"]
+    assert isinstance(conflicts, list)
+    assert any(
+        item["code"] == "equity_cap_mismatch" and item["severity"] == "blocker"
+        for item in conflicts
+    )
+    assert any(item["severity"] == "warning" for item in conflicts)
+
+
 def test_unknown_api_returns_json_404_without_hiding_spa(client) -> None:
     """未知 API 不能落到 SPA 的 200 HTML，否则前端会把错误当空数据渲染。"""
     response = client.get("/api/does-not-exist")

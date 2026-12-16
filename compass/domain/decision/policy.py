@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -228,3 +229,151 @@ def load_decision_policy(source: dict[str, Any] | str | Path | None = None) -> d
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
     return validate_policy(raw)
+
+
+def decision_policy_fingerprint(policy: dict[str, Any] | str | Path | None = None) -> str:
+    """决策参数稳定指纹：对完整 policy 做规范化 JSON 后取 SHA-256。"""
+    if not isinstance(policy, dict):
+        policy = load_decision_policy(policy)
+    canonical = json.dumps(
+        policy, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+_POLICY_CORE_BUCKETS = ("a_share_broad", "overseas_broad", "gold_commodity")
+_CONFIG_POLICY_BUCKET = {
+    "broad": "a_share_broad",
+    "overseas": "overseas_broad",
+    "gold": "gold_commodity",
+    "defensive": "defensive",
+}
+
+
+def detect_config_conflicts(
+    config: dict[str, Any] | None,
+    policy: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """检测 config.json 与 decision_policy.json 的跨配置冲突；只报告、不自动修改。"""
+    conflicts: list[dict[str, Any]] = []
+    cfg = config if isinstance(config, dict) else {}
+    pol = policy if isinstance(policy, dict) else {}
+
+    rules = cfg.get("rules") if isinstance(cfg.get("rules"), dict) else {}
+    core_equity = pol.get("core_equity") if isinstance(pol.get("core_equity"), dict) else {}
+    if "max_equity" in rules and "max" in core_equity:
+        try:
+            config_max = float(rules["max_equity"])
+            policy_max = float(core_equity["max"])
+        except (TypeError, ValueError):
+            config_max = policy_max = None
+        if config_max is not None and policy_max is not None and abs(config_max - policy_max) > 1e-9:
+            conflicts.append(
+                {
+                    "severity": "blocker",
+                    "code": "equity_cap_mismatch",
+                    "message": (
+                        f"config.json rules.max_equity={config_max:g} 与 decision_policy.json "
+                        f"core_equity.max={policy_max:g} 不一致；决策层权益上限可能突破旧配置硬上限"
+                    ),
+                    "details": {
+                        "config_max_equity": config_max,
+                        "policy_core_equity_max": policy_max,
+                    },
+                }
+            )
+
+    exposure: dict[str, dict[str, str]] = {}
+    core = pol.get("core") if isinstance(pol.get("core"), dict) else {}
+    for bucket_id in _POLICY_CORE_BUCKETS:
+        bucket = core.get(bucket_id) if isinstance(core.get(bucket_id), dict) else {}
+        for etf in bucket.get("etfs") or []:
+            if not isinstance(etf, dict):
+                continue
+            code = str(etf.get("code") or "").strip()
+            if not code:
+                continue
+            exposure.setdefault(code, {"bucket": bucket_id, "kind": "core", "via": code})
+            for sub in etf.get("substitutes") or []:
+                sub_code = str(sub).strip()
+                if sub_code:
+                    exposure.setdefault(
+                        sub_code, {"bucket": bucket_id, "kind": "substitute", "via": code}
+                    )
+
+    seen_codes: set[str] = set()
+    for ins in cfg.get("instruments") or []:
+        if not isinstance(ins, dict):
+            continue
+        code = str(ins.get("code") or "").strip()
+        if not code or code in seen_codes:
+            continue
+        seen_codes.add(code)
+        match = exposure.get(code)
+        if not match:
+            continue
+        config_bucket = str(ins.get("bucket") or "")
+        policy_bucket = match["bucket"]
+        if config_bucket == "defensive" and policy_bucket != "defensive":
+            conflicts.append(
+                {
+                    "severity": "blocker",
+                    "code": "defensive_mapping_conflict",
+                    "message": (
+                        f"ETF {code} 在 config.json 中属于 defensive，但在 decision_policy.json 中"
+                        f"映射到 {policy_bucket}；防御工具映射会被核心 exposure 覆盖"
+                    ),
+                    "details": {
+                        "code": code,
+                        "config_bucket": config_bucket,
+                        "policy_bucket": policy_bucket,
+                        "policy_kind": match["kind"],
+                    },
+                }
+            )
+            continue
+        mapped_config_bucket = _CONFIG_POLICY_BUCKET.get(config_bucket)
+        if mapped_config_bucket != policy_bucket:
+            conflicts.append(
+                {
+                    "severity": "blocker",
+                    "code": "etf_bucket_mismatch",
+                    "message": (
+                        f"ETF {code} 的桶不一致：config.json={config_bucket or '—'}，"
+                        f"decision_policy.json={policy_bucket}"
+                    ),
+                    "details": {
+                        "code": code,
+                        "config_bucket": config_bucket,
+                        "policy_bucket": policy_bucket,
+                        "policy_kind": match["kind"],
+                    },
+                }
+            )
+        else:
+            conflicts.append(
+                {
+                    "severity": "warning",
+                    "code": "etf_duplicate_same_bucket",
+                    "message": (
+                        f"ETF {code} 同时出现在 config.json（{config_bucket}）与 "
+                        f"decision_policy.json（{policy_bucket}，{match['kind']}），需保持两处定义同步"
+                    ),
+                    "details": {
+                        "code": code,
+                        "config_bucket": config_bucket,
+                        "policy_bucket": policy_bucket,
+                        "policy_kind": match["kind"],
+                    },
+                }
+            )
+
+    order = {"blocker": 0, "warning": 1}
+    conflicts.sort(
+        key=lambda item: (
+            order.get(str(item.get("severity")), 9),
+            str(item.get("code")),
+            str((item.get("details") or {}).get("code", "")),
+        )
+    )
+    return conflicts

@@ -157,17 +157,43 @@ def cmd_check(args: argparse.Namespace) -> None:
 
 def cmd_decide(args: argparse.Namespace) -> None:
     """决策层 MVP：只读计算核心权益风险预算与赔率分快照。"""
+    from compass.services.data_quality import assess_data_quality
     from compass.services.decision import build_decision_snapshot
 
     store = _store(args, initialize=False)
+    config_load_error: str | None = None
+    try:
+        config_raw = _config(args).raw
+    except Exception as exc:  # noqa: BLE001 - 配置加载失败交由决策层 fail-closed 处理
+        config_raw = {}
+        config_load_error = str(exc)
+    try:
+        data_quality = assess_data_quality(store, config_raw)
+    except Exception as exc:  # noqa: BLE001 - 质量检查失败按阻断处理
+        data_quality = {
+            "decision_ready": False,
+            "status": "error",
+            "issue_count": 1,
+            "blocking_issue_count": 1,
+            "issues": [
+                {
+                    "code": "data_quality_check_failed",
+                    "severity": "error",
+                    "message": f"数据质量检查失败：{exc}",
+                }
+            ],
+        }
     snapshot = build_decision_snapshot(
         store,
         as_of=getattr(args, "as_of", None),
         current_equity=getattr(args, "current_equity", None),
         policy=getattr(args, "policy", None),
         portfolio_nav=getattr(args, "portfolio_nav", None),
-        config=_config(args).raw,
+        config=config_raw,
         opening_cash=getattr(args, "opening_cash", None),
+        data_quality=data_quality,
+        allow_incomplete=bool(getattr(args, "allow_incomplete", False)),
+        config_load_error=config_load_error,
     )
     if _json_output(args):
         _print_json(snapshot)
@@ -175,6 +201,25 @@ def cmd_decide(args: argparse.Namespace) -> None:
     conf = snapshot.get("confidence") or {}
     guard = snapshot.get("guardrail") or {}
     print(f"决策快照 {snapshot['as_of']}（核心层配置与调仓建议单，不执行交易）")
+    if snapshot.get("config_load_error"):
+        print(
+            f"配置加载失败（config_loaded={snapshot.get('config_loaded')}）："
+            f"{snapshot.get('config_load_error')}"
+        )
+    conflicts = snapshot.get("config_conflicts") or []
+    if conflicts:
+        blockers = [item for item in conflicts if item.get("severity") == "blocker"]
+        warnings = [item for item in conflicts if item.get("severity") == "warning"]
+        print(f"配置冲突：blocker {len(blockers)} 项 / warning {len(warnings)} 项")
+        for item in blockers:
+            print(f"  · [{item.get('severity')}] {item.get('message')}")
+    data_quality_info = snapshot.get("data_quality") or {}
+    if data_quality_info:
+        print(
+            f"数据质量：decision_ready={data_quality_info.get('decision_ready')}"
+            f"（阻断 {data_quality_info.get('blocking_issue_count', 0)} 项，"
+            f"allow_incomplete={data_quality_info.get('allow_incomplete')}）"
+        )
     risk_text = "缺失" if snapshot.get("risk_score") is None else f"{float(snapshot['risk_score']):.3f}"
     current_eq = snapshot.get("current_equity")
     print(
@@ -851,6 +896,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="期初现金（交易流水之前）；历史 as_of 未提供时阻断买入，仅允许风险递减卖出",
+    )
+    p.add_argument(
+        "--allow-incomplete",
+        action="store_true",
+        help="数据质量 decision_ready=false 时仍允许生成订单（默认阻断全部订单）",
     )
     p.set_defaults(func=cmd_decide)
 
