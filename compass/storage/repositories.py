@@ -232,12 +232,18 @@ class MarketStore:
         end: str | None = None,
         *,
         with_release: bool = False,
+        include_release_raw: bool = False,
     ) -> pd.DataFrame:
         columns = "dataset,ref,date,field,value"
         if with_release:
             # available_date 是研究层唯一该用的时点：低频数据取发布日，
             # 其余取观测日（NULL 兼容存量行）。
-            columns += ",COALESCE(release_date,date) AS available_date"
+            if include_release_raw:
+                # 原始 release_date 可为 NULL；PIT 视图据此区分“已标注实际可用日”
+                # 与“未标注”，不能把 NULL 的 available_date 误当真实可用日。
+                columns += ",release_date,COALESCE(release_date,date) AS available_date"
+            else:
+                columns += ",COALESCE(release_date,date) AS available_date"
         sql = f"SELECT {columns} FROM observations WHERE dataset=?"
         args: list[Any] = [dataset]
         if ref is not None:
@@ -258,10 +264,14 @@ class MarketStore:
         if out.empty:
             empty = ["dataset", "ref", "date", "field", "value"]
             if with_release:
+                if include_release_raw:
+                    empty.append("release_date")
                 empty.append("available_date")
             return pd.DataFrame(columns=empty)
         out["date"] = pd.to_datetime(out["date"])
         if with_release:
+            if include_release_raw:
+                out["release_date"] = pd.to_datetime(out["release_date"])
             out["available_date"] = pd.to_datetime(out["available_date"])
         return out
 
@@ -299,7 +309,18 @@ class MarketStore:
             ).fetchall()
         return {str(r["ref"]): str(r["name"] or "") for r in rows}
 
-    def upsert_nt_holders(self, df: pd.DataFrame) -> int:
+    def upsert_nt_holders(
+        self,
+        df: pd.DataFrame,
+        *,
+        replace: bool = False,
+        replace_keys: set[tuple[str, str]] | None = None,
+    ) -> int:
+        """写入报告期十大持有人；整期替换必须显式指定 replace/replace_keys。
+
+        replace=True 替换 df 中出现的全部 (code, period)；replace_keys 只替换调用方
+        校验为完整响应的报告期。删除与写入在同一事务内完成，失败整体回滚。
+        """
         if df is None or df.empty:
             return 0
         rows = [
@@ -311,7 +332,17 @@ class MarketStore:
             )
             for _, r in df.iterrows()
         ]
+        keys_to_replace: set[tuple[str, str]] = set()
+        if replace:
+            keys_to_replace.update((row[0], row[1]) for row in rows)
+        if replace_keys:
+            keys_to_replace.update((str(c), str(p)) for c, p in replace_keys)
         with db.transaction(self.path) as conn:
+            if keys_to_replace:
+                conn.executemany(
+                    "DELETE FROM nt_holders WHERE code=? AND period=?",
+                    sorted(keys_to_replace),
+                )
             conn.executemany(
                 "INSERT OR REPLACE INTO nt_holders(code,period,holder,shares,pct,grp) VALUES(?,?,?,?,?,?)",
                 rows,

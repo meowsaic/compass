@@ -4,15 +4,21 @@
 """
 from __future__ import annotations
 
+from datetime import date
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from compass.config import Config
+from compass.domain.fund_reports import disclosure_deadline
 from compass.services.flows_fund import fund_industry_view, fund_position_view  # noqa: F401
 from compass.services.frame_cache import cached_frame as _cached_frame
-from compass.sources.national_team import classify_holder
+from compass.sources.national_team import (
+    HOLDER_REPORTS_DATASET,
+    classify_holder,
+    publish_value_to_date,
+)
 from compass.storage.repositories import Store
 
 MARGIN_METRICS = [
@@ -28,6 +34,32 @@ MARGIN_SERIES = MARGIN_METRICS + ["fin_balance", "loan_balance", "margin_trade_a
 SPLIT_LOG = 0.2
 SPLIT_WINDOW = 3
 SPLIT_TOL = 0.35
+
+CONFIRMED_HOLDINGS_NOTE = (
+    "确认持仓来自基金定期报告前十大持有人：报告期（期末）与实际公告日/可用日分开，"
+    "按判断时点只展示已公告期数，不把报告期当成实时仓位，也不对缺失报告期做前值填充。"
+)
+SHARE_FLOW_PROXY_NOTE = (
+    "日频份额变动来自交易所披露的 ETF 总份额，包含全部投资者申购赎回，只是资金流/流动性代理；"
+    "不能直接据此推算国家队持仓，也不等同于确认持仓。"
+)
+
+
+def _data_basis() -> dict[str, Any]:
+    return {
+        "confirmed_holdings": {
+            "basis": "report_period",
+            "is_confirmed_holding": True,
+            "frequency": "半年 / 年度（定期报告前十大持有人）",
+            "note": CONFIRMED_HOLDINGS_NOTE,
+        },
+        "share_flow_proxy": {
+            "basis": "daily_share_flow_proxy",
+            "is_confirmed_holding": False,
+            "frequency": "日频（交易所 ETF 份额）",
+            "note": SHARE_FLOW_PROXY_NOTE,
+        },
+    }
 
 def _pct_rank(series: pd.Series, value: Any) -> float | None:
     s = series.dropna()
@@ -246,12 +278,10 @@ def _broad_index_trend(
     """按宽基（配置池跟踪标的）拆分的份额与估算市值趋势。
 
     成员自其首个份额观测日起纳入：上市前不计入“缺失”，上市后若整期没有观测，
-    该组该期为未知，而不是拿其余成员的部分合计冒充完整。市值只在日频允许价格
-    回溯 5 个交易日（数据源偶发缺一天），周/月频整期无价即为未知；规则在 note 中披露。
+    该组该期为未知，而不是拿其余成员的部分合计冒充完整。市值只接受同期的
+    真实收盘价，缺价即整期未知；不做前值填充（日/周/月频同一规则）。
     """
     names = list(dict.fromkeys(str(i.get("group") or "") for i in items if i.get("kind") == "broad"))
-    # 只有日频允许有限回溯（数据源偶发缺一天）；周/月频一旦整期无价就是未知。
-    limit = 5 if is_day else 0
     shares_map: dict[str, pd.Series] = {}
     value_map: dict[str, pd.Series] = {}
     count_map: dict[str, int] = {}
@@ -284,7 +314,8 @@ def _broad_index_trend(
         )
         complete = (shares.notna() | ~active).all(axis=1)
         shares_map[name] = shares.sum(axis=1, min_count=1).where(complete) / 1e8
-        value = shares * (closes.ffill(limit=limit) if limit else closes)
+        # 不做前值填充：缺价期直接为未知，不能用上一期收盘价冒充当期价格。
+        value = shares * closes
         value_complete = (value.notna() | ~active).all(axis=1)
         value_map[name] = value.sum(axis=1, min_count=1).where(value_complete) / 1e8
         count_map[name] = len(cols)
@@ -331,15 +362,16 @@ def _broad_index_trend(
             "按配置池 ETF 的跟踪标的归并为宽基；成员自上市（首个份额观测）日起纳入，"
             "当期任一已上市成员缺份额则整组为空，不用部分合计冒充完整。"
             "因此与“全部合计”的固定可比样本不同：期间新上市的宽基只出现在拆分视图。"
-            f"市值 = 份额 × 最近可得收盘价（{'日频最多回溯 5 个交易日' if is_day else '周/月频不做跨期回填'}）。"
+            "市值 = 同期份额 × 同期收盘价；缺价期直接为空，不做前值填充。"
         ),
     }
 
 
-def _universe_view(store: Store, config: Config) -> dict[str, Any]:
+def _universe_view(store: Store, config: Config, *, as_of: str | None = None) -> dict[str, Any]:
     """全市场同指数 ETF 聚合：份额、窗口变化、当日净申购与白名单覆盖率。
 
     只使用已建立跟踪标的映射的代码；映射缺失如实暴露，不能把“未收录”当成“全市场”。
+    日频数据按 as_of 截断，不读取判断时点之后的观测。
     """
     from compass.sources.etf_universe import match_indexes
 
@@ -350,6 +382,8 @@ def _universe_view(store: Store, config: Config) -> dict[str, Any]:
         "mapped_count": 0,
         "tracking_missing": 0,
         "as_of": None,
+        "basis": "daily_share_flow_proxy",
+        "is_confirmed_holding": False,
     }
     if catalog.empty:
         return base
@@ -362,16 +396,22 @@ def _universe_view(store: Store, config: Config) -> dict[str, Any]:
             "tracking_missing": int((catalog["tracking"].astype(str) == "").sum()),
         }
     )
-    shares = store.market.load_wide("etf_universe_shares", "shares")
+    shares = store.market.load_wide("etf_universe_shares", "shares", end=as_of)
     if active.empty or shares.empty:
         return base
-    prices = store.market.load_wide("etf_universe_prices", "close")
+    prices = store.market.load_wide("etf_universe_prices", "close", end=as_of)
     latest_date = shares.index.max()
     base["as_of"] = str(latest_date.date())
     # 市值与当日净申购共用同一个新鲜度窗口：停在旧日期的价格既不能乘最新份额算市值，
     # 也不能用来给当日份额变化计价。
     fresh_before = latest_date - pd.Timedelta(days=7)
-    latest_prices = prices.ffill().iloc[-1] if not prices.empty else pd.Series(dtype=float)
+
+    def last_valid(frame: pd.DataFrame) -> pd.Series:
+        if frame.empty:
+            return pd.Series(dtype=float)
+        return frame.apply(lambda col: col.dropna().iloc[-1] if col.notna().any() else np.nan)
+
+    latest_prices = last_valid(prices)
     # 市值必须用当期价格：停在旧日期的价格乘最新份额是伪造当前规模，不能计入。
     price_last = (
         {
@@ -382,7 +422,7 @@ def _universe_view(store: Store, config: Config) -> dict[str, Any]:
         if not prices.empty
         else {}
     )
-    # 当日净申购只接受窗口内的价格；无界 ffill 会把几十天前的价格当成今日价格。
+    # 当日净申购只接受窗口内的价格；不使用跨缺失日的前值填充序列。
     today_prices = latest_prices.loc[
         [
             c
@@ -403,7 +443,7 @@ def _universe_view(store: Store, config: Config) -> dict[str, Any]:
         sub = shares[codes]
         last_dates = {c: sub[c].dropna().index.max() for c in codes if sub[c].notna().any()}
         stale = [c for c in codes if c not in last_dates or pd.Timestamp(last_dates[c]) < latest_date]
-        latest_values = sub.ffill().iloc[-1]
+        latest_values = last_valid(sub)
         known = latest_values.dropna()
         row: dict[str, Any] = {
             "index": name,
@@ -412,6 +452,8 @@ def _universe_view(store: Store, config: Config) -> dict[str, Any]:
             "as_of": str(latest_date.date()),
             "shares_yi": float(known.sum()) / 1e8 if not known.empty else None,
             "pool_count": len([c for c in codes if pool.get(c) == name]),
+            "basis": "daily_share_flow_proxy",
+            "is_confirmed_holding": False,
         }
         for w in windows:
             deltas = [_window_delta(sub[c], w) for c in codes]
@@ -462,22 +504,29 @@ def national_team_view(
     *,
     trend_range: str = "3y",
     granularity: str = "week",
+    as_of: Any = None,
 ) -> dict[str, Any]:
     items = list((config.flows.get("national_team") or {}).get("etfs") or [])
     if not items:
         return {}
-    universe = _universe_view(store, config)
+    today = pd.Timestamp(as_of if as_of is not None else date.today()).normalize()
+    today_str = str(today.date())
+    universe = _universe_view(store, config, as_of=today_str)
     universe_meta = {k: universe[k] for k in ("catalog_count", "mapped_count", "tracking_missing", "as_of")}
     windows = [int(w) for w in ((config.flows.get("national_team") or {}).get("windows") or [5, 20, 60])]
-    shares_long = _cached_frame(("nt_shares",), store, lambda: store.market.load_series("nt_shares"))
-    prices_long = _cached_frame(("nt_prices",), store, lambda: store.market.load_series("nt_prices"))
+    shares_long = _cached_frame(
+        ("nt_shares", today_str), store, lambda: store.market.load_series("nt_shares", end=today_str)
+    )
+    prices_long = _cached_frame(
+        ("nt_prices", today_str), store, lambda: store.market.load_series("nt_prices", end=today_str)
+    )
     if shares_long.empty:
         # 完全没抓到份额时也要暴露配置池与缺失代码，不能返回空对象让调用方
         # 以为“没有这个功能”；同时保持与正常结构同形，前端无需特判。
         return {
             "range_change": {"shares_yi": None, "shares_pct": None},
             "price_coverage": {"priced_count": 0, "etf_count": 0, "missing_price_count": 0},
-            "as_of": {"shares": None, "prices": None, "holders": None},
+            "as_of": {"shares": None, "prices": None, "holders": None, "view": today_str},
             "windows": windows,
             "groups": [],
             "etfs": [],
@@ -496,18 +545,116 @@ def national_team_view(
             "trend_note": "尚未抓取 ETF 份额数据，请先刷新或运行数据更新。",
             "split_days": 0,
             "holders": [],
-            "holders_total": {},
+            "holders_total": {"basis": "report_period", "is_confirmed_holding": True},
             "empty_reason": "no_share_data",
             "index_aggregates": universe["index_aggregates"],
             "universe": universe_meta,
+            "data_basis": _data_basis(),
+            "confirmed_holdings": {
+                "basis": "report_period",
+                "is_confirmed_holding": True,
+                "as_of": None,
+                "etf_count": 0,
+                "note": CONFIRMED_HOLDINGS_NOTE,
+            },
+            "share_flow_proxy": {
+                "basis": "daily_share_flow_proxy",
+                "is_confirmed_holding": False,
+                "as_of": None,
+                "note": SHARE_FLOW_PROXY_NOTE,
+            },
             "broad_index_trend": {"dates": [], "shares": {}, "value": {}, "indexes": [], "note": "尚未抓取 ETF 份额数据"},
         }
     shares = shares_long.rename(columns={"ref": "code"})[["date", "code", "value"]].rename(columns={"value": "shares"})
     prices = prices_long.rename(columns={"ref": "code"})[["date", "code", "value"]].rename(columns={"value": "close"})
-    holders = _cached_frame(("nt_holders",), store, store.market.load_nt_holders)
+    holders = _cached_frame(
+        ("nt_holders", today_str), store, store.market.load_nt_holders
+    )
+    reports_long = _cached_frame(
+        ("nt_holder_reports", "v2", today_str),
+        store,
+        lambda: store.market.load_series(
+            HOLDER_REPORTS_DATASET, with_release=True, include_release_raw=True
+        ),
+    )
+    report_meta: dict[tuple[str, str], dict[str, Any]] = {}
+    if not reports_long.empty:
+        for (ref, day), sub in reports_long.groupby(["ref", "date"]):
+            code_key = str(ref)
+            period_key = str(pd.Timestamp(day).date())
+            if "release_date" in sub.columns:
+                unique_releases = sorted(
+                    {
+                        pd.Timestamp(v).normalize()
+                        for v in pd.to_datetime(sub["release_date"].dropna())
+                    }
+                )
+            else:
+                unique_releases = []
+            release_values = unique_releases
+            release_max = release_values[-1] if release_values else None
+            publish_values = sorted(
+                {
+                    parsed
+                    for value in sub.loc[sub["field"] == "publish_date", "value"].dropna()
+                    if (parsed := publish_value_to_date(value))
+                }
+            )
+            publish = (
+                pd.Timestamp(publish_values[-1]).normalize() if len(publish_values) == 1 else None
+            )
+            conflict = len(release_values) > 1 or len(publish_values) > 1
+            if publish is not None:
+                # 实际公告日是权威值；写入端保证 release_date 与之一致。
+                available = publish
+                if release_max is not None and release_max != publish:
+                    conflict = True
+            elif release_max is not None:
+                available = release_max
+            else:
+                available = pd.Timestamp(disclosure_deadline(pd.Timestamp(day).date()))
+            report_meta[(code_key, period_key)] = {
+                "publish_date": publish,
+                "available_date": available,
+                "metadata_conflict": conflict,
+            }
+
+    def holder_availability(code: str, period: Any) -> dict[str, Any]:
+        report_date = pd.Timestamp(period).normalize()
+        entry = report_meta.get((str(code), str(report_date.date())))
+        if entry:
+            publish = entry.get("publish_date")
+            available = entry.get("available_date")
+            if pd.isna(available):
+                # 元数据 release_date 为 NULL：按法定披露截止日上界保守判定可用，
+                # 绝不能把 available_date=date 的兼容值当成报告期当日可用。
+                available = pd.Timestamp(disclosure_deadline(report_date.date()))
+                basis = "statutory_deadline"
+            else:
+                available = pd.Timestamp(available).normalize()
+                basis = "actual_publish_date" if publish is not None else "statutory_deadline"
+            return {
+                "report_date": report_date,
+                "publish_date": publish,
+                "available_date": available,
+                "availability_basis": basis,
+                "metadata_conflict": bool(entry.get("metadata_conflict")),
+            }
+        # 没有元数据的旧库记录：按法定披露截止日上界保守判定可用，绝不提前使用。
+        return {
+            "report_date": report_date,
+            "publish_date": None,
+            "available_date": pd.Timestamp(disclosure_deadline(report_date.date())),
+            "availability_basis": "statutory_deadline",
+            "metadata_conflict": False,
+        }
 
     meta = {i["code"]: i for i in items}
-    flow = _cached_frame(("flow_frame",), store, lambda: _flow_frame(shares, prices)).copy()
+    # 缓存键必须带判断时点：_flow_frame 的结果依赖截断到 as_of 的 shares/prices，
+    # 固定键会让不同 as_of 复用第一次计算的帧（内存与磁盘缓存同时受影响）。
+    flow = _cached_frame(
+        ("flow_frame", today_str), store, lambda: _flow_frame(shares, prices)
+    ).copy()
     flow["group"] = flow["code"].map(lambda c: meta.get(c, {}).get("group", "其他"))
     flow["kind"] = flow["code"].map(lambda c: meta.get(c, {}).get("kind", "broad"))
     split_days = int(flow["split"].sum()) if not flow.empty else 0
@@ -581,11 +728,17 @@ def national_team_view(
             if priced
             else None
         )
+        proxy_value = (
+            None if aggregate and (stale or len(priced) < len(present)) else value_total
+        )
         out: dict[str, Any] = {
             "as_of": str(as_of.date()),
             "shares_yi": None if aggregate and stale else shares_total,
             # 缺价的聚合市值只是“已计价部分”，不能冒充完整总量。
-            "value_yi": None if aggregate and (stale or len(priced) < len(present)) else value_total,
+            "value_yi": proxy_value,
+            # 显式别名：日频份额流代理口径的估算市值（最新份额 × 最新收盘价）。
+            "proxy_value_yi": proxy_value,
+            "value_basis": "daily_share_flow_proxy: latest_shares_x_latest_close",
             "etf_count": len(present),
             "priced_count": len(priced),
             "missing_price_count": len(present) - len(priced),
@@ -594,6 +747,8 @@ def national_team_view(
             "stale_price_codes": stale_price,
             "stale_price_count": len(stale_price),
             "stock_status": "stale" if stale else "complete",
+            "basis": "daily_share_flow_proxy",
+            "is_confirmed_holding": False,
         }
         for w in windows:
             pairs = [window_stats.get((code, w), (None, None)) for code in present]
@@ -719,11 +874,10 @@ def national_team_view(
             stock_long = stock_long[stock_long.index >= window_start]
             flow_long = flow_long[flow_long.index >= window_start]
         # 合计市值与合计份额同口径（固定可比样本）：任一成员缺价就用空值；
-        # 只有日频允许 5 个交易日回溯，避免数据源偶发缺一天把整条市值线打成空洞。
+        # 不做前值填充，缺价期明确标未知。
         price_aligned = price_r.reindex(stock_r.index)
         value_long = (
-            (stock_r * (price_aligned.ffill(limit=5) if is_day else price_aligned))
-            .sum(axis=1, min_count=len(eligible_codes)) / 1e8
+            (stock_r * price_aligned).sum(axis=1, min_count=len(eligible_codes)) / 1e8
         )
         value_values_all = value_long.reindex(stock_long.index).to_numpy(dtype=float)
         # known_cumulative 是“已知期间合计”：跳过未知期继续累计；完整累计另行按
@@ -785,7 +939,14 @@ def national_team_view(
         nt["group"] = recognized[recognized != ""]
         if not nt.empty:
             for code, code_history in nt.groupby("code"):
-                periods = sorted(code_history["period"].unique(), reverse=True)
+                code = str(code)
+                periods = [
+                    p
+                    for p in sorted(code_history["period"].unique(), reverse=True)
+                    if holder_availability(code, p)["available_date"] <= today
+                ]
+                if not periods:
+                    continue
                 cur = code_history[code_history["period"] == periods[0]]
                 prev = code_history[code_history["period"] == periods[1]] if len(periods) > 1 else pd.DataFrame()
                 cur_shares = float(cur["shares"].sum())
@@ -793,30 +954,53 @@ def national_team_view(
                 close = latest_close.get(code) if price_usable(code) else None
                 holder_period = max(holder_period, periods[0])
                 etf_shares = float(latest_shares[code]) if code in latest_shares else None
+                availability = holder_availability(code, periods[0])
+                publish = availability["publish_date"]
+                holding_value = None if not close else cur_shares * float(close) / 1e8
+                price_day = price_last.get(code)
+                share_day = shares_last.get(code)
                 holder_rows.append(
                     {
                         "code": code,
                         "name": meta.get(code, {}).get("name", code),
                         "group": meta.get(code, {}).get("group", "其他"),
                         "period": periods[0],
+                        "report_date": str(availability["report_date"].date()),
+                        "publish_date": None if publish is None else str(publish.date()),
+                        "available_date": str(availability["available_date"].date()),
+                        "availability_basis": availability["availability_basis"],
+                        "metadata_consistent": not availability.get("metadata_conflict", False),
+                        "basis": "confirmed_holding",
+                        "is_confirmed_holding": True,
                         "nt_shares_yi": cur_shares / 1e8,
                         "nt_pct": float(cur["pct"].sum()),
                         "delta_yi": None if prev_shares is None else (cur_shares - prev_shares) / 1e8,
-                        "value_yi": None if not close else cur_shares * float(close) / 1e8,
+                        "value_yi": holding_value,
+                        "holding_value_yi": holding_value,
+                        "price_as_of": None if price_day is None else str(pd.Timestamp(price_day).date()),
+                        "value_basis": "report_period_nt_shares_x_latest_close",
                         "holders": "、".join(f"{r['holder']}({r['group']})" for _, r in cur.iterrows()),
                         "etf_shares_yi": None if etf_shares is None else etf_shares / 1e8,
+                        "latest_etf_shares_yi": None if etf_shares is None else etf_shares / 1e8,
+                        "latest_etf_shares_as_of": (
+                            None if share_day is None else str(pd.Timestamp(share_day).date())
+                        ),
+                        "etf_shares_basis": "latest_daily_etf_shares_not_report_period",
                         "must_reduce": bool(etf_shares is not None and cur_shares > etf_shares),
                     }
                 )
             holder_rows.sort(key=lambda r: -abs(r["nt_shares_yi"]))
 
-    holder_values = [r["value_yi"] for r in holder_rows if r["value_yi"] is not None]
+    holder_values = [r["holding_value_yi"] for r in holder_rows if r["holding_value_yi"] is not None]
     period_counts: dict[str, int] = {}
     for row in holder_rows:
         period_counts[row["period"]] = period_counts.get(row["period"], 0) + 1
+    available_dates = [r["available_date"] for r in holder_rows if r.get("available_date")]
     holder_total = {
         "shares_yi": sum(r["nt_shares_yi"] for r in holder_rows),
         "value_yi": sum(holder_values) if holder_values else None,
+        "holding_value_yi": sum(holder_values) if holder_values else None,
+        "value_basis": "report_period_nt_shares_x_latest_close",
         "etf_count": len(holder_rows),
         "priced_count": len(holder_values),
         "missing_price_count": len(holder_rows) - len(holder_values),
@@ -825,6 +1009,13 @@ def national_team_view(
         "periods": period_counts,
         "oldest_period": min(period_counts) if period_counts else None,
         "mixed_periods": len(period_counts) > 1,
+        "basis": "report_period",
+        "is_confirmed_holding": True,
+        # 报告期与“数据可用日”拆开：前者是数据所属期末，后者是信息可得时点。
+        "report_period_as_of": holder_period or None,
+        "available_as_of": max(available_dates) if available_dates else None,
+        "publish_date_known_count": sum(1 for r in holder_rows if r["publish_date"]),
+        "note": CONFIRMED_HOLDINGS_NOTE,
     }
 
     trend_shares = [row["shares_yi"] for row in trend if row.get("shares_yi") is not None]
@@ -842,6 +1033,7 @@ def national_team_view(
             "shares": str(pd.Timestamp(shares["date"].max()).date()),
             "prices": str(pd.Timestamp(prices["date"].max()).date()) if not prices.empty else None,
             "holders": holder_period or None,
+            "view": today_str,
         },
         "windows": windows,
         "groups": groups,
@@ -862,6 +1054,23 @@ def national_team_view(
         "split_days": split_days,
         "holders": holder_rows,
         "holders_total": holder_total,
+        "data_basis": _data_basis(),
+        "confirmed_holdings": {
+            "basis": "report_period",
+            "is_confirmed_holding": True,
+            "as_of": holder_period or None,
+            "report_period_as_of": holder_period or None,
+            "available_as_of": holder_total["available_as_of"],
+            "etf_count": len(holder_rows),
+            "publish_date_known_count": sum(1 for r in holder_rows if r["publish_date"]),
+            "note": CONFIRMED_HOLDINGS_NOTE,
+        },
+        "share_flow_proxy": {
+            "basis": "daily_share_flow_proxy",
+            "is_confirmed_holding": False,
+            "as_of": str(pd.Timestamp(shares["date"].max()).date()),
+            "note": SHARE_FLOW_PROXY_NOTE,
+        },
         "index_aggregates": universe["index_aggregates"],
         "universe": universe_meta,
         "broad_index_trend": broad_index_trend,

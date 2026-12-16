@@ -15,11 +15,30 @@ import pandas as pd
 
 from compass.config import Config
 from compass.logging import log
-from compass.sources.http import http_get, with_retry
+from compass.sources.http import http_get, page_headers, throttle, with_retry
+from compass.sources.national_team import fetch_sse_scale
 from compass.storage.repositories import Store
 
 SHARE_COLUMNS = ["date", "code", "market", "name", "shares"]
 TRACKING_URL = "https://fundf10.eastmoney.com/jbgk_{code}.html"
+PROFILE_DATASET = "etf_profile"
+PROFILE_FIELDS = [
+    "inception_date",
+    "inception_scale_yi",
+    "aum_yi",
+    "fund_shares_yi",
+    "mgmt_fee_pct",
+    "custody_fee_pct",
+    "fee_total_pct",
+]
+NAV_DATASET = "etf_nav"
+NAV_FIELDS = ["nav", "acc_nav"]
+NAV_URL = "https://fundmobapi.eastmoney.com/FundMNewApi/FundMNHisNetList"
+# 移动端净值接口会拒绝桌面 Chrome UA（返回 ErrCode 61136403 网络繁忙），必须用移动 UA。
+NAV_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
+)
 CHECKPOINT = "etf_universe_checkpoint"
 # 单只标的掉队时最多自动回补的日历天数；更长的历史空档需要显式全量刷新。
 MAX_GAP_DAYS = 20
@@ -33,12 +52,72 @@ def _clean_code(series: pd.Series) -> pd.Series:
     return series.astype(str).str.extract(r"(\d{6})", expand=False).fillna("")
 
 
+def parse_profile(html: str) -> dict[str, Any]:
+    """解析天天基金 F10 基本概况：跟踪标的、成立日/成立规模、规模、费率。"""
+    text = html or ""
+    tracking_match = re.search(r"跟踪标的</th>\s*<td[^>]*>([^<]+)", text)
+    tracking = tracking_match.group(1).strip() if tracking_match else ""
+    plain = re.sub(r"<[^>]+>", " ", text)
+    plain = re.sub(r"\s+", " ", plain)
+    if not tracking:
+        fallback = re.search(r"跟踪标的\s+([^\s◆]+)", plain)
+        tracking = fallback.group(1).strip() if fallback else ""
+
+    def num(pattern: str) -> float | None:
+        match = re.search(pattern, plain)
+        if not match:
+            return None
+        try:
+            return float(match.group(1).replace(",", ""))
+        except (TypeError, ValueError):
+            return None
+
+    inception = re.search(
+        r"成立日期/规模\s*(\d{4})年(\d{1,2})月(\d{1,2})日\s*/\s*([\d,\.]+)\s*亿份",
+        plain,
+    )
+    inception_date = None
+    inception_scale = None
+    if inception:
+        year, month, day, scale = inception.groups()
+        inception_date = int(f"{int(year):04d}{int(month):02d}{int(day):02d}")
+        inception_scale = float(scale.replace(",", ""))
+    aum = num(r"净资产规模\s*([\d,]+(?:\.\d+)?)\s*亿元")
+    fund_shares = num(r"份额规模\s*([\d,]+(?:\.\d+)?)\s*亿份")
+    mgmt = num(r"管理费率\s+(\d+(?:\.\d+)?)%")
+    custody = num(r"托管费率\s+(\d+(?:\.\d+)?)%")
+    total_fee = round(mgmt + custody, 4) if mgmt is not None and custody is not None else None
+    return {
+        "tracking": tracking,
+        "inception_date": inception_date,
+        "inception_scale_yi": inception_scale,
+        "aum_yi": aum,
+        "fund_shares_yi": fund_shares,
+        "mgmt_fee_pct": mgmt,
+        "custody_fee_pct": custody,
+        "fee_total_pct": total_fee,
+    }
+
+
+def _fetch_profile(code: str, *, rate: float = 0.0) -> dict[str, Any]:
+    """抓取单只 ETF 概况页；使用浏览器头并在配置限速下请求，避免东财空页。"""
+    if rate > 0:
+        throttle(rate)
+    r = http_get(
+        TRACKING_URL.format(code=code),
+        timeout=20,
+        retries=2,
+        headers=page_headers(),
+    )
+    r.encoding = r.apparent_encoding or "utf-8"
+    parsed = parse_profile(r.text)
+    parsed["code"] = code
+    return parsed
+
+
 def _tracking(code: str) -> str:
     """从基金概况页解析跟踪标的；缺失返回空串，绝不猜测。"""
-    r = http_get(TRACKING_URL.format(code=code), timeout=20, retries=2)
-    r.encoding = r.apparent_encoding or "utf-8"
-    match = re.search(r"跟踪标的</th>\s*<td[^>]*>([^<]+)", r.text)
-    return match.group(1).strip() if match else ""
+    return str(_fetch_profile(code).get("tracking") or "")
 
 
 def _exchange_catalog() -> pd.DataFrame:
@@ -106,13 +185,15 @@ def match_indexes(catalog: pd.DataFrame, config: Config) -> pd.DataFrame:
     return out
 
 
-def _tracking_batch(codes: list[str], workers: int = 8) -> dict[str, str | None]:
-    """并发补跟踪标的；单只失败记为 None，留待下次刷新重试。"""
-    out: dict[str, str | None] = {}
+def _profile_batch(
+    codes: list[str], workers: int = 8, rate: float = 8.0
+) -> dict[str, dict[str, Any] | None]:
+    """并发补 ETF 概况；单只失败记为 None，留待下次刷新重试。"""
+    out: dict[str, dict[str, Any] | None] = {}
     if not codes:
         return out
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futures = {pool.submit(_tracking, code): code for code in codes}
+        futures = {pool.submit(_fetch_profile, code, rate=rate): code for code in codes}
         for future in as_completed(futures):
             code = futures[future]
             try:
@@ -122,39 +203,124 @@ def _tracking_batch(codes: list[str], workers: int = 8) -> dict[str, str | None]
     return out
 
 
-def sync_catalog(store: Store, config: Config, *, limit: int | None = None) -> dict[str, Any]:
-    """刷新 ETF 目录并补查跟踪标的；每次最多补 limit 只，避免首次刷新过久。"""
+def _tracking_batch(codes: list[str], workers: int = 8, rate: float = 8.0) -> dict[str, str | None]:
+    """兼容旧调用：只返回跟踪标的；空串/None 都表示未解析成功。"""
+    return {code: (profile or {}).get("tracking") or None for code, profile in _profile_batch(codes, workers, rate).items()}
+
+
+def sync_catalog(
+    store: Store, config: Config, *, limit: int | None = None, force_profile: bool = False
+) -> dict[str, Any]:
+    """刷新 ETF 目录并补查跟踪标的/基金概况；每次最多补 limit 只，避免首次刷新过久。
+
+    概况是抓取日快照：缺失的代码必补；已映射到配置宽基指数的代码按
+    ``national_team.universe.profile_refresh_days``（默认 1 天）自动续抓；
+    force_profile=True 时重抓全部目录。
+    """
     names = _exchange_catalog()
     store.market.upsert_etf_catalog(names.to_dict("records"))
     cap = int(limit if limit is not None else _cfg(config).get("catalog_limit", 300))
-    missing = store.market.missing_tracking_codes(cap)
+    catalog = store.market.load_etf_catalog()
+    profile_last = {} if force_profile else store.market.latest_dates(PROFILE_DATASET)
+    if catalog.empty:
+        pending: list[str] = []
+    else:
+        codes = catalog["code"].astype(str)
+        missing_tracking = catalog["tracking"].astype(str).str.strip() == ""
+        missing_profile = ~codes.isin(profile_last)
+        if force_profile:
+            pending_mask = pd.Series(True, index=catalog.index)
+        else:
+            mapped = match_indexes(catalog, config)
+            mapped_codes = set(mapped.loc[mapped["index"] != "", "code"].astype(str))
+            refresh_days = max(1, int(_cfg(config).get("profile_refresh_days", 1)))
+            cutoff = pd.Timestamp.today().normalize() - pd.Timedelta(days=refresh_days)
+            stale_mapped = pd.Series(
+                [
+                    code in mapped_codes
+                    and pd.Timestamp(profile_last[code]) < cutoff
+                    if code in profile_last
+                    else False
+                    for code in codes
+                ],
+                index=catalog.index,
+            )
+            pending_mask = missing_tracking | missing_profile | stale_mapped
+        pending = catalog.loc[pending_mask, "code"].astype(str).tolist()[:cap]
     workers = int(_cfg(config).get("catalog_workers", 8))
-    fetched = _tracking_batch(missing, workers)
+    rate = float(_cfg(config).get("catalog_rate", 8.0))
+    fetched = _profile_batch(pending, workers, rate)
     failed: list[str] = []
     filled = 0
+    profile_filled = 0
     payload: list[dict[str, Any]] = []
-    for code, tracking in fetched.items():
+    snapshot = pd.Timestamp.today().normalize()
+    name_of = (
+        dict(zip(catalog["code"].astype(str), catalog["name"].astype(str), strict=False))
+        if not catalog.empty
+        else {}
+    )
+    for code, profile in fetched.items():
+        if not profile:
+            failed.append(code)
+            continue
+        tracking = str(profile.get("tracking") or "")
         if tracking:
             payload.append({"code": code, "tracking": tracking})
             filled += 1
         else:
             failed.append(code)
+        frame = pd.DataFrame(
+            [
+                {
+                    "date": snapshot,
+                    "release_date": snapshot,
+                    **{field: profile.get(field) for field in PROFILE_FIELDS},
+                }
+            ]
+        )
+        written = store.market.upsert_series(
+            PROFILE_DATASET,
+            code,
+            frame,
+            PROFILE_FIELDS,
+            name=name_of.get(code, ""),
+            meta={
+                "units": "成立规模/净资产/份额规模=亿元（份额为亿份）；费率=%；inception_date=YYYYMMDD",
+                "snapshot": "profile_at_fetch_date",
+            },
+        )
+        if written:
+            profile_filled += 1
     if payload:
         store.market.upsert_etf_catalog(payload)
-    log(f"[全市场ETF] 目录 {len(names)} 只，本次补跟踪标的 {filled} 只，"
-        f"累计仍缺 {len(store.market.missing_tracking_codes(100000))} 只")
+    if profile_filled:
+        store.market.register_dataset(
+            PROFILE_DATASET,
+            "ETF 基金概况快照（成立日/规模/费率）",
+            "input",
+            provider="天天基金 F10 基本概况",
+            frequency="snapshot",
+            notes=(
+                "date=抓取快照日；记录当日可得的成立日/成立规模/净资产规模/基金份额规模/管理托管费率；"
+                "缺失字段不入库、不向前填充；inception_date 为 YYYYMMDD 数字"
+            ),
+        )
+    log(
+        f"[全市场ETF] 目录 {len(names)} 只，本次补跟踪标的 {filled} 只、概况 {profile_filled} 只，"
+        f"累计仍缺 {len(store.market.missing_tracking_codes(100000))} 只"
+    )
     return {
         "catalog": len(names),
         "tracking_filled": filled,
+        "profile_filled": profile_filled,
         "tracking_failed": [f"{c}(解析为空或失败)" for c in failed[:20]],
     }
 
 
 def _sse_day(date: pd.Timestamp) -> pd.DataFrame:
-    import akshare as ak
-
-    raw = ak.fund_etf_scale_sse(date=date.strftime("%Y%m%d"))
-    if raw is None or raw.empty:
+    raw = fetch_sse_scale(date)
+    if raw.empty:
         return pd.DataFrame(columns=SHARE_COLUMNS)
     df = raw.rename(columns={"基金代码": "code", "基金简称": "name", "基金份额": "shares"})
     df = df[["code", "name", "shares"]].copy()
@@ -172,6 +338,10 @@ def _szse_range(start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
     )
     if raw is None or raw.empty:
         return pd.DataFrame(columns=SHARE_COLUMNS)
+    required = {"日期", "基金代码", "基金简称", "基金份额"}
+    missing = required - {str(c) for c in raw.columns}
+    if missing:
+        raise RuntimeError(f"[深交所ETF] 份额接口字段缺失：{sorted(missing)}")
     df = raw.rename(columns={"日期": "date", "基金代码": "code", "基金简称": "name", "基金份额": "shares"})
     df = df[["date", "code", "name", "shares"]].copy()
     df["code"] = _clean_code(df["code"])
@@ -296,7 +466,8 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> dict[s
         sz_first = start
     else:
         sz_gaps = _gap_days(calendar, sz_have, sz_last, start, today)
-        sz_first = max(start, (min(sz_gaps) if sz_gaps else sz_last) + pd.Timedelta(days=1))
+        # 有缺口时必须从缺口首日（含）重抓；此前 +1 天会永久跳过最早缺口。
+        sz_first = max(start, min(sz_gaps)) if sz_gaps else max(start, sz_last + pd.Timedelta(days=1))
         if sz_gaps and sz_first <= today:
             log(f"[全市场ETF] 深市 {len(sz_gaps)} 个交易日存在单只 ETF 缺口，从 {sz_first.date()} 重新回补")
     if sz_first <= today:
@@ -393,13 +564,229 @@ def fetch_latest_prices(store: Store, config: Config) -> dict[str, Any]:
     return {"rows": rows, "failed": failed}
 
 
-def refresh(store: Store, config: Config, *, force: bool = False, catalog_limit: int | None = None) -> dict[str, Any]:
-    """目录映射 -> 份额 -> 最新价；单步失败隔离，状态如实返回。"""
+def parse_nav_payload(payload: Any) -> pd.DataFrame:
+    """东财基金净值接口返回 -> date/nav/acc_nav；只保留真实观测，不填充缺失日。"""
+    data = payload.get("Datas") if isinstance(payload, dict) else payload
+    rows: list[dict[str, Any]] = []
+    for item in data or []:
+        if not isinstance(item, dict):
+            continue
+        day = pd.to_datetime(item.get("FSRQ"), errors="coerce")
+        nav = pd.to_numeric(item.get("DWJZ"), errors="coerce")
+        acc = pd.to_numeric(item.get("LJJZ"), errors="coerce")
+        if pd.isna(day) or pd.isna(nav):
+            continue
+        rows.append(
+            {
+                "date": day.normalize(),
+                "nav": float(nav),
+                "acc_nav": None if pd.isna(acc) else float(acc),
+            }
+        )
+    if not rows:
+        return pd.DataFrame(columns=["date", *NAV_FIELDS])
+    frame = pd.DataFrame(rows).drop_duplicates("date", keep="last").sort_values("date")
+    return frame.reset_index(drop=True)
+
+
+NAV_PAGE_SIZE = 5000
+NAV_MAX_PAGES = 50
+
+
+def _fetch_nav_one(code: str, *, rate: float = 5.0) -> pd.DataFrame:
+    rows: list[dict[str, Any]] = []
+    total = 0
+    page = 1
+    while page <= NAV_MAX_PAGES:
+        throttle(rate)
+        response = http_get(
+            NAV_URL,
+            params={
+                "FCODE": code,
+                "pageIndex": page,
+                "pageSize": NAV_PAGE_SIZE,
+                "deviceid": "Wap",
+                "plat": "Wap",
+                "product": "EFund",
+                "version": "2.0.0",
+            },
+            headers={
+                "User-Agent": NAV_UA,
+                "Referer": f"https://fundf10.eastmoney.com/jjjz_{code}.html",
+            },
+            timeout=30,
+            retries=2,
+        )
+        payload = response.json() or {}
+        err_code = payload.get("ErrCode")
+        if payload.get("Success") is False or (err_code not in (0, None)):
+            raise RuntimeError(f"ErrCode {err_code}: {payload.get('ErrMsg') or '净值接口返回失败'}")
+        data = payload.get("Datas") or []
+        rows.extend(data)
+        total = int(payload.get("TotalCount") or len(rows))
+        if not data or len(rows) >= total:
+            break
+        page += 1
+    if total and len(rows) < total:
+        # 不能静默截断历史：分页上限内未取完说明接口翻页异常，显式标记失败。
+        raise RuntimeError(f"[净值] {code} 分页未取完：{len(rows)}/{total}")
+    return parse_nav_payload({"Datas": rows})
+
+
+def _nav_targets(store: Store, config: Config) -> tuple[dict[str, pd.Timestamp], dict[str, str]]:
+    """核心宽基 ETF 净值范围：配置池 broad + 同指数映射（不含行业/主题）。"""
+    nt_cfg = config.flows.get("national_team") or {}
+    universe_cfg = _cfg(config)
+    starts: dict[str, pd.Timestamp] = {}
+    names: dict[str, str] = {}
+    pool_start = pd.Timestamp(nt_cfg.get("start", "2023-01-01"))
+    for item in nt_cfg.get("etfs") or []:
+        if str(item.get("kind") or "broad") != "broad":
+            continue
+        code = str(item.get("code") or "")
+        if not code:
+            continue
+        starts[code] = pool_start
+        names[code] = str(item.get("name") or "")
+    catalog = store.market.load_etf_catalog()
+    if not catalog.empty:
+        mapped = match_indexes(catalog, config)
+        active = mapped[mapped["index"] != ""]
+        universe_start = pd.Timestamp(universe_cfg.get("start", "2026-01-01"))
+        for _, row in active.iterrows():
+            code = str(row["code"])
+            start = starts.get(code, universe_start)
+            starts[code] = min(start, universe_start)
+            names.setdefault(code, str(row.get("name") or ""))
+    return starts, names
+
+
+def fetch_navs(
+    store: Store, config: Config, *, force: bool = False, codes: list[str] | None = None
+) -> dict[str, Any]:
+    """核心宽基 ETF 日频单位净值/累计净值；按标的增量，缺数据显式标失败。"""
+    starts, names = _nav_targets(store, config)
+    if codes is not None:
+        wanted = {str(c) for c in codes}
+        starts = {c: d for c, d in starts.items() if c in wanted}
+    if not starts:
+        return {"rows": 0, "codes": 0, "failed": []}
+    last_by_code = {} if force else store.market.latest_dates(NAV_DATASET)
+    coverage = {} if force else store.market.coverage_map().get(NAV_DATASET, {})
+    profile_fields = store.market.latest_field_map().get(PROFILE_DATASET, {})
+    inception_by_code: dict[str, pd.Timestamp] = {}
+    for code, fields in profile_fields.items():
+        raw_inception = (fields.get("inception_date") or (None, None))[1]
+        if raw_inception is None:
+            continue
+        try:
+            day = pd.to_datetime(str(int(float(raw_inception))), format="%Y%m%d", errors="coerce")
+        except (TypeError, ValueError):
+            continue
+        if not pd.isna(day):
+            inception_by_code[str(code)] = day.normalize()
+    latest_dates = [
+        value
+        for dataset in ("nt_prices", "nt_shares", "etf_universe_shares", "etf_universe_prices")
+        if (value := store.market.latest_date(dataset))
+    ]
+    target = (
+        pd.Timestamp(max(latest_dates))
+        if latest_dates
+        else pd.Timestamp.today().normalize() - pd.Timedelta(days=1)
+    )
+
+    def needs_history(code: str) -> bool:
+        """判断已存在序列是否只存了最新几行而缺少历史。"""
+        info = coverage.get(code) or {}
+        rows = int(info.get("rows") or 0)
+        if rows == 0:
+            return True
+        field_count = max(1, int(info.get("fields") or 1))
+        if rows / field_count < 2:
+            return True
+        first_raw = info.get("first_date")
+        if not first_raw:
+            return True
+        expected_start = starts[code]
+        if code in inception_by_code:
+            expected_start = max(expected_start, inception_by_code[code])
+        # 成立日/配置起点后移 15 个自然日作为容错，超出说明历史未完整回补。
+        return pd.Timestamp(first_raw) > expected_start + pd.Timedelta(days=15)
+
+    pending = [
+        code
+        for code in sorted(starts)
+        if force
+        or code not in last_by_code
+        or pd.Timestamp(last_by_code[code]) < target
+        or needs_history(code)
+    ]
+    if not pending:
+        log("[全市场ETF] 核心宽基净值已是最新，跳过")
+        return {"rows": 0, "codes": 0, "failed": []}
+    store.market.register_dataset(
+        NAV_DATASET,
+        "宽基 ETF 日频净值",
+        "input",
+        provider="东方财富",
+        frequency="daily",
+        notes=(
+            "核心宽基口径（配置池 broad + 同指数映射）；date=净值日期，当日收盘后可得；"
+            "只记录真实披露日，缺失日不向前填充"
+        ),
+    )
+    rate = float(_cfg(config).get("nav_rate", 5.0))
+    today = pd.Timestamp.today().normalize()
+    rows = 0
+    covered = 0
+    failed: list[str] = []
+    for code in pending:
+        try:
+            frame = _fetch_nav_one(code, rate=rate)
+        except Exception as exc:  # noqa: BLE001
+            failed.append(f"{code}({type(exc).__name__})")
+            continue
+        frame = frame[(frame["date"] >= starts[code]) & (frame["date"] <= today)]
+        if frame.empty:
+            failed.append(f"{code}(区间无净值)")
+            continue
+        rows += store.market.upsert_series(
+            NAV_DATASET,
+            code,
+            frame,
+            NAV_FIELDS,
+            name=names.get(code, ""),
+            meta={"unit": "元", "availability": "收盘后当日可得", "source": "东方财富基金净值"},
+        )
+        covered += 1
+    log(
+        f"[全市场ETF] 净值 {rows} 行，覆盖 {covered}/{len(pending)} 只"
+        + (f"，失败 {len(failed)} 只" if failed else "")
+    )
+    return {"rows": rows, "codes": covered, "failed": failed}
+
+
+def refresh(
+    store: Store,
+    config: Config,
+    *,
+    force: bool = False,
+    catalog_limit: int | None = None,
+    force_profile: bool = False,
+) -> dict[str, Any]:
+    """目录映射 -> 份额 -> 最新价 -> 核心宽基净值；单步失败隔离，状态如实返回。"""
     out: dict[str, Any] = {"counts": {}, "failed": {}}
     steps = (
-        ("catalog", lambda: sync_catalog(store, config, limit=catalog_limit)),
+        (
+            "catalog",
+            lambda: sync_catalog(
+                store, config, limit=catalog_limit, force_profile=force_profile or force
+            ),
+        ),
         ("shares", lambda: fetch_shares(store, config, force=force)),
         ("prices", lambda: fetch_latest_prices(store, config)),
+        ("nav", lambda: fetch_navs(store, config, force=force)),
     )
     for name, fn in steps:
         try:

@@ -74,7 +74,7 @@ def session() -> requests.Session:
     current = getattr(_local, "session", None)
     if current is None:
         current = requests.Session()
-        current.trust_env = False
+        # 默认 trust_env=True：遵循 HTTP(S)_PROXY / NO_PROXY 环境变量。
         current.headers.update({"User-Agent": UA, "Accept": "*/*"})
         _local.session = current
     return current
@@ -132,6 +132,16 @@ def with_retry(fn, *, attempts: int = 3, base_delay: float = 1.5):
                 time.sleep(delay)
     assert last is not None
     raise last
+
+
+def is_akshare_empty_table_error(exc: BaseException) -> bool:
+    """akshare 在接口返回空列表时对缺列 rename/索引抛出的 KeyError。
+
+    这只代表“接口返回空结果（如当日尚未披露）”，不是字段改名/结构错误。
+    其他 KeyError/ValueError/缺列必须继续上抛，不能静默当成空日。
+    """
+    text = str(exc)
+    return isinstance(exc, KeyError) and "None of [" in text and "are in the [columns]" in text
 
 
 def is_rate_limit(exc: BaseException) -> bool:
@@ -209,7 +219,7 @@ def http_get(
     headers: dict | None = None,
     host_interval: float = 0.0,
 ) -> requests.Response:
-    """直连优先，失败后走系统代理；适配本机网络环境。
+    """复用线程内 Session（自动遵循系统代理环境变量），失败后独立请求兜底。
 
     连接复用：走线程内共享 Session，避免每次请求重新 TLS 握手（批量抓取时
     单次握手 100-300ms，累计是主要开销）。证书校验固定由 tls_verify 决定：

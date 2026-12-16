@@ -46,9 +46,12 @@ DATASET_STEP_ALIASES = {
     "nt_prices": "national_team",
     "nt_shares": "national_team",
     "nt_holders": "national_team",
+    "nt_holder_reports": "national_team",
     "etf_universe_prices": "etf_universe",
     "etf_universe_shares": "etf_universe",
     "etf_universe_checkpoint": "etf_universe",
+    "etf_nav": "etf_universe",
+    "etf_profile": "etf_universe",
 }
 
 

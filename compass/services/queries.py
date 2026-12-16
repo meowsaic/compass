@@ -47,7 +47,7 @@ def _flows_summary(payload: dict[str, Any]) -> list[dict[str, str]]:
             {
                 "label": "宽基ETF 20日净申购",
                 "value": f"{sum(broad_net):+,.0f} 亿",
-                "note": "份额×收盘价近似",
+                "note": "份额流代理·份额×收盘价近似",
             }
         )
     position = (payload.get("fund_position") or {}).get("latest") or {}
@@ -159,7 +159,7 @@ class Queries:
                 # 国家队面板要逐 ETF 扫描份额/价格长表，跨进程复用上次结果；
                 # 配置里的 ETF 池与窗口会影响输出，因此并入缓存键。
                 "national_team": _cached_frame(
-                    ("national_team", trend_range, granularity, flows_tag[:12]),
+                    ("national_team", trend_range, granularity, flows_tag[:12], today),
                     self.store,
                     lambda: national_team_view(
                         self.store, self.config, trend_range=trend_range, granularity=granularity
