@@ -75,16 +75,63 @@ def fetch_daily(start: str, end: str) -> pd.DataFrame:
 
 
 def _month_from_daily(ds: str) -> pd.DataFrame:
+    """用月内最后有效日度值构造该月快照。
+
+    上游月报在个别月份会返回完整行业列表但整列 ``dy`` 为空（2013-06、2015-05、
+    2019-01 等），而官方日度接口同日有值；逐字段取月内最后一个有效值，
+    避免交易日月末当天某字段为空时把整月该字段留空。
+    """
+    month_start = pd.Timestamp(ds).to_period("M").start_time
     month_end = pd.Timestamp(ds) + pd.offsets.MonthEnd(0)
-    start = (pd.Timestamp(ds).to_period("M").start_time - pd.Timedelta(days=10)).strftime("%Y%m%d")
+    start = (month_start - pd.Timedelta(days=10)).strftime("%Y%m%d")
     end = (month_end + pd.Timedelta(days=7)).strftime("%Y%m%d")
     daily = fetch_daily(start, end)
-    daily = daily[(daily["date"] >= pd.Timestamp(ds).to_period("M").start_time) & (daily["date"] <= pd.Timestamp(ds))]
-    snapshot = daily.sort_values(["date", "code"]).groupby("code", as_index=False).tail(1).copy()
+    daily = daily[(daily["date"] >= month_start) & (daily["date"] <= pd.Timestamp(ds))]
+    if daily.empty:
+        raise RuntimeError(f"[申万日度补月报] {ds} 日度接口返回空")
+    snapshot = daily.sort_values(["code", "date"]).groupby("code", as_index=False).tail(1).copy()
+    snapshot["date"] = ds
+    # tail(1) 只保证该行业最后一行存在，不保证每个字段都非空；逐字段回看月内最后有效值。
+    ordered = daily.sort_values(["code", "date"])
+    for field in ("close", "pe", "pb", "dy"):
+        if field not in snapshot.columns:
+            continue
+        last_valid = (
+            ordered.dropna(subset=[field])
+            .groupby("code", as_index=False)
+            .tail(1)
+            .set_index("code")[field]
+        )
+        missing_codes = snapshot["code"][snapshot[field].isna()]
+        if not missing_codes.empty:
+            snapshot.loc[snapshot["code"].isin(missing_codes), field] = (
+                snapshot.loc[snapshot["code"].isin(missing_codes), "code"].map(last_valid)
+            )
     if snapshot["code"].nunique() < _min_industries(ds):
         raise RuntimeError(f"[申万日度补月报] {ds} 仅 {snapshot['code'].nunique()} 个行业")
-    snapshot["date"] = ds
     return snapshot[SW_COLUMNS]
+
+
+def _fill_missing_from_daily(frame: pd.DataFrame, ds: str) -> pd.DataFrame:
+    """月报部分字段整列为空时，用官方日度月内最后有效值补齐缺失单元格。"""
+    missing_fields = [f for f in ("close", "pe", "pb", "dy") if f not in frame.columns or frame[f].isna().any()]
+    if not missing_fields:
+        return frame
+    daily = _month_from_daily(ds)
+    out = frame.copy()
+    out["code"] = out["code"].astype(str)
+    daily = daily.copy()
+    daily["code"] = daily["code"].astype(str)
+    merge_fields = [f for f in missing_fields if f in daily.columns]
+    fill = daily[["code", *merge_fields]].rename(columns={f: f"__daily_{f}" for f in merge_fields})
+    out = out.merge(fill, on="code", how="left")
+    for field in merge_fields:
+        fallback = out[f"__daily_{field}"]
+        if field in out.columns:
+            out[field] = out[field].where(out[field].notna(), fallback)
+        else:
+            out[field] = fallback
+    return out.drop(columns=[c for c in out.columns if c.startswith("__daily_")])[SW_COLUMNS]
 
 
 def refresh_monthly(store: Store, *, force: bool = False, months: int = 6) -> int:
@@ -142,6 +189,7 @@ def refresh_monthly(store: Store, *, force: bool = False, months: int = 6) -> in
             frame = _normalize(base.assign(date=ds))
             if frame["code"].nunique() < min_count:
                 raise RuntimeError(f"仅 {frame['code'].nunique()} 个行业")
+            frame = _fill_missing_from_daily(frame, ds)
         except Exception as exc:  # noqa: BLE001
             try:
                 frame = _month_from_daily(ds)

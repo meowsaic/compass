@@ -141,6 +141,74 @@ def test_split_mask_ignores_real_subscription() -> None:
     assert not mask.any()
 
 
+def test_legulegu_all_a_pb_retries_transient_csrf_failure(monkeypatch) -> None:
+    """乐咕页面偶发缺 _csrf：短退避重试后应恢复，而不是直接丢弃 pb_median。"""
+    import sys
+    import types
+
+    from compass.sources import legulegu
+
+    calls = {"n": 0}
+
+    def fake_pb():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("DataParsingError: legulegu 页面中未找到 _csrf 令牌")
+        return pd.DataFrame({
+            "date": ["2026-11-30", "2026-12-16"],
+            "middlePB": [2.32, 2.30],
+            "equalWeightAveragePB": [3.44, 3.37],
+        })
+
+    monkeypatch.setitem(sys.modules, "akshare", types.SimpleNamespace(stock_a_all_pb=fake_pb))
+    monkeypatch.setattr(legulegu, "LG_PB_PAUSE", 0.0)
+    out = legulegu._all_a_pb()
+    assert calls["n"] == 2
+    assert out["pb_median"].tolist() == [2.32, 2.30]
+    assert out["pb_ew"].tolist() == [3.44, 3.37]
+
+
+def test_gold_falls_back_to_sina_au0_when_sge_tls_fails(monkeypatch) -> None:
+    """上金所 TLS 不可用时降级新浪沪金主力连续 AU0，仍返回 close 序列。"""
+    import sys
+    import types
+
+    from compass.sources import long_history
+
+    def sge_boom():
+        raise RuntimeError("SSLError: UNEXPECTED_EOF_WHILE_READING")
+
+    def au0(symbol="AU0"):
+        assert symbol == "AU0"
+        return pd.DataFrame({
+            "日期": ["2026-12-15", "2026-12-16"],
+            "收盘价": [798.66, 796.96],
+        })
+
+    monkeypatch.setitem(
+        sys.modules, "akshare", types.SimpleNamespace(spot_hist_sge=sge_boom, futures_main_sina=au0)
+    )
+    out = long_history._gold()
+    assert out["date"].dt.strftime("%Y-%m-%d").tolist() == ["2026-12-15", "2026-12-16"]
+    assert out["close"].tolist() == [798.66, 796.96]
+
+
+def test_gold_raises_when_all_sources_fail(monkeypatch) -> None:
+    import sys
+    import types
+
+    from compass.sources import long_history
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("network down")
+
+    monkeypatch.setitem(
+        sys.modules, "akshare", types.SimpleNamespace(spot_hist_sge=boom, futures_main_sina=boom)
+    )
+    with pytest.raises(RuntimeError, match="可用来源均失败"):
+        long_history._gold()
+
+
 def test_erp_invalid_inputs() -> None:
     from compass.domain.allocation import erp_value
 

@@ -176,6 +176,62 @@ def test_sw_monthly_full_payload_is_written(store, monkeypatch) -> None:
     assert store.market.latest_date("sw_monthly") == "2026-11-30"
 
 
+def test_sw_monthly_missing_dy_is_filled_from_daily(store, monkeypatch) -> None:
+    """上游月报整列 dy 为空（如 2013-06）时用官方日度月内最后有效值补齐。"""
+    from compass.sources import sw
+
+    monthly = _sw_monthly_frame(31)
+    monthly["股息率"] = float("nan")
+
+    def daily(symbol, start_date, end_date):
+        frame = _sw_daily_frame(31)
+        for code_idx, _ in enumerate(frame["指数代码"]):
+            frame.loc[code_idx, "股息率"] = 1.5 + code_idx * 0.1
+        return frame
+
+    fake = types.SimpleNamespace(
+        index_analysis_week_month_sw=lambda symbol: pd.DataFrame({"date": ["2026-11-30"]}),
+        index_analysis_monthly_sw=lambda symbol, date: monthly,
+        index_analysis_daily_sw=daily,
+    )
+    monkeypatch.setitem(sys.modules, "akshare", fake)
+    written = sw.refresh_monthly(store, force=True)
+    assert written == 31 * 4
+    frame = store.market.load_wide("sw_monthly", "dy")
+    assert len(frame) == 1
+    assert frame.iloc[0].notna().all()
+
+
+def test_repair_sw_uses_existing_month_date(store, monkeypatch) -> None:
+    """repair-sw 必须沿用当月已有日期（如 2013-06-28），不能另造月末 06-30 行。"""
+    from compass.services.data_repair import repair_sw_from_daily, sw_missing_months
+    from compass.sources import sw
+
+    store.market.upsert_series(
+        "sw_monthly", "801050",
+        pd.DataFrame({"date": ["2013-06-28"], "close": [2391.96], "pe": [2.31], "pb": [32.65]}),
+        ["close", "pe", "pb"],
+    )
+    issues = sw_missing_months(store, ["801050"])
+    assert issues and issues[0]["date"] == "2013-06-28"
+
+    daily = pd.DataFrame({
+        "date": pd.to_datetime(["2013-06-27", "2013-06-28"]),
+        "code": ["801050", "801050"],
+        "name": ["有色金属", "有色金属"],
+        "close": [2400.0, 2391.96],
+        "pe": [2.30, 2.31],
+        "pb": [32.0, 32.65],
+        "dy": [1.10, 1.25],
+    })
+    monkeypatch.setattr(sw, "fetch_daily", lambda start, end: daily)
+    written = repair_sw_from_daily(store, issues, log=lambda *a, **k: None)
+    assert written == 1
+    assert sw_missing_months(store, ["801050"]) == []
+    dates = store.market.available_dates("sw_monthly")
+    assert dates == ["2013-06-28"]
+
+
 class _FakeResponse:
     def __init__(self, payload: dict) -> None:
         self._payload = payload
