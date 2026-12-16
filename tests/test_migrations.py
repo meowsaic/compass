@@ -38,6 +38,7 @@ def content_checksum(path, tables=TABLES, columns=None) -> dict[str, str]:
 
 
 @pytest.mark.integration
+@pytest.mark.full_db
 def test_reconstructed_v3_schema_migrates_losslessly_and_idempotently(db_store: Store) -> None:
     """用真实数据重建 v3 结构后迁移，验证 v3→v5 无损且可重复打开。
 

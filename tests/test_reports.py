@@ -6,9 +6,9 @@ from compass.render import markdown
 
 
 @pytest.mark.integration
-def test_markdown_generation(db_store, tmp_path, monkeypatch) -> None:
-    analysis = db_store.artifacts.get("analysis")
-    bt = db_store.artifacts.get("backtest") or {}
+def test_markdown_generation(seeded_store, tmp_path, monkeypatch) -> None:
+    analysis = seeded_store.artifacts.get("analysis")
+    bt = seeded_store.artifacts.get("backtest") or {}
     from compass.config import load_config
 
     monkeypatch.setattr(markdown, "DOCS", tmp_path)

@@ -441,6 +441,7 @@ def test_build_backtest_payload_and_report_record_gold_benchmark_exclusion(tmp_p
 
 
 @pytest.mark.integration
+@pytest.mark.full_db
 def test_rebalance_records_actual_input_dates(db_store) -> None:
     from compass.config import load_config
     from compass.engine import backtest
@@ -450,6 +451,11 @@ def test_rebalance_records_actual_input_dates(db_store) -> None:
         build_panels,
     )
 
+    missing = db_store.capabilities.missing(
+        datasets=("sw_monthly", "cs_index_long", "treasury_long")
+    )
+    if missing:
+        pytest.skip(f"public DB lacks {', '.join(missing)}")
     cfg = load_config().raw
     panels = build_panels(db_store, cfg)
     t = panels.all_dates.max()
@@ -484,12 +490,18 @@ def test_baseline_compare_policy_check_is_honest() -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.full_db
 def test_internal_missing_month_is_not_zero_return(db_store) -> None:
     """标普内部整月断档时，该月及恢复月收益都必须是未知，不能填成 0。"""
     from compass.config import load_config
     from compass.engine.panels import build_panels
     from compass.storage import db
 
+    missing = db_store.capabilities.missing(
+        datasets=("spx", "sw_monthly", "cs_index_long", "treasury_long")
+    )
+    if missing:
+        pytest.skip(f"public DB lacks {', '.join(missing)}")
     spx = db_store.market.load_frame("spx", ref="")
     months = sorted(set(pd.to_datetime(spx.index).to_period("M")))
     mid = months[len(months) // 2]
@@ -508,7 +520,11 @@ def test_internal_missing_month_is_not_zero_return(db_store) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.full_db
 def test_backtest_artifact_baseline(db_store) -> None:
+    missing = db_store.capabilities.missing(artifacts=("backtest",))
+    if missing:
+        pytest.skip(f"public DB lacks {', '.join(missing)}")
     bt = db_store.artifacts.get("backtest")
     m = bt["full_metrics"][bt["choice"]]
     # v6.1：ERP 改为分段口径（2011-06 起中证滚动 PE 日频，更早乐咕静态 PE
@@ -525,11 +541,17 @@ def test_backtest_artifact_baseline(db_store) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.full_db
 def test_frozen_quarterly_weights(db_store) -> None:
     from compass.config import load_config
     from compass.engine import backtest
     from compass.engine.panels import build_panels
 
+    missing = db_store.capabilities.missing(
+        datasets=("sw_monthly", "cs_index_long", "treasury_long")
+    )
+    if missing:
+        pytest.skip(f"public DB lacks {', '.join(missing)}")
     cfg = load_config().raw
     panels = build_panels(db_store, cfg)
     expected = {
