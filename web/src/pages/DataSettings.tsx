@@ -1,13 +1,77 @@
-import { useState } from 'react'
-import { api, fmt, shortDate } from '../api'
-import { DataTable, ErrorBox, Loading, PageHeader, Panel, Status, usePolling } from '../components'
+import { useMemo, useState } from 'react'
+import { api, fmt, shortDate, type DataQualityPayload, type DatasetItem } from '../api'
+import { DataTable, Empty, ErrorBox, Loading, PageHeader, Panel, Segmented, Status, usePolling } from '../components'
+
+const CATEGORY_ORDER = ['核心估值', '市场与宏观', '资金面与 ETF', '基金持仓研究', '赔率与另类资产', '其他']
+
+function freshnessOf(item: DatasetItem): string {
+  if (item.freshness_status) return String(item.freshness_status)
+  if (item.rows === 0) return 'empty'
+  if (item.status === 'ok') return 'ok'
+  if ((item.issues || []).some(issue => ['stale', 'stale_ref', 'stale_field'].includes(issue.code))) return 'stale'
+  return item.status === 'error' ? 'stale' : 'warning'
+}
+
+function freshnessTone(value: string): 'good' | 'warn' | 'bad' | 'neutral' {
+  if (value === 'ok') return 'good'
+  if (value === 'warning') return 'warn'
+  if (value === 'stale' || value === 'empty') return 'bad'
+  return 'neutral'
+}
+
+function freshnessLabel(value: string): string {
+  return { ok: '正常', warning: '注意', stale: '陈旧', empty: '缺失' }[value] || value
+}
 
 export default function DataSettings() {
-  const { data, error, loading, reload } = usePolling(() => api.get<any>('/api/data'), [])
+  const { data, error, loading, reload } = usePolling(() => api.get<DataQualityPayload>('/api/data'), [])
   const [busy, setBusy] = useState('')
   const [message, setMessage] = useState('')
   const [taskId, setTaskId] = useState('')
+  const [search, setSearch] = useState('')
+  const [category, setCategory] = useState('all')
+  const [freshness, setFreshness] = useState('all')
   const issues = data?.issues || []
+  const datasets = useMemo(() => data?.datasets || [], [data?.datasets])
+  const categories = useMemo(() => {
+    const present = new Set(datasets.map(item => item.category || '其他'))
+    const ordered = CATEGORY_ORDER.filter(name => present.has(name))
+    for (const name of present) if (!ordered.includes(name)) ordered.push(name)
+    return ordered
+  }, [datasets])
+  const freshCounts = useMemo(() => {
+    const counts: Record<string, number> = { ok: 0, warning: 0, stale: 0, empty: 0 }
+    for (const item of datasets) {
+      const state = freshnessOf(item)
+      counts[state] = (counts[state] || 0) + 1
+    }
+    return counts
+  }, [datasets])
+  const filteredDatasets = useMemo(() => {
+    const query = search.trim().toLowerCase()
+    return datasets.filter(item => {
+      if (category !== 'all' && (item.category || '其他') !== category) return false
+      if (freshness !== 'all' && freshnessOf(item) !== freshness) return false
+      if (!query) return true
+      const coverage = item.field_coverage
+      const haystack = [
+        item.key, item.title, item.provider, item.category, item.unit,
+        ...(coverage?.present || []), ...(coverage?.missing || []),
+      ].filter(Boolean).join(' ').toLowerCase()
+      return haystack.includes(query)
+    })
+  }, [datasets, search, category, freshness])
+  const grouped = useMemo(() => {
+    const map = new Map<string, DatasetItem[]>()
+    for (const item of filteredDatasets) {
+      const name = item.category || '其他'
+      if (!map.has(name)) map.set(name, [])
+      map.get(name)!.push(item)
+    }
+    return categories
+      .filter(name => map.has(name))
+      .map(name => ({ category: name, rows: map.get(name)! }))
+  }, [filteredDatasets, categories])
 
   async function action(kind: 'backup' | 'export' | 'verify') {
     setBusy(kind); setMessage('')
@@ -40,11 +104,11 @@ export default function DataSettings() {
     <PageHeader eyebrow="DATA / 数据与维护" description="原始观测、抓取日志与派生结果分开保存。" actions={<><button className="button secondary" disabled={!!busy} onClick={() => runTask('recalculate')}>{busy === 'recalculate' ? '重算中…' : '仅本地重算'}</button><button className="button primary" disabled={!!busy} onClick={() => runTask('update')}>{busy === 'update' ? '更新中…' : '在线更新核心数据'}</button></>} />
     {message && <div className={`notice ${message.includes('失败') ? 'bad' : 'info'}`} role="status">{message}{taskId && <span className="mono"> · 任务 {taskId}</span>}</div>}
     <div className="metric-grid compact">
-      <div className="mini-card"><span>数据决策状态</span><Status tone={data.decision_ready ? 'good' : 'bad'}>{data.decision_ready ? '核心覆盖可用' : `${data.blocking_issue_count} 项阻断`}</Status></div>
-      <div className="mini-card"><span>质量问题</span><b>{data.issue_count || 0}</b><small>{issues.filter((i: any) => i.severity === 'warning').length} 个警告</small></div>
+      <div className="mini-card"><span>数据决策状态</span><Status tone={data?.decision_ready ? 'good' : 'bad'}>{data?.decision_ready ? '核心覆盖可用' : `${data?.blocking_issue_count ?? 0} 项阻断`}</Status></div>
+      <div className="mini-card"><span>质量问题</span><b>{data?.issue_count || 0}</b><small>{issues.filter((i: any) => i.severity === 'warning').length} 个警告</small></div>
       <div className="mini-card"><span>SQLite 完整性</span><Status tone={verification.checks?.integrity ? 'good' : 'bad'}>{verification.checks?.integrity ? 'ok' : '异常'}</Status></div>
       <div className="mini-card"><span>外键 / 元数据</span><Status tone={verification.ok ? 'good' : 'warn'}>{verification.ok ? '通过' : '有不一致'}</Status></div>
-      <div className="mini-card"><span>Schema</span><b>v{verification.schema_version}</b><small>检查时间 {shortDate(data.checked_at)}</small></div>
+      <div className="mini-card"><span>Schema</span><b>v{verification.schema_version}</b><small>检查时间 {shortDate(data?.checked_at)}</small></div>
     </div>
 
     {issues.length > 0 && <Panel title="需要关注的数据问题"><DataTable rows={issues} rowKey={(i: any, n: number) => `${i.dataset}-${i.code}-${i.ref}-${n}`} columns={[
@@ -53,15 +117,98 @@ export default function DataSettings() {
       { key: 'last_date', label: '最后日期', render: (i: any) => shortDate(i.last_date) }, { key: 'message', label: '说明', width: 420 },
     ]} /></Panel>}
 
-    <Panel title="数据集目录与新鲜度" subtitle="行数为序列元数据统计。" actions={<button className="text-button" onClick={() => action('verify')} disabled={busy === 'verify'}>重新校验数据库</button>}>
-      <DataTable maxHeight={560} rows={data?.datasets || []} rowKey={(d: any) => d.key} columns={[
-        { key: 'key', label: '数据集' }, { key: 'title', label: '名称' }, { key: 'provider', label: '来源' }, { key: 'frequency', label: '频率' },
-        { key: 'rows', label: '行数', align: 'right', render: (d: any) => fmt(d.rows, 0) }, { key: 'refs', label: '标的数', align: 'right' },
-        { key: 'first_date', label: '起始', render: (d: any) => shortDate(d.first_date) }, { key: 'last_date', label: '截止', render: (d: any) => shortDate(d.last_date) },
-        { key: 'age_days', label: '滞后天数', align: 'right', render: (d: any) => d.age_days == null ? '—' : `${d.age_days} / ${d.max_age_days ?? '—'}` },
-        { key: 'unit', label: '单位/口径' },
-        { key: 'status', label: '状态', render: (d: any) => <Status tone={d.status === 'ok' ? 'good' : d.status === 'error' ? 'bad' : 'warn'}>{d.status === 'ok' ? '正常' : d.status === 'error' ? '异常' : '注意'}</Status> },
-      ]} />
+    <Panel title="数据集目录与新鲜度" subtitle={`按类别分组 · 共 ${datasets.length} 个数据集：正常 ${freshCounts.ok} / 注意 ${freshCounts.warning} / 陈旧 ${freshCounts.stale} / 缺失 ${freshCounts.empty} · 行数为序列元数据统计`} actions={<button className="text-button" onClick={() => action('verify')} disabled={busy === 'verify'}>重新校验数据库</button>}>
+      <div className="toolbar wrap">
+        <input className="search" value={search} onChange={e => setSearch(e.target.value)} placeholder="搜索数据集 / 名称 / 来源 / 字段" aria-label="搜索数据集" />
+        <select value={category} onChange={e => setCategory(e.target.value)} aria-label="筛选类别">
+          <option value="all">全部类别</option>
+          {categories.map(name => <option key={name} value={name}>{name}</option>)}
+        </select>
+        <Segmented value={freshness} onChange={setFreshness} label="按状态筛选" options={[
+          { value: 'all', label: '全部' },
+          { value: 'ok', label: '正常' },
+          { value: 'warning', label: '注意' },
+          { value: 'stale', label: '陈旧' },
+          { value: 'empty', label: '缺失' },
+        ]} />
+        <span className="muted">显示 {filteredDatasets.length} / {datasets.length} 个</span>
+      </div>
+      {grouped.length ? grouped.map(group => (
+        <div className="dataset-group" key={group.category}>
+          <div className="dataset-group-head">
+            <h3>{group.category}</h3>
+            <span className="muted">
+              {group.rows.length} 个 · 缺失 {group.rows.filter(item => freshnessOf(item) === 'empty').length} · 陈旧 {group.rows.filter(item => freshnessOf(item) === 'stale').length}
+            </span>
+          </div>
+          <DataTable maxHeight={520} rows={group.rows} rowKey={(d: any) => d.key} columns={[
+            {
+              key: 'title', label: '数据集', sortable: true,
+              render: (d: DatasetItem) => <div><span>{d.title}</span><span className="dataset-key">{d.key}</span></div>,
+            },
+            { key: 'provider', label: '来源', sortable: true, render: (d: DatasetItem) => d.provider || '—' },
+            { key: 'frequency', label: '频率', render: (d: DatasetItem) => d.frequency || '—' },
+            {
+              key: 'rows', label: '行数', align: 'right', sortable: true,
+              render: (d: DatasetItem) => d.rows === 0 ? <Status tone="bad">0 行</Status> : fmt(d.rows, 0),
+            },
+            { key: 'refs', label: '标的数', align: 'right', sortable: true, render: (d: DatasetItem) => d.refs ?? 0 },
+            {
+              key: 'field_coverage', label: '字段覆盖', sortable: true,
+              sortValue: (d: DatasetItem) => d.field_coverage?.ratio ?? null,
+              render: (d: DatasetItem) => {
+                const coverage = d.field_coverage
+                if (!coverage || coverage.expected === 0) return <span className="muted">未定义必填字段</span>
+                return <span className="dataset-tags">
+                  <span className={coverage.missing.length ? 'dataset-missing' : ''}>{coverage.present.length}/{coverage.expected}</span>
+                  {coverage.missing.length > 0 && <Status tone="warn">缺 {coverage.missing.slice(0, 3).join('、')}{coverage.missing.length > 3 ? '…' : ''}</Status>}
+                </span>
+              },
+            },
+            {
+              key: 'last_date', label: '最新观测', sortable: true,
+              render: (d: DatasetItem) => d.last_date ? shortDate(d.last_date) : <Status tone="warn">无数据</Status>,
+            },
+            {
+              key: 'age_days', label: '滞后天数', align: 'right', sortable: true,
+              sortValue: (d: DatasetItem) => d.age_days ?? null,
+              render: (d: DatasetItem) => d.age_days == null ? '—' : `${d.age_days} / ${d.max_age_days ?? '—'}`,
+            },
+            {
+              key: 'status', label: '状态', sortable: true,
+              sortValue: (d: DatasetItem) => freshnessOf(d),
+              render: (d: DatasetItem) => {
+                const state = freshnessOf(d)
+                return <Status tone={freshnessTone(state)}>{freshnessLabel(state)}</Status>
+              },
+            },
+            {
+              key: 'affects_decision_ready', label: '影响 decision_ready', sortable: true,
+              sortValue: (d: DatasetItem) => d.affects_decision_ready ? 2 : d.critical ? 1 : 0,
+              render: (d: DatasetItem) => d.affects_decision_ready
+                ? <Status tone="bad">是 · 阻断</Status>
+                : d.critical
+                  ? <Status tone="info">核心数据 · 当前不阻断</Status>
+                  : <Status>否</Status>,
+            },
+            {
+              key: 'issues', label: '问题 / 缺失说明', width: 340,
+              render: (d: DatasetItem) => {
+                const rows = d.issues || []
+                if (!rows.length) return <Status tone="good">无</Status>
+                return <div>
+                  {rows.slice(0, 2).map((issue, index) => (
+                    <div key={index} className={issue.severity === 'error' ? 'dataset-missing' : 'muted'}>
+                      {issue.code === 'missing_required_field' && issue.field ? `缺字段 ${issue.field}（${issue.ref || '合计'}）` : issue.message}
+                    </div>
+                  ))}
+                  {rows.length > 2 && <span className="muted">另 {rows.length - 2} 项</span>}
+                </div>
+              },
+            },
+          ]} />
+        </div>
+      )) : <Empty title="没有符合筛选条件的数据集" detail="调整搜索词、类别或状态筛选。" />}
     </Panel>
 
     <div className="grid two-one">

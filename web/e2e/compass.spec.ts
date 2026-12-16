@@ -230,3 +230,26 @@ test('行业配置图例筛选不被轮询与重绘重置', async ({ page }) => 
     expect(await chart.screenshot()).toEqual(kept)
   }
 })
+
+test('数据页表头支持键盘排序且空值始终置底', async ({ page }) => {
+  test.skip(!hasData, missingData)
+  test.skip(!fs.existsSync(path.resolve(here, '../dist/index.html')), '缺少 web/dist 构建产物')
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await page.goto('/#/data')
+  await expect(page.locator('.eyebrow').filter({ hasText: 'DATA' })).toBeVisible({ timeout: 20000 })
+  const group = page.locator('.dataset-group').filter({ hasText: '核心估值' }).first()
+  const header = group.getByRole('columnheader', { name: '滞后天数' })
+  await header.focus()
+  await page.keyboard.press('Enter')
+  await expect(header).toHaveAttribute('aria-sort', 'descending')
+  const rows = group.locator('tbody tr')
+  const count = await rows.count()
+  expect(count).toBeGreaterThan(1)
+  // 降序：有滞后天数的排前面，缺失值（—）保持最后。
+  expect((await rows.nth(count - 1).innerText())).toContain('—')
+  expect((await rows.nth(0).innerText())).not.toContain('—')
+  await page.keyboard.press('Enter')
+  await expect(header).toHaveAttribute('aria-sort', 'ascending')
+  expect((await rows.nth(count - 1).innerText())).toContain('—')
+  expect((await rows.nth(0).innerText())).not.toContain('—')
+})

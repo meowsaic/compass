@@ -88,8 +88,10 @@ export function DataTable({ columns, rows, rowKey, maxHeight = 420, onRowClick, 
             style={{ textAlign: c.align || 'left', minWidth: c.width, cursor: c.sortable ? 'pointer' : undefined }}
             className={c.sortable ? 'sortable' : ''}
             aria-sort={sort?.key === c.key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : c.sortable ? 'none' : undefined}
-            title={c.sortable ? '点击排序：降序 → 升序 → 取消' : undefined}
+            title={c.sortable ? '点击或按 Enter/空格排序：降序 → 升序 → 取消' : undefined}
+            tabIndex={c.sortable ? 0 : undefined}
             onClick={c.sortable ? () => toggle(c.key) : undefined}
+            onKeyDown={c.sortable ? (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(c.key) } } : undefined}
           >
             {c.label}
             {c.sortable && <span className={`sort-mark${sort?.key === c.key ? ' active' : ''}`} aria-hidden="true">{sort?.key === c.key ? (sort.dir === 'desc' ? '▼' : '▲') : '↕'}</span>}

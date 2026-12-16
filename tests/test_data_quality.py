@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
-from compass.services.data_quality import assess_data_quality
+from compass.services.data_quality import CATEGORY_ORDER, assess_data_quality
 from compass.storage.repositories import Store
 
 NOW = pd.Timestamp("2026-12-09 12:00").to_pydatetime()
@@ -149,3 +150,49 @@ def test_required_ref_staleness_is_not_hidden_by_other_refs(store: Store) -> Non
     issue = next(i for i in quality["issues"] if i["code"] == "stale_ref")
     assert issue["ref"] == "000905"
     assert issue["last_date"] == "2026-01-01"
+
+
+def test_dataset_catalog_includes_unregistered_and_reports_field_coverage(store: Store) -> None:
+    for dataset, ref, field, value in (
+        ("treasury", "", "cn10y", 2.0),
+        ("cs_index", "000300", "close", 1.0),
+        ("sw_monthly", "801050", "close", 1.0),
+        ("legulegu_pe", "000300", "static_pe", 1.0),
+        ("lg_valuation", "all_a", "dy", 2.0),
+        ("lg_valuation", "all_a", "pe_ttm_median", 15.0),
+    ):
+        put(store, dataset, ref, "2026-12-08", field, value)
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    datasets = {d["key"]: d for d in quality["datasets"]}
+    # gold 未入库也必须出现在目录中并明确标记为空，而不是从列表里消失。
+    gold = datasets["gold"]
+    assert gold["rows"] == 0
+    assert gold["in_database"] is False
+    assert gold["freshness_status"] == "empty"
+    assert gold["category"] == "赔率与另类资产"
+    assert gold["field_coverage"]["missing"] == ["close"]
+    # 已入库但缺字段（如 pb_median）也给出字段覆盖，而非留空。
+    lg = datasets["lg_valuation"]
+    assert lg["in_database"] is True
+    assert "pb_median" in lg["field_coverage"]["missing"]
+    assert "dy" in lg["field_coverage"]["present"]
+    assert lg["field_coverage"]["ratio"] == pytest.approx(0.5)
+    # 目录按类别顺序连续分组。
+    categories = [d["category"] for d in quality["datasets"]]
+    assert categories == sorted(
+        categories,
+        key=lambda c: CATEGORY_ORDER.index(c) if c in CATEGORY_ORDER else len(CATEGORY_ORDER),
+    )
+
+
+def test_freshness_status_and_decision_impact_are_explicit(store: Store) -> None:
+    put(store, "treasury", "", "2026-01-01", "cn10y", 2.0)
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    treasury = next(d for d in quality["datasets"] if d["key"] == "treasury")
+    assert treasury["status"] == "error"
+    assert treasury["freshness_status"] == "stale"
+    assert treasury["affects_decision_ready"] is True
+    # 非阻断的缺失/警告数据不标记为影响 decision_ready。
+    gold = next(d for d in quality["datasets"] if d["key"] == "gold")
+    assert gold["affects_decision_ready"] is False
+    assert gold["status"] == "warning"

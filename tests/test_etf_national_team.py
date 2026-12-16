@@ -598,8 +598,52 @@ def test_queries_national_team_frame_key_includes_today(store, monkeypatch) -> N
     keys_day2 = {key for key in frame_cache._FRAME_CACHE if key and key[0] == "national_team"}
     assert len(keys_day1) == 1
     assert len(keys_day2 - keys_day1) == 1
-    assert next(iter(keys_day1))[4] == "2026-12-16"
-    assert next(iter(keys_day2 - keys_day1))[4] == "2026-12-17"
+    key_day1 = next(iter(keys_day1))
+    key_day2 = next(iter(keys_day2 - keys_day1))
+    assert key_day1[1] == "v2"
+    assert key_day2[1] == "v2"
+    assert key_day1[5] == "2026-12-16"
+    assert key_day2[5] == "2026-12-17"
+
+
+def test_queries_national_team_ignores_old_cache_key(store, monkeypatch) -> None:
+    import hashlib
+    import json
+
+    import compass.services.queries as queries_mod
+    from compass.services.queries import Queries
+
+    config = _broad_config("510300")
+    store.market.upsert_series(
+        "nt_shares", "510300", pd.DataFrame({"date": ["2026-12-01"], "shares": [1e8]}), ["shares"]
+    )
+    store.market.upsert_series(
+        "nt_prices", "510300", pd.DataFrame({"date": ["2026-12-01"], "close": [4.0]}), ["close"]
+    )
+
+    class FakeDate:
+        @classmethod
+        def today(cls):
+            return pd.Timestamp("2026-12-16").date()
+
+    monkeypatch.setattr(queries_mod, "date", FakeDate)
+    flows_config = json.dumps(config.raw.get("flows") or {}, ensure_ascii=False, sort_keys=True)
+    flows_tag = hashlib.sha256(flows_config.encode()).hexdigest()
+    old_key = ("national_team", "3y", "week", flows_tag[:12], "2026-12-16")
+    stale_payload = {"share_flow_proxy": {"scope": None, "scope_count": None}}
+    frame_cache._FRAME_CACHE.clear()
+    frame_cache.cached_frame(old_key, store, lambda: stale_payload)
+    # 仅清内存，保留磁盘上的旧结构缓存，模拟升级前旧服务遗留。
+    frame_cache._FRAME_CACHE.clear()
+
+    view = Queries(store, config).flows()["national_team"]
+    proxy = view["share_flow_proxy"]
+    assert proxy["scope"] == "broad"
+    assert proxy["scope_count"] == 1
+    assert proxy["etf_count"] == 1
+    keys = {key for key in frame_cache._FRAME_CACHE if key and key[0] == "national_team"}
+    assert old_key not in keys
+    assert keys and all(key[1] == "v2" for key in keys)
 
 
 def test_fetch_navs_uses_real_dates_only_and_skips_when_current(store, monkeypatch) -> None:

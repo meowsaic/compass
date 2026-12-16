@@ -1,5 +1,174 @@
 export const SNAPSHOT = import.meta.env.MODE === 'snapshot'
 
+export interface DataBasis {
+  basis: string
+  is_confirmed_holding: boolean
+  frequency?: string
+  note?: string
+}
+
+export interface ConfirmedHoldingsSummary extends DataBasis {
+  as_of?: string | null
+  report_period_as_of?: string | null
+  available_as_of?: string | null
+  etf_count: number
+  shares_yi?: number | null
+  value_yi?: number | null
+  priced_count?: number
+  missing_price_count?: number
+  publish_date_known_count?: number
+  periods?: Record<string, number>
+  oldest_period?: string | null
+  mixed_periods?: boolean
+}
+
+export interface MonthlyFlowRow {
+  month: string
+  net_yi: number | null
+}
+
+export interface ShareFlowProxySummary extends DataBasis {
+  scope?: string
+  scope_label?: string
+  scope_count?: number
+  configured_count?: number
+  as_of?: string | null
+  etf_count?: number
+  priced_count?: number
+  missing_price_count?: number
+  stale_count?: number
+  shares_yi?: number | null
+  value_yi?: number | null
+  net_20d_yi?: number | null
+  net_20d_coverage?: string | null
+  monthly_flow?: MonthlyFlowRow[]
+}
+
+export interface MarginYoy {
+  delta: number | null
+  pct: number | null
+  base_date: string | null
+  base: number | null
+}
+
+export interface MarginView {
+  as_of?: string
+  rows?: number
+  start?: string
+  latest?: Record<string, number | null>
+  pct_all?: Record<string, number | null>
+  pct_3y?: Record<string, number | null>
+  change?: Record<string, Record<string, number | null>>
+  yoy?: Record<string, MarginYoy>
+  implied?: Record<string, number | null>
+  series?: Record<string, any>[]
+  trend?: Record<string, any>[]
+  trend_start?: string | null
+  trend_end?: string | null
+  range_change?: Record<string, number | null>
+  metrics?: string[]
+  [key: string]: any
+}
+
+export interface NationalTeamView {
+  range_change?: Record<string, number | null>
+  price_coverage?: Record<string, number>
+  as_of?: { shares?: string | null; prices?: string | null; holders?: string | null; view?: string }
+  windows?: number[]
+  groups?: Record<string, any>[]
+  etfs?: Record<string, any>[]
+  broad?: Record<string, any>
+  total?: Record<string, any>
+  configured_count?: number
+  missing_codes?: string[]
+  series?: Record<string, any>[]
+  monthly_flow?: MonthlyFlowRow[]
+  trend?: Record<string, any>[]
+  trend_basis?: string
+  trend_note?: string
+  trend_etf_count?: number
+  trend_start?: string | null
+  split_days?: number
+  holders?: Record<string, any>[]
+  holders_total?: Record<string, any>
+  data_basis?: Record<string, DataBasis>
+  confirmed_holdings?: ConfirmedHoldingsSummary
+  share_flow_proxy?: ShareFlowProxySummary
+  index_aggregates?: Record<string, any>[]
+  universe?: Record<string, any>
+  broad_index_trend?: Record<string, any>
+  empty_reason?: string
+  [key: string]: any
+}
+
+export interface FlowsPayload {
+  margin?: MarginView
+  national_team?: NationalTeamView
+  fund_position?: Record<string, any>
+  fund_industry?: Record<string, any>
+  summary?: { label: string; value: string; note?: string }[]
+  trend_range?: string
+  granularity?: string
+  [key: string]: any
+}
+
+export interface FieldCoverage {
+  expected: number
+  present: string[]
+  missing: string[]
+  ratio: number | null
+}
+
+export interface DatasetIssue {
+  code: string
+  severity: 'error' | 'warning' | string
+  message: string
+  dataset?: string
+  ref?: string
+  field?: string
+  last_date?: string | null
+}
+
+export interface DatasetItem {
+  key: string
+  title: string
+  category?: string
+  provider?: string
+  frequency?: string
+  unit?: string
+  rows: number
+  refs: number
+  fields: number
+  first_date?: string | null
+  last_date?: string | null
+  age_days?: number | null
+  max_age_days?: number | null
+  status?: 'ok' | 'warning' | 'error' | string
+  freshness_status?: 'ok' | 'warning' | 'stale' | 'empty' | string
+  critical?: boolean
+  affects_decision_ready?: boolean
+  in_database?: boolean
+  field_coverage?: FieldCoverage
+  issues?: DatasetIssue[]
+  last_fetch?: Record<string, any> | null
+  [key: string]: any
+}
+
+export interface DataQualityPayload {
+  checked_at?: string
+  decision_ready?: boolean
+  status?: string
+  issue_count?: number
+  blocking_issue_count?: number
+  issues?: DatasetIssue[]
+  datasets?: DatasetItem[]
+  definitions?: Record<string, any>
+  fetch_log?: Record<string, any>[]
+  artifacts?: Record<string, any>[]
+  verification?: Record<string, any>
+  [key: string]: any
+}
+
 const SNAPSHOT_FILES: Record<string, string> = {
   '/api/health': 'health',
   '/api/overview': 'overview',

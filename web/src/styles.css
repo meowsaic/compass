@@ -84,6 +84,7 @@ main { min-width: 0; }
 .metric-bad .metric-value { color: #e29a92; }
 .grid { display: grid; gap: 16px; margin-bottom: 18px; }
 .grid.two-one { grid-template-columns: minmax(0, 1.8fr) minmax(280px, .8fr); }
+.grid.two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .grid > .panel { min-width: 0; }
 .panel { background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--radius); padding: 20px; margin-bottom: 18px; min-width: 0; }
 .grid .panel { margin-bottom: 0; }
@@ -164,6 +165,14 @@ label { display: grid; gap: 7px; color: var(--muted); font-size: 11px; }
 .mini-card b { color: var(--text); font-size: 19px; }
 .mini-card small { color: var(--faint); font-size: 9px; }
 .metric-grid.compact { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.metric-grid.compact.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.dataset-group { margin-top: 20px; }
+.dataset-group:first-of-type { margin-top: 8px; }
+.dataset-group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.dataset-group-head h3 { font-size: 13px; font-weight: 600; color: #d5e1e9; letter-spacing: .01em; }
+.dataset-tags { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.dataset-missing { color: var(--red); }
+.dataset-key { display: block; color: var(--faint); font-size: 9px; margin-top: 3px; font-family: Consolas, "Cascadia Mono", monospace; }
 .button-row { display: flex; gap: 9px; flex-wrap: wrap; }
 .task-item { border-bottom: 1px solid var(--line-soft); padding: 12px 0; }
 .task-item summary { display: grid; grid-template-columns: 75px 1fr auto; align-items: center; gap: 8px; cursor: pointer; list-style: none; }
@@ -174,9 +183,9 @@ label { display: grid; gap: 7px; color: var(--muted); font-size: 11px; }
 
 @media (min-width: 1500px) { .metric-grid { grid-template-columns: repeat(5, 1fr); } }
 @media (max-width: 1180px) {
-  .metric-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .grid.two-one { grid-template-columns: 1fr; }
-  .grid.two-one > .panel + .panel { margin-bottom: 18px; }
+  .metric-grid, .metric-grid.compact.four { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .grid.two-one, .grid.two-col { grid-template-columns: 1fr; }
+  .grid.two-one > .panel + .panel, .grid.two-col > .panel + .panel { margin-bottom: 18px; }
 }
 @media (max-width: 800px) {
   .app-shell { grid-template-columns: 1fr; }
@@ -190,7 +199,7 @@ label { display: grid; gap: 7px; color: var(--muted); font-size: 11px; }
   .page-content { padding: 24px 14px 40px; }
   .page-header { flex-direction: column; align-items: flex-start; gap: 15px; }
   .page-actions { flex-wrap: wrap; width: 100%; }
-  .metric-grid, .metric-grid.compact { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .metric-grid, .metric-grid.compact, .metric-grid.compact.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .metric { min-height: 105px; padding: 14px; }
   .metric-value { font-size: 25px; }
   .panel { padding: 14px; }
@@ -200,7 +209,7 @@ label { display: grid; gap: 7px; color: var(--muted); font-size: 11px; }
   .range-summary { flex-wrap: wrap; gap: 12px; }
 }
 @media (max-width: 430px) {
-  .metric-grid, .metric-grid.compact { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .metric-grid, .metric-grid.compact, .metric-grid.compact.four { grid-template-columns: 1fr 1fr; gap: 8px; }
   .metric-label { font-size: 10px; }
   .metric-value { font-size: 22px; }
   .metric-note { font-size: 9px; }
