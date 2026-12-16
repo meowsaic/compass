@@ -37,6 +37,26 @@ def _broad_config(code: str = "510300", market: str = "sh"):
     return config
 
 
+def test_recent_standard_periods_follow_disclosure_deadline() -> None:
+    assert nt._recent_standard_periods("2026-12-17", count=2) == ["2026-06-30", "2025-12-31"]
+    # 2026-06-30 半年报截止日 8/31 未到，不能提前当作已披露期。
+    assert nt._recent_standard_periods("2026-08-30", count=2) == ["2025-12-31", "2025-06-30"]
+    assert nt._recent_standard_periods("2025-09-01", count=1) == ["2025-06-30"]
+
+
+def test_holder_periods_merges_recent_standard_period(monkeypatch) -> None:
+    class FakeResponse:
+        text = '<select><option value="2025-12-31">2025-12-31</option></select>'
+        apparent_encoding = "utf-8"
+        encoding = "utf-8"
+
+    monkeypatch.setattr(nt, "http_get", lambda *args, **kwargs: FakeResponse())
+    monkeypatch.setattr(
+        nt, "_recent_standard_periods", lambda today=None, count=2: ["2026-06-30", "2025-12-31"]
+    )
+    assert nt._holder_periods("510300") == ["2026-06-30", "2025-12-31"]
+
+
 def _holder(code: str, period: str, holder: str, shares: float = 1e8, pct: float = 10.0):
     return {
         "code": code,

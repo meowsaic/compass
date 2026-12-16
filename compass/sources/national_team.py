@@ -315,6 +315,18 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> tuple[
     return total, failed
 
 
+def _recent_standard_periods(today: Any = None, count: int = 2) -> list[str]:
+    """按披露截止日推导最近已披露的标准报告期，补齐上游页面漏列的期末。"""
+    ref = (pd.Timestamp.today() if today is None else pd.Timestamp(today)).date()
+    candidate: list[str] = []
+    for year in (ref.year, ref.year - 1):
+        for month_day in ("06-30", "12-31"):
+            period = f"{year}-{month_day}"
+            if disclosure_deadline(pd.Timestamp(period).date()) <= ref:
+                candidate.append(period)
+    return sorted(set(candidate), reverse=True)[:count]
+
+
 def _holder_periods(code: str) -> list[str]:
     r = http_get(
         HOLDER_PAGE,
@@ -323,8 +335,11 @@ def _holder_periods(code: str) -> list[str]:
         timeout=25,
     )
     r.encoding = r.apparent_encoding or "utf-8"
-    found = re.findall(r'<option value="(\d{4}-\d{2}-\d{2})"', r.text)
-    return sorted(set(found), reverse=True)
+    found = set(re.findall(r'<option value="(\d{4}-\d{2}-\d{2})"', r.text))
+    # 新浪页面 option 可能滞后于接口实际已披露的最新报告期；合并按截止日推导的
+    # 最近标准期，由上层实际请求接口验证，空响应仍按失败上报。
+    found.update(_recent_standard_periods())
+    return sorted(found, reverse=True)
 
 
 def _holder_rows(code: str, period: str) -> list[dict[str, Any]]:
