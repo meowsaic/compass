@@ -488,3 +488,37 @@ def test_future_date_issue_is_listed_separately(store: Store) -> None:
     assert future[0]["severity"] == "warning"
     dataset = next(d for d in quality["datasets"] if d["key"] == "fund_issuance")
     assert any(i["code"] == "future_date" for i in dataset["issues"])
+
+
+def test_sw_monthly_audit_covers_all_31_industries(store: Store) -> None:
+    from compass.services.data_quality import SW_MONTHLY_INDUSTRIES
+
+    for code in SW_MONTHLY_INDUSTRIES[:-1]:
+        put(store, "sw_monthly", code, "2026-11-30", "close", 100.0)
+        for field in ("pe", "pb", "dy"):
+            put(store, "sw_monthly", code, "2026-11-30", field, 1.0)
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    issue = next(i for i in quality["issues"] if i["code"] == "sw_monthly_missing_industries")
+    assert SW_MONTHLY_INDUSTRIES[-1] in issue["message"]
+
+
+def test_sw_monthly_audit_checks_month_continuity_and_fields(store: Store) -> None:
+    from compass.services.data_quality import SW_MONTHLY_INDUSTRIES
+
+    for code in SW_MONTHLY_INDUSTRIES:
+        for date in ("2026-10-30", "2026-12-31"):
+            put(store, "sw_monthly", code, date, "close", 100.0)
+            put(store, "sw_monthly", code, date, "pe", 1.0)
+            put(store, "sw_monthly", code, date, "pb", 1.0)
+            if not (code == "801050" and date == "2026-10-30"):
+                put(store, "sw_monthly", code, date, "dy", 1.0)
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    codes = {i["code"] for i in quality["issues"] if i["dataset"] == "sw_monthly"}
+    assert "sw_monthly_missing_month" in codes
+    assert "sw_monthly_missing_field" in codes
+    field_issue = next(
+        i for i in quality["issues"]
+        if i["dataset"] == "sw_monthly" and i["code"] == "sw_monthly_missing_field"
+    )
+    assert field_issue["field"] == "dy"
+    assert field_issue["severity"] == "error"

@@ -790,7 +790,10 @@ def cmd_data(args: argparse.Namespace) -> None:
     if action == "repair-sw":
         from compass.services.data_repair import repair_sw_from_daily, sw_missing_months
         config = _config(args)
-        codes = sorted({m["ref"].split(":", 1)[1] for b in config.buckets for m in b.get("members", []) if str(m.get("ref", "")).startswith("sw:")})
+        config_codes = {m["ref"].split(":", 1)[1] for b in config.buckets for m in b.get("members", []) if str(m.get("ref", "")).startswith("sw:")}
+        # 审计覆盖库内全部申万行业（31 个），而不是只修配置启用的子集。
+        present_codes = set(store.market.latest_dates("sw_monthly"))
+        codes = sorted(config_codes | present_codes)
         issues = sw_missing_months(store, codes)
         if getattr(args, "fill", False):
             written = repair_sw_from_daily(store, issues, log=log)

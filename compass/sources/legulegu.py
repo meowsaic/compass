@@ -53,15 +53,39 @@ def load_lg_pe(refresh: bool = False, store: Store | None = None, *, raise_on_fa
 
 LG_VALUATION_DATASET = "lg_valuation"
 LG_VALUATION_REF = "all_a"
+# 乐咕页面偶发返回不含 _csrf 的拦截页（DataParsingError）或短暂 403；
+# 同一请求短退避重试即可恢复，不能把一次抖动当成该字段永久缺失。
+LG_PB_ATTEMPTS = 4
+LG_PB_PAUSE = 1.0
 
 
 def _all_a_pb() -> pd.DataFrame:
+    import time
+
     import akshare as ak
 
-    raw = ak.stock_a_all_pb()
+    raw = None
+    last: Exception | None = None
+    for i in range(LG_PB_ATTEMPTS):
+        try:
+            raw = ak.stock_a_all_pb()
+            if raw is not None and not raw.empty:
+                break
+            last = RuntimeError("接口返回空")
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+        if i < LG_PB_ATTEMPTS - 1:
+            log(f"[乐咕全A PB] 第 {i + 1} 次失败（{type(last).__name__}），重试")
+            time.sleep(LG_PB_PAUSE * (i + 1))
+    if raw is None or raw.empty:
+        raise RuntimeError(
+            f"[乐咕全A PB] 连续 {LG_PB_ATTEMPTS} 次抓取失败：{type(last).__name__} {str(last)[:160]}"
+        ) from last
     out = raw.rename(columns={"date": "date", "middlePB": "pb_median", "equalWeightAveragePB": "pb_ew"})
     out["date"] = pd.to_datetime(out["date"], errors="coerce")
     out = out[["date", "pb_median", "pb_ew"]].dropna(subset=["date"])
+    if out.empty:
+        raise RuntimeError("[乐咕全A PB] 接口返回空")
     return out.sort_values("date")
 
 

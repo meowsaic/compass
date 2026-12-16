@@ -42,7 +42,7 @@ DATASETS: dict[str, dict[str, Any]] = {
     "market_snapshot_history": {"title": "全市场横截面聚合（历史回补）", "category": "市场与宏观", "provider": "腾讯行情", "frequency": "daily", "unit": "家 / 亿元 / 比例", "max_age": None, "critical": False, "fields": ["breadth_pct", "concentration"]},
     "treasury_long": {"title": "国债长历史（2Y/10Y）", "category": "市场与宏观", "provider": "历史归档 / 东方财富", "frequency": "daily", "unit": "%", "max_age": 45, "critical": False, "fields": ["cn2y", "cn10y"]},
     "spx": {"title": "标普500长历史", "category": "赔率与另类资产", "provider": "历史归档", "frequency": "daily", "unit": "点", "max_age": 45, "critical": False, "fields": ["close"]},
-    "gold": {"title": "黄金长历史", "category": "赔率与另类资产", "provider": "历史归档", "frequency": "daily", "unit": "元/克或约定口径", "max_age": 45, "critical": False, "fields": ["close"]},
+    "gold": {"title": "黄金长历史", "category": "赔率与另类资产", "provider": "上海黄金交易所 / 新浪财经（沪金主力连续 AU0）", "frequency": "daily", "unit": "元/克", "max_age": 45, "critical": False, "fields": ["close"]},
     "soybean": {"title": "豆粕长历史", "category": "赔率与另类资产", "provider": "历史归档", "frequency": "daily", "unit": "点", "max_age": 45, "critical": False, "fields": ["close"]},
     # 资金面数据不参与正式决策，但必须可见；只检查新鲜度，不把行业字段当必填。
     "fund_positions": {"title": "主动权益基金股票仓位", "category": "基金持仓研究", "provider": "天天基金", "frequency": "quarterly", "unit": "%", "max_age": 120, "critical": False, "fields": []},
@@ -54,6 +54,110 @@ DATASETS: dict[str, dict[str, Any]] = {
 }
 
 CATEGORY_ORDER = ["核心估值", "市场与宏观", "资金面与 ETF", "基金持仓研究", "赔率与另类资产", "其他"]
+
+# 申万一级行业 2021 版 31 个代码；质量检查必须覆盖全部行业，而不只是配置启用的子集。
+SW_MONTHLY_INDUSTRIES = (
+    "801010", "801030", "801040", "801050", "801080", "801110", "801120", "801130",
+    "801140", "801150", "801160", "801170", "801180", "801200", "801210", "801230",
+    "801710", "801720", "801730", "801740", "801750", "801760", "801770", "801780",
+    "801790", "801880", "801890", "801950", "801960", "801970", "801980",
+)
+SW_MONTHLY_FIELDS = ("close", "pe", "pb", "dy")
+# 2017-01~2021-11 上游月报/日度均只返回 27 个行业（无 801950），是申万分类口径
+# 调整导致的真实空缺，不是抓取失败；连续性检查对该区间单独豁免。
+SW_KNOWN_REF_GAPS = {"801950": (pd.Period("2017-01", freq="M"), pd.Period("2021-11", freq="M"))}
+
+
+def _sw_monthly_audit(store: Store) -> list[dict[str, Any]]:
+    """申万月度完整性审计：31 行业覆盖、月度连续性、全历史字段缺失。"""
+    long = store.market.load_series("sw_monthly", fields=list(SW_MONTHLY_FIELDS))
+    if long.empty:
+        return []
+    long = long.copy()
+    long["ref"] = long["ref"].astype(str)
+    long = long[long["ref"].str.fullmatch(r"\d{6}", na=False)]
+    if long.empty:
+        return []
+    issues: list[dict[str, Any]] = []
+    refs = sorted(set(long["ref"]))
+    missing_refs = sorted(set(SW_MONTHLY_INDUSTRIES) - set(refs))
+    if missing_refs:
+        # 小样本合成库不把“缺少其余行业”升级为阻断，真实全量库缺行业才阻断。
+        severity = "error" if len(refs) >= 16 else "warning"
+        issues.append({
+            "code": "sw_monthly_missing_industries",
+            "severity": severity,
+            "ref": "",
+            "last_date": None,
+            "message": (
+                f"申万月度缺少 {len(missing_refs)} 个一级行业："
+                f"{', '.join(missing_refs[:8])}{' 等' if len(missing_refs) > 8 else ''}"
+            ),
+        })
+    dates = pd.to_datetime(long["date"], errors="coerce").dropna()
+    months = sorted(set(dates.dt.to_period("M")))
+    if len(months) >= 2:
+        expected = pd.period_range(months[0], months[-1], freq="M")
+        missing_months = [str(p) for p in expected if p not in set(months)]
+        if missing_months:
+            issues.append({
+                "code": "sw_monthly_missing_month",
+                "severity": "error",
+                "ref": "",
+                "last_date": str(months[-1]),
+                "message": (
+                    f"申万月度日期不连续：缺 {len(missing_months)} 个月"
+                    f"（{', '.join(missing_months[:6])}{' 等' if len(missing_months) > 6 else ''}）"
+                ),
+            })
+    for ref, group in long.groupby("ref"):
+        ref_months = sorted(set(pd.to_datetime(group["date"], errors="coerce").dropna().dt.to_period("M")))
+        if len(ref_months) < 2:
+            continue
+        expected = pd.period_range(ref_months[0], ref_months[-1], freq="M")
+        gaps = [p for p in expected if p not in set(ref_months)]
+        known = SW_KNOWN_REF_GAPS.get(str(ref))
+        if known is not None:
+            gaps = [p for p in gaps if not (known[0] <= p <= known[1])]
+        if gaps:
+            issues.append({
+                "code": "sw_monthly_ref_gap",
+                "severity": "error",
+                "ref": str(ref),
+                "last_date": str(ref_months[-1]),
+                "message": (
+                    f"行业 {ref} 月度不连续：缺 {len(gaps)} 个月"
+                    f"（{', '.join(str(p) for p in gaps[:6])}{' 等' if len(gaps) > 6 else ''}）"
+                ),
+            })
+    pivot = long.pivot_table(index=["ref", "date"], columns="field", values="value", aggfunc="last")
+    for field in SW_MONTHLY_FIELDS:
+        if field not in pivot.columns:
+            continue
+        if field == "close":
+            mask = pivot[field].isna()
+        else:
+            mask = pivot["close"].notna() & pivot[field].isna()
+        bad = pivot[mask]
+        if bad.empty:
+            continue
+        bad_dates = pd.to_datetime(bad.index.get_level_values("date"), errors="coerce")
+        bad_periods = bad_dates.to_period("M")
+        bad_months = sorted({str(p) for p in bad_periods[~bad_periods.isna()]})
+        bad_refs = sorted({str(r) for r in bad.index.get_level_values("ref")})
+        issues.append({
+            "code": "sw_monthly_missing_field",
+            "severity": "error",
+            "ref": "",
+            "field": field,
+            "last_date": str(months[-1]) if months else None,
+            "message": (
+                f"申万月度 {field} 缺失 {len(bad)} 个行业月"
+                f"（月份：{', '.join(bad_months[:6])}{' 等' if len(bad_months) > 6 else ''}；"
+                f"行业：{', '.join(bad_refs[:6])}{' 等' if len(bad_refs) > 6 else ''}）"
+            ),
+        })
+    return issues
 
 
 def dataset_definition(key: str) -> dict[str, Any]:
@@ -664,7 +768,12 @@ def assess_data_quality(
         if info.key in ("cs_index", "cs_dividend"):
             required_refs = core_refs
         elif info.key == "sw_monthly":
-            required_refs = active_sw
+            # 质量检查覆盖库内全部申万行业，而不只配置启用的子集；缺失行业由
+            # _sw_monthly_audit 单独列出（兼容只有非行业合成 ref 的测试夹具）。
+            present_industries = {
+                str(ref) for ref in (coverage_all.get(info.key) or {}) if re.fullmatch(r"\d{6}", str(ref))
+            }
+            required_refs = set(active_sw) | present_industries
         elif info.key in ("nt_shares", "nt_prices") and nt_codes:
             # 配置池里的 ETF 完全无数据时不能被“全池最大日期”掩盖。
             required_refs = nt_codes
@@ -690,7 +799,7 @@ def assess_data_quality(
             if info.key in {"cs_index", "cs_dividend", "legulegu_pe"}:
                 refs_to_check = sorted(required_refs if info.key != "legulegu_pe" else {"000300"})
             elif info.key == "sw_monthly":
-                refs_to_check = sorted(active_sw)
+                refs_to_check = sorted(required_refs)
             if refs_to_check == [""] and info.refs > 0:
                 refs_to_check = sorted(coverage_all.get(info.key, {}))
             for check_ref in refs_to_check:
@@ -726,6 +835,9 @@ def assess_data_quality(
                             }
                     if issue:
                         issues.append(issue)
+
+        if info.key == "sw_monthly" and info.rows:
+            issues.extend(_sw_monthly_audit(store))
 
         for issue in issues:
             issue_rows.append({"dataset": info.key, **issue})

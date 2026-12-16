@@ -67,12 +67,40 @@ def _treasury_long() -> pd.DataFrame:
 
 
 def _gold() -> pd.DataFrame:
+    """黄金长历史：优先上金所现货，TLS 不可用时降级新浪沪金主力连续（AU0）。
+
+    两者都是人民币计价黄金（元/克），仅用于黄金长历史对照；降级时在日志中
+    明确标注来源。若两者都不可用则抛错，由面板层保持「gold 缺失按契约降级」。
+    """
     import akshare as ak
 
-    df = ak.spot_hist_sge().rename(columns={"date": "date", "close": "close"})
-    df["date"] = pd.to_datetime(df["date"], errors="coerce")
-    df["close"] = pd.to_numeric(df["close"], errors="coerce")
-    return df[["date", "close"]].dropna().sort_values("date")
+    errors: list[str] = []
+    try:
+        raw = ak.spot_hist_sge()
+        if raw is not None and not raw.empty:
+            df = raw.rename(columns={"date": "date", "close": "close"})
+            df["date"] = pd.to_datetime(df["date"], errors="coerce")
+            df["close"] = pd.to_numeric(df["close"], errors="coerce")
+            out = df[["date", "close"]].dropna().sort_values("date")
+            if not out.empty:
+                return out
+        errors.append("上金所现货返回空")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"上金所现货={type(exc).__name__}")
+    try:
+        raw = ak.futures_main_sina(symbol="AU0")
+        if raw is not None and not raw.empty:
+            df = raw.rename(columns={"日期": "date", "收盘价": "close"})
+            df["date"] = pd.to_datetime(df["date"], errors="coerce")
+            df["close"] = pd.to_numeric(df["close"], errors="coerce")
+            out = df[["date", "close"]].dropna().sort_values("date")
+            if not out.empty:
+                log(f"[黄金] 上金所不可用（{errors[-1]}），降级新浪财经沪金主力连续 AU0：{len(out)} 行")
+                return out
+        errors.append("新浪沪金主力返回空")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"新浪沪金主力={type(exc).__name__}")
+    raise RuntimeError(f"[黄金] 可用来源均失败：{'; '.join(errors)}")
 
 
 def _us_index(symbol: str) -> pd.DataFrame:
@@ -94,7 +122,14 @@ def _soybean() -> pd.DataFrame:
 
 
 LONG_ASSETS: dict[str, dict] = {
-    "gold": {"title": "黄金", "provider": "上海黄金交易所", "ref": "", "fields": ["close"], "name": "黄金", "fn": _gold},
+    "gold": {
+        "title": "黄金",
+        "provider": "上海黄金交易所 / 新浪财经（沪金主力连续 AU0）",
+        "ref": "",
+        "fields": ["close"],
+        "name": "黄金",
+        "fn": _gold,
+    },
     "spx": {
         "title": "标普500",
         "provider": "新浪财经",
