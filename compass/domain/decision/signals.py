@@ -9,11 +9,14 @@
 from __future__ import annotations
 
 import bisect
+import logging
 import math
 from typing import Any
 
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 
 def _clamp(value: float, lo: float = 0.0, hi: float = 1.0) -> float:
@@ -43,15 +46,17 @@ def _clean_obs(
     if "date" not in work.columns:
         work = work.reset_index().rename(columns={work.index.name or "index": "date"})
     dates = pd.to_datetime(work["date"], errors="coerce")
-    if "available_date" in work.columns:
-        avail = pd.to_datetime(work["available_date"], errors="coerce")
-    elif "release_date" in work.columns:
-        avail = pd.to_datetime(work["release_date"], errors="coerce")
-    else:
-        avail = pd.Series([pd.NaT] * len(work), index=work.index)
+    avail = pd.Series([pd.NaT] * len(work), index=work.index)
+    for col in ("available_date", "release_date"):
+        if col in work.columns:
+            parsed = pd.to_datetime(work[col], errors="coerce")
+            avail = avail.fillna(parsed)
     avail = avail.fillna(dates) + pd.Timedelta(days=int(lag_days))
     values = pd.to_numeric(work["value"], errors="coerce")
     out = pd.DataFrame({"date": dates, "value": values, "available_date": avail})
+    extra_columns = [col for col in ("ref", "field") if col in work.columns]
+    for col in extra_columns:
+        out[col] = work[col]
     out = out.replace([np.inf, -np.inf], np.nan).dropna(subset=["date", "available_date", "value"])
     if not math.isclose(scale, 1.0):
         out["value"] = out["value"] * float(scale)
@@ -59,10 +64,27 @@ def _clean_obs(
         cutoff = pd.Timestamp(as_of).normalize()
         out = out[(out["date"] <= cutoff) & (out["available_date"] <= cutoff)]
     if out.empty:
-        return pd.DataFrame(columns=columns)
-    out = out.sort_values(["available_date", "date", "value"])
-    out = out.drop_duplicates(subset=["available_date"], keep="last")
-    return out[columns].reset_index(drop=True)
+        return pd.DataFrame(columns=columns + extra_columns)
+    # 业务键去重：同一报告期/指标按最新可用日保留，不按 value 大小排序，
+    # 且同一天可用的不同报告期/指标不会被误删。同业务键同可用日冲突值
+    # 按输入顺序确定性保留最后一条并记录警告。
+    business_key = ["date", *extra_columns]
+    out = out.sort_values(["available_date", "date"], kind="mergesort")
+    conflict_mask = out.duplicated(subset=[*business_key, "available_date"], keep=False)
+    if bool(conflict_mask.any()):
+        conflict_groups = 0
+        for _key, group in out.loc[conflict_mask].groupby(
+            [*business_key, "available_date"], dropna=False
+        ):
+            if group["value"].nunique(dropna=False) > 1:
+                conflict_groups += 1
+        if conflict_groups:
+            logger.warning(
+                "观测存在同业务键同可用日的冲突值，已按输入顺序保留最后一条（%d 组）",
+                conflict_groups,
+            )
+    out = out.drop_duplicates(subset=business_key, keep="last")
+    return out[columns + extra_columns].reset_index(drop=True)
 
 
 def _decision_calendar(

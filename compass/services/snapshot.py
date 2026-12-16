@@ -176,6 +176,21 @@ def export_snapshot(
         "profile": config.raw.get("profile") or {},
         **{key: config.raw.get(key) for key in POLICY_KEYS if key in config.raw},
     }
+    from compass.domain.decision import (
+        decision_policy_fingerprint,
+        detect_config_conflicts,
+        load_decision_policy,
+    )
+
+    decision_policy_error: str | None = None
+    decision_fingerprint: str | None = None
+    config_conflicts: list[dict[str, Any]] = []
+    try:
+        decision_policy = load_decision_policy()
+        decision_fingerprint = decision_policy_fingerprint(decision_policy)
+        config_conflicts = detect_config_conflicts(config.raw, decision_policy)
+    except Exception as exc:  # noqa: BLE001
+        decision_policy_error = str(exc)
 
     files: dict[str, Any] = {
         "health": {
@@ -187,7 +202,16 @@ def export_snapshot(
             "analysis_generated_at": analysis.get("generated_at"),
         },
         "overview": overview,
-        "config": {"config": safe_config, "policy_hash": fingerprint},
+        "config": {
+            "config": safe_config,
+            "policy_hash": fingerprint,
+            "decision_policy_fingerprint": decision_fingerprint,
+            "decision_policy_error": decision_policy_error,
+            "config_conflicts": config_conflicts,
+            "config_conflicts_blocking": any(
+                item.get("severity") == "blocker" for item in config_conflicts
+            ),
+        },
         "industries": {
             "industries": analysis.get("industries", []),
             "indices": analysis.get("indices", []),

@@ -154,7 +154,31 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
 
     @app.get("/api/config")
     def config():
-        return {"config": context.config.raw, "policy_hash": policy_fingerprint(context.config.raw)}
+        from compass.domain.decision import (
+            decision_policy_fingerprint,
+            detect_config_conflicts,
+            load_decision_policy,
+        )
+
+        decision_policy_error: str | None = None
+        decision_fingerprint: str | None = None
+        conflicts: list[dict] = []
+        try:
+            decision_policy = load_decision_policy()
+            decision_fingerprint = decision_policy_fingerprint(decision_policy)
+            conflicts = detect_config_conflicts(context.config.raw, decision_policy)
+        except Exception as exc:  # noqa: BLE001 - 决策参数不可用时接口仍需可读
+            decision_policy_error = str(exc)
+        return {
+            "config": context.config.raw,
+            "policy_hash": policy_fingerprint(context.config.raw),
+            "decision_policy_fingerprint": decision_fingerprint,
+            "decision_policy_error": decision_policy_error,
+            "config_conflicts": conflicts,
+            "config_conflicts_blocking": any(
+                item.get("severity") == "blocker" for item in conflicts
+            ),
+        }
 
     @app.put("/api/config/profile")
     def update_profile(payload: ProfileInput):

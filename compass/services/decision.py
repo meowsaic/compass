@@ -18,6 +18,8 @@ from compass.domain.decision import (
     build_risk_state_score,
     build_trend_score,
     combine_risk_score,
+    decision_policy_fingerprint,
+    detect_config_conflicts,
     evaluate_budget,
     flow_adjusted_drawdown,
     initial_buildup_cap,
@@ -40,22 +42,144 @@ def _load_field(store: Store, dataset: str, ref: str, field: str) -> pd.DataFram
     return out.dropna(subset=["date", "value"]).reset_index(drop=True)
 
 
-def _aggregate_daily_to_monthly(frame: pd.DataFrame) -> pd.DataFrame:
+# 最小中国 A 股节假日表（覆盖近年春节/国庆等跨月末假期）；库内交易日历优先。
+_CN_MARKET_HOLIDAY_RANGES = (
+    ("2024-01-01", "2024-01-01"),
+    ("2024-02-09", "2024-02-17"),
+    ("2024-04-04", "2024-04-06"),
+    ("2024-05-01", "2024-05-05"),
+    ("2024-06-08", "2024-06-10"),
+    ("2024-09-15", "2024-09-17"),
+    ("2024-10-01", "2024-10-07"),
+    ("2025-01-01", "2025-01-01"),
+    ("2025-01-28", "2025-02-04"),
+    ("2025-04-04", "2025-04-06"),
+    ("2025-05-01", "2025-05-05"),
+    ("2025-05-31", "2025-06-02"),
+    ("2025-10-01", "2025-10-08"),
+    ("2026-01-01", "2026-01-03"),
+    ("2026-02-15", "2026-02-23"),
+    ("2026-04-04", "2026-04-06"),
+    ("2026-05-01", "2026-05-05"),
+    ("2026-06-19", "2026-06-21"),
+    ("2026-09-25", "2026-09-27"),
+    ("2026-10-01", "2026-10-07"),
+)
+
+
+def _expand_holiday_ranges(ranges: tuple[tuple[str, str], ...]) -> frozenset[pd.Timestamp]:
+    days: set[pd.Timestamp] = set()
+    for start, end in ranges:
+        days.update(pd.Timestamp(day).normalize() for day in pd.date_range(start, end, freq="D"))
+    return frozenset(days)
+
+
+_CN_MARKET_HOLIDAYS = _expand_holiday_ranges(_CN_MARKET_HOLIDAY_RANGES)
+
+
+def _last_trading_day_fallback(month_end: pd.Timestamp) -> pd.Timestamp:
+    cursor = pd.Timestamp(month_end).normalize()
+    while cursor.weekday() >= 5 or cursor in _CN_MARKET_HOLIDAYS:
+        cursor -= pd.Timedelta(days=1)
+    return cursor
+
+
+def _month_has_ended(
+    month_end: pd.Timestamp,
+    reference: pd.Timestamp,
+    calendar_dates: list[pd.Timestamp],
+) -> bool:
+    """判断某月是否已走完；稀疏事件数据不要求月末当天有观测。"""
+    month_end = pd.Timestamp(month_end).normalize()
+    ref = pd.Timestamp(reference).normalize()
+    in_month = [
+        day
+        for day in calendar_dates
+        if day.year == month_end.year and day.month == month_end.month
+    ]
+    if in_month:
+        if any(day > ref for day in in_month):
+            return False
+        future = [day for day in calendar_dates if day > ref]
+        if future:
+            # 下一个交易日已落到下个月，说明本月最后交易日已经过去（如春节前最后交易日）
+            return min(future) > month_end
+        if ref >= month_end:
+            return True
+        # 日历只到 ref 为止：用节假日/工作日规则判断本月是否已走完
+        return ref >= _last_trading_day_fallback(month_end)
+    return ref >= _last_trading_day_fallback(month_end)
+
+
+def _aggregate_daily_to_monthly(
+    frame: pd.DataFrame,
+    *,
+    as_of: str | datetime | pd.Timestamp | None = None,
+    drop_provisional: bool = True,
+    trading_dates: list[Any] | tuple[Any, ...] | pd.DatetimeIndex | None = None,
+) -> pd.DataFrame:
+    """日频聚合到月频：PIT 截断、保留该月最大可用日、未完成月标记 provisional 并默认排除。"""
+    columns = ["date", "value", "available_date", "provisional"]
     if frame is None or frame.empty:
-        return pd.DataFrame(columns=["date", "value", "available_date"])
+        return pd.DataFrame(columns=columns)
     work = frame.copy()
+    if "value" not in work.columns:
+        return pd.DataFrame(columns=columns)
     work["date"] = pd.to_datetime(work["date"], errors="coerce")
-    work = work.dropna(subset=["date"])
+    work["value"] = pd.to_numeric(work["value"], errors="coerce")
+    available = pd.Series(pd.NaT, index=work.index)
+    for col in ("available_date", "release_date"):
+        if col in work.columns:
+            parsed = pd.to_datetime(work[col], errors="coerce")
+            available = available.fillna(parsed)
+    available = available.fillna(work["date"])
+    work["available_date"] = available
+    work = work.dropna(subset=["date", "value"])
     if work.empty:
-        return pd.DataFrame(columns=["date", "value", "available_date"])
+        return pd.DataFrame(columns=columns)
+    reference = (
+        pd.Timestamp(as_of).normalize()
+        if as_of is not None
+        else pd.Timestamp(work["date"].max()).normalize()
+    )
+    # 聚合前 PIT 截断：不能输出未来月；as_of 给定时同时要求观测已可用
+    work = work[work["date"] <= reference]
+    if as_of is not None:
+        work = work[work["available_date"] <= reference]
+    if work.empty:
+        return pd.DataFrame(columns=columns)
+
+    calendar: list[pd.Timestamp] = []
+    for value in trading_dates or []:
+        parsed = pd.to_datetime(value, errors="coerce")
+        if pd.notna(parsed):
+            calendar.append(pd.Timestamp(parsed).normalize())
+    calendar = sorted(set(calendar))
+
     work["month"] = work["date"].dt.to_period("M").dt.to_timestamp("M")
-    grouped = work.groupby("month", as_index=False)["value"].sum()
+    grouped = work.groupby("month", as_index=False).agg(
+        value=("value", "sum"),
+        available_date=("available_date", "max"),
+    )
     grouped = grouped.rename(columns={"month": "date"})
-    return grouped[["date", "value"]]
+    provisional_flags: list[bool] = []
+    for row in grouped.itertuples(index=False):
+        provisional_flags.append(not _month_has_ended(row.date, reference, calendar))
+    grouped["provisional"] = provisional_flags
+    if drop_provisional:
+        grouped = grouped[~grouped["provisional"]]
+    return grouped[columns].reset_index(drop=True)
 
 
-def _load_odds_inputs(store: Store, policy: dict[str, Any]) -> dict[str, pd.DataFrame]:
+def _load_odds_inputs(
+    store: Store,
+    policy: dict[str, Any],
+    *,
+    as_of: str | datetime | pd.Timestamp | None = None,
+    trading_dates: list[Any] | tuple[Any, ...] | pd.DatetimeIndex | None = None,
+) -> dict[str, pd.DataFrame]:
     raw: dict[str, pd.DataFrame] = {}
+    calendar = trading_dates
     for spec in (policy.get("odds") or {}).get("indicators") or []:
         key = str(spec["key"])
         frame = _load_field(store, str(spec["dataset"]), str(spec.get("ref", "")), str(spec["field"]))
@@ -67,7 +191,12 @@ def _load_odds_inputs(store: Store, policy: dict[str, Any]) -> dict[str, pd.Data
                 str(spec.get("fallback_field", spec["field"])),
             )
             if not fallback.empty:
-                frame = _aggregate_daily_to_monthly(fallback)
+                if calendar is None:
+                    calendar = _load_trading_dates(store)
+                frame = _aggregate_daily_to_monthly(
+                    fallback, as_of=as_of, trading_dates=calendar
+                )
+                frame = frame[["date", "value", "available_date"]]
         raw[key] = frame
     return raw
 
@@ -778,17 +907,27 @@ def build_decision_snapshot(
     price_history: Any = None,
     config: dict[str, Any] | None = None,
     opening_cash: float | None = None,
+    data_quality: dict[str, Any] | None = None,
+    allow_incomplete: bool = False,
+    config_load_error: str | None = None,
+    config_for_conflicts: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """生成 DecisionSnapshot；只读存储层，不写库、不联网。"""
-    policy_obj = load_decision_policy(policy)
-    config_load_error: str | None = None
+    decision_policy_error: str | None = None
+    try:
+        policy_obj = load_decision_policy(policy)
+    except Exception as exc:  # noqa: BLE001 - 显式 policy 路径不可用时降级到默认策略并记录错误
+        decision_policy_error = str(exc)
+        if policy is None or isinstance(policy, dict):
+            raise
+        policy_obj = load_decision_policy(None)
     if config is None:
         # 未显式传入 config 时加载正式 config.json，确保防御工具（如 511360/511990）可识别
         try:
             from compass.config import load_config
 
             config = load_config().raw
-        except Exception as exc:  # noqa: BLE001 - 配置不可用时按空配置降级
+        except Exception as exc:  # noqa: BLE001 - 配置不可用时按空配置降级并 fail-closed
             config = {}
             config_load_error = str(exc)
     if as_of is None:
@@ -796,8 +935,21 @@ def build_decision_snapshot(
     else:
         ts = pd.Timestamp(as_of).normalize()
 
+    config_conflicts = detect_config_conflicts(
+        config_for_conflicts if config_for_conflicts is not None else config,
+        policy_obj,
+    )
+    config_conflicts_blocking = any(
+        item.get("severity") == "blocker" for item in config_conflicts
+    )
+    try:
+        from compass.config import policy_fingerprint
+
+        policy_hash = policy_fingerprint(config) if isinstance(config, dict) and config else None
+    except Exception:  # noqa: BLE001
+        policy_hash = None
     weights = policy_obj.get("signal_weights") or {}
-    odds = build_odds_score(_load_odds_inputs(store, policy_obj), ts, policy_obj)
+    odds = build_odds_score(_load_odds_inputs(store, policy_obj, as_of=ts), ts, policy_obj)
 
     erp_cfg = policy_obj.get("erp") or {}
     pe_frame = _load_field(
@@ -939,11 +1091,30 @@ def build_decision_snapshot(
     }
 
     reasons: list[str] = []
+    if decision_policy_error:
+        reasons.append(
+            f"[policy] decision_policy 加载失败，已降级使用默认策略：{decision_policy_error}"
+        )
     if config_load_error:
         reasons.append(
-            f"[config] 未传入 config 且正式 config.json 加载失败：{config_load_error}；"
-            "已按空配置降级，防御工具（如 511360/511990）可能无法识别，请显式传入 config"
+            f"[config] config.json 加载失败：{config_load_error}；"
+            "已按空配置降级并 fail-closed（存在持仓/订单时阻断全部订单），"
+            "防御工具（如 511360/511990）可能无法识别，请修复或显式传入 config"
         )
+    if config_conflicts:
+        blockers = [item for item in config_conflicts if item.get("severity") == "blocker"]
+        warnings = [item for item in config_conflicts if item.get("severity") == "warning"]
+        blocker_text = (
+            "；阻断项：" + "；".join(str(item.get("message") or "") for item in blockers)
+            if blockers
+            else ""
+        )
+        parts = []
+        if blockers:
+            parts.append(f"blocker {len(blockers)} 项")
+        if warnings:
+            parts.append(f"warning {len(warnings)} 项")
+        reasons.append(f"[config] 跨配置冲突：{'、'.join(parts)}{blocker_text}")
     for key in ("odds", "erp", "trend", "risk_state"):
         for reason in signals[key].get("reasons") or []:
             reasons.append(f"[{key}] {reason}")
@@ -981,6 +1152,50 @@ def build_decision_snapshot(
             "hard_constraint_mode=gradual 需要当前仓位计算逐月降仓步长，但 current_equity 不可推导："
             "已阻断订单，请显式传入 --current-equity（zero 模式仍按硬约束全额清算）"
         )
+    data_quality_fail_closed = False
+    allow_incomplete_applied = False
+    allow_incomplete_reason: str | None = None
+    quality_check_failed = False
+    dq_reason: str | None = None
+    if data_quality is not None:
+        quality_issues = [
+            issue for issue in data_quality.get("issues") or [] if isinstance(issue, dict)
+        ]
+        quality_issue_codes = {str(issue.get("code") or "") for issue in quality_issues}
+        quality_check_failed = bool(
+            data_quality.get("check_failed") is True
+            or "data_quality_check_failed" in quality_issue_codes
+        )
+        blocking_count = int(
+            data_quality.get("blocking_issue_count")
+            if data_quality.get("blocking_issue_count") is not None
+            else sum(1 for issue in quality_issues if issue.get("severity") == "error")
+        )
+        if quality_check_failed:
+            data_quality_fail_closed = True
+            dq_reason = (
+                "数据质量检查自身失败（data_quality_check_failed / "
+                f"status={data_quality.get('status')}）：已阻断全部订单；"
+                "--allow-incomplete 只能放行已知数据缺口，不能覆盖检查失败"
+            )
+            allow_incomplete_reason = dq_reason
+        elif data_quality.get("decision_ready") is False:
+            if allow_incomplete:
+                allow_incomplete_applied = True
+                allow_incomplete_reason = (
+                    f"数据质量 decision_ready=false（阻断问题 {blocking_count} 项），"
+                    "已因 --allow-incomplete 放行订单"
+                )
+            else:
+                data_quality_fail_closed = True
+                dq_reason = (
+                    f"数据质量未通过（decision_ready=false，阻断问题 {blocking_count} 项）："
+                    "已阻断全部订单；如确认数据仍可用请显式传入 --allow-incomplete"
+                )
+        if data_quality_fail_closed and dq_reason:
+            orders_blocked_reason = (
+                f"{orders_blocked_reason}；{dq_reason}" if orders_blocked_reason else dq_reason
+            )
     guardrail_triggered = bool(
         int(budget["guardrail"].get("level") or 0) > 0
         or str(control.get("action") or "none") not in ("none", "restrict_new_buys", "initial_buildup")
@@ -1007,6 +1222,69 @@ def build_decision_snapshot(
     core_allocations["cash_reconstruction"] = context["cash_info"]
     orders = rebalance_result["orders"]
     rebalance = rebalance_result["rebalance"]
+    cash_present = bool(
+        float(context.get("cash") or 0.0) > EPS
+        or float((context.get("cash_info") or {}).get("current_cash") or 0.0) > EPS
+    )
+    config_fail_closed = bool(
+        config_load_error and (context["holdings"] or orders or cash_present)
+    )
+    config_conflict_fail_closed = bool(
+        config_conflicts_blocking and (context["holdings"] or orders or cash_present)
+    )
+    policy_fail_closed = bool(
+        decision_policy_error and (context["holdings"] or orders or cash_present)
+    )
+    extra_block_reasons: list[str] = []
+    if policy_fail_closed:
+        extra_block_reasons.append(
+            f"decision_policy 加载失败（{decision_policy_error}）：已降级默认策略并 fail-closed 阻断全部订单"
+        )
+    if config_fail_closed:
+        extra_block_reasons.append(
+            f"config.json 加载失败（{config_load_error}）：防御工具（如 511360/511990）与核心映射可能缺失，"
+            "已按 fail-closed 阻断全部订单；请修复配置后重试"
+        )
+    if config_conflict_fail_closed:
+        blocker_messages = [
+            str(item.get("message") or "")
+            for item in config_conflicts
+            if item.get("severity") == "blocker"
+        ]
+        extra_block_reasons.append(
+            "配置冲突阻断（blocker）："
+            + "；".join(message for message in blocker_messages if message)
+            + "；已按 fail-closed 清空全部订单"
+        )
+    if extra_block_reasons:
+        extra_reason = "；".join(extra_block_reasons)
+        orders_blocked_reason = (
+            f"{orders_blocked_reason}；{extra_reason}" if orders_blocked_reason else extra_reason
+        )
+    if (
+        policy_fail_closed
+        or config_fail_closed
+        or data_quality_fail_closed
+        or config_conflict_fail_closed
+    ):
+        orders = []
+        skipped = list(rebalance.get("skipped") or [])
+        if orders_blocked_reason and not any(
+            item.get("side") == "*" and item.get("reason") == orders_blocked_reason
+            for item in skipped
+        ):
+            skipped.append({"code": "*", "side": "*", "reason": orders_blocked_reason})
+        rebalance = {
+            **rebalance,
+            "orders_count": 0,
+            "sell_notional": 0.0,
+            "buy_notional": 0.0,
+            "total_fees": 0.0,
+            "cash_after": rebalance.get("cash_before"),
+            "orders_blocked_reason": orders_blocked_reason,
+            "buys_allowed": False,
+            "skipped": skipped,
+        }
     buy_orders = [order for order in orders if order.get("side") == "buy"]
     initial_buildup_executed = bool(initial_buildup and buy_orders)
     orders_skipped_reason: str | None = None
@@ -1089,11 +1367,39 @@ def build_decision_snapshot(
             + "、".join(f"{item['code']}" for item in unrecognized)
         )
 
+    data_quality_summary: dict[str, Any] | None = None
+    if data_quality is not None:
+        issues = list(data_quality.get("issues") or [])
+        blocking_issues = [
+            issue
+            for issue in issues
+            if isinstance(issue, dict) and issue.get("severity") == "error"
+        ]
+        data_quality_summary = {
+            "decision_ready": data_quality.get("decision_ready"),
+            "status": data_quality.get("status"),
+            "issue_count": data_quality.get("issue_count", len(issues)),
+            "blocking_issue_count": data_quality.get(
+                "blocking_issue_count", len(blocking_issues)
+            ),
+            "check_failed": bool(quality_check_failed),
+            "allow_incomplete": bool(allow_incomplete),
+            "allow_incomplete_applied": bool(allow_incomplete_applied),
+            "allow_incomplete_reason": allow_incomplete_reason,
+            "blocked": bool(data_quality_fail_closed),
+            "blocking_issues": blocking_issues[:10],
+        }
+    if allow_incomplete_reason and (allow_incomplete_applied or quality_check_failed):
+        reasons.append(f"[data_quality] {allow_incomplete_reason}")
+
     return {
         "schema": "decision_snapshot.v1",
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "as_of": str(ts.date()),
         "policy_version": str(policy_obj.get("version") or ""),
+        "policy_hash": policy_hash,
+        "decision_policy_fingerprint": decision_policy_fingerprint(policy_obj),
+        "decision_policy_error": decision_policy_error,
         "scope": {
             "layer": "core_equity",
             "includes": ["核心层权益目标", "核心层资产配置", "核心 ETF 调仓建议单"],
@@ -1144,6 +1450,14 @@ def build_decision_snapshot(
         "core_allocations": core_allocations,
         "config_loaded": config_loaded,
         "config_load_error": config_load_error,
+        "config_conflicts": config_conflicts,
+        "config_conflicts_blocking": bool(config_conflicts_blocking),
+        "data_quality": data_quality_summary,
+        "data_quality_blocked": bool(data_quality_fail_closed),
+        "allow_incomplete": bool(allow_incomplete),
+        "allow_incomplete_applied": bool(allow_incomplete_applied),
+        "allow_incomplete_reason": allow_incomplete_reason,
+        "orders_blocked_reason": orders_blocked_reason,
         "orders": orders,
         "rebalance": rebalance,
         "data_ages": data_ages,

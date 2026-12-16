@@ -19,6 +19,8 @@ from compass.domain.decision.budget import (
 from compass.domain.decision.policy import (
     DEFAULT_POLICY_PATH,
     PolicyError,
+    decision_policy_fingerprint,
+    detect_config_conflicts,
     load_decision_policy,
     validate_policy,
 )
@@ -39,6 +41,8 @@ from compass.domain.decision.signals import (
 __all__ = [
     "DEFAULT_POLICY_PATH",
     "PolicyError",
+    "decision_policy_fingerprint",
+    "detect_config_conflicts",
     "load_decision_policy",
     "validate_policy",
     "expanding_percentile_score",

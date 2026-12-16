@@ -38,6 +38,64 @@ def test_health_and_empty_read_models(client) -> None:
     assert client.get("/api/data").status_code == 200
 
 
+def test_config_exposes_decision_policy_fingerprint_and_conflicts(client) -> None:
+    from compass.domain.decision import decision_policy_fingerprint, load_decision_policy
+
+    response = client.get("/api/config")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["decision_policy_fingerprint"] == decision_policy_fingerprint(load_decision_policy())
+    assert body["decision_policy_error"] is None
+    conflicts = body["config_conflicts"]
+    assert isinstance(conflicts, list)
+    assert body["config_conflicts_blocking"] is False
+    assert all(item["severity"] == "warning" for item in conflicts)
+    assert any(item["code"] == "equity_cap_mismatch" for item in conflicts)
+    assert any(item["code"] == "etf_duplicate_same_bucket" for item in conflicts)
+
+
+def test_config_endpoint_reports_policy_error_when_policy_load_fails(client, monkeypatch) -> None:
+    import compass.domain.decision as decision_module
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("decision policy broken")
+
+    monkeypatch.setattr(decision_module, "load_decision_policy", boom)
+    response = client.get("/api/config")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["decision_policy_error"] == "decision policy broken"
+    assert body["decision_policy_fingerprint"] is None
+    assert body["config_conflicts"] == []
+    assert body["config_conflicts_blocking"] is False
+
+
+def test_config_endpoint_reports_blocker_conflict_for_invalid_mapping(store, tmp_path) -> None:
+    import json
+
+    from compass.config import load_config, save_config
+    from compass.paths import CONFIG
+
+    raw = json.loads(CONFIG.read_text(encoding="utf-8"))
+    for ins in raw["instruments"]:
+        if ins.get("code") == "513500":
+            ins["bucket"] = "defensive"
+            ins["ref"] = None
+            break
+    config_path = tmp_path / "blocker-config.json"
+    save_config(raw, config_path)
+    context = AppContext(store, load_config(config_path))
+    with TestClient(create_app(context)) as c:
+        response = c.get("/api/config")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["config_conflicts_blocking"] is True
+    assert any(
+        item["code"] == "defensive_mapping_conflict" and item["severity"] == "blocker"
+        for item in body["config_conflicts"]
+    )
+
+
 def test_unknown_api_returns_json_404_without_hiding_spa(client) -> None:
     """未知 API 不能落到 SPA 的 200 HTML，否则前端会把错误当空数据渲染。"""
     response = client.get("/api/does-not-exist")

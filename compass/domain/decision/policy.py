@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -228,3 +229,216 @@ def load_decision_policy(source: dict[str, Any] | str | Path | None = None) -> d
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
     return validate_policy(raw)
+
+
+def _fingerprint_payload(policy: dict[str, Any]) -> dict[str, Any]:
+    """只剔除明确路径的纯展示字段，避免误删未来新增的语义字段。"""
+    payload = copy.deepcopy(policy)
+    payload.pop("description", None)
+    core = payload.get("core")
+    if isinstance(core, dict):
+        for bucket in core.values():
+            if not isinstance(bucket, dict):
+                continue
+            bucket.pop("name", None)
+            for etf in bucket.get("etfs") or []:
+                if isinstance(etf, dict):
+                    etf.pop("name", None)
+    odds = payload.get("odds")
+    if isinstance(odds, dict):
+        for item in odds.get("indicators") or []:
+            if isinstance(item, dict):
+                item.pop("name", None)
+    trend = payload.get("trend")
+    if isinstance(trend, dict):
+        for item in trend.get("components") or []:
+            if isinstance(item, dict):
+                item.pop("name", None)
+    return payload
+
+
+def decision_policy_fingerprint(policy: dict[str, Any] | str | Path | None = None) -> str:
+    """决策参数稳定指纹：剔除明确路径的展示字段后做规范化 JSON 并取 SHA-256。"""
+    if not isinstance(policy, dict):
+        policy = load_decision_policy(policy)
+    canonical = json.dumps(
+        _fingerprint_payload(policy),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+_POLICY_CORE_BUCKETS = ("a_share_broad", "overseas_broad", "gold_commodity")
+_CONFIG_POLICY_BUCKET = {
+    "broad": "a_share_broad",
+    "overseas": "overseas_broad",
+    "gold": "gold_commodity",
+    "defensive": "defensive",
+}
+
+
+def detect_config_conflicts(
+    config: dict[str, Any] | None,
+    policy: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """检测 config.json 与 decision_policy.json 的跨配置冲突；只报告、不自动修改。"""
+    conflicts: list[dict[str, Any]] = []
+    cfg = config if isinstance(config, dict) else {}
+    pol = policy if isinstance(policy, dict) else {}
+
+    rules = cfg.get("rules") if isinstance(cfg.get("rules"), dict) else {}
+    core_equity = pol.get("core_equity") if isinstance(pol.get("core_equity"), dict) else {}
+    if "max_equity" in rules:
+        try:
+            config_max = float(rules["max_equity"])
+            policy_max = float(core_equity.get("max", 0.8))
+        except (TypeError, ValueError):
+            config_max = policy_max = None
+        if config_max is not None and policy_max is not None and abs(config_max - policy_max) > 1e-9:
+            if policy_max < config_max:
+                detail = (
+                    f"decision_policy.json core_equity.max={policy_max:g} 比 config.json "
+                    f"rules.max_equity={config_max:g} 更保守"
+                )
+            else:
+                detail = (
+                    f"config.json rules.max_equity={config_max:g} 与 decision_policy.json "
+                    f"core_equity.max={policy_max:g} 不一致"
+                )
+            conflicts.append(
+                {
+                    "severity": "warning",
+                    "code": "equity_cap_mismatch",
+                    "message": (
+                        f"{detail}；仅影响旧分析/回测，新决策不使用旧值，如需统一请改 config"
+                    ),
+                    "details": {
+                        "config_max_equity": config_max,
+                        "policy_core_equity_max": policy_max,
+                        "policy_max_omitted_default": "max" not in core_equity,
+                    },
+                }
+            )
+
+    exposure: dict[str, dict[str, str]] = {}
+    core = pol.get("core") if isinstance(pol.get("core"), dict) else {}
+    for bucket_id in _POLICY_CORE_BUCKETS:
+        bucket = core.get(bucket_id) if isinstance(core.get(bucket_id), dict) else {}
+        if not bool(bucket.get("enabled", True)):
+            continue
+        for etf in bucket.get("etfs") or []:
+            if not isinstance(etf, dict):
+                continue
+            code = str(etf.get("code") or "").strip()
+            if not code:
+                continue
+            exposure.setdefault(code, {"bucket": bucket_id, "kind": "core", "via": code})
+            for sub in etf.get("substitutes") or []:
+                sub_code = str(sub).strip()
+                if sub_code:
+                    exposure.setdefault(
+                        sub_code, {"bucket": bucket_id, "kind": "substitute", "via": code}
+                    )
+
+    config_entries: list[tuple[str, str]] = []
+    for ins in cfg.get("instruments") or []:
+        if not isinstance(ins, dict):
+            continue
+        code = str(ins.get("code") or "").strip()
+        if not code:
+            continue
+        config_entries.append((code, str(ins.get("bucket") or "")))
+
+    buckets_by_code: dict[str, list[str]] = {}
+    for code, bucket in config_entries:
+        buckets_by_code.setdefault(code, []).append(bucket)
+    for code, buckets in sorted(buckets_by_code.items()):
+        unique_buckets = list(dict.fromkeys(buckets))
+        if len(unique_buckets) > 1:
+            conflicts.append(
+                {
+                    "severity": "blocker",
+                    "code": "config_duplicate_code",
+                    "message": (
+                        f"config.json 中 ETF {code} 重复出现在不同桶："
+                        f"{'、'.join(unique_buckets)}；会导致桶归属不确定"
+                    ),
+                    "details": {"code": code, "config_buckets": unique_buckets},
+                }
+            )
+
+    seen_codes: set[str] = set()
+    for code, config_bucket in config_entries:
+        if code in seen_codes:
+            continue
+        seen_codes.add(code)
+        match = exposure.get(code)
+        if not match:
+            continue
+        policy_bucket = match["bucket"]
+        if config_bucket == "defensive" and policy_bucket != "defensive":
+            conflicts.append(
+                {
+                    "severity": "blocker",
+                    "code": "defensive_mapping_conflict",
+                    "message": (
+                        f"ETF {code} 在 config.json 中属于 defensive，但在 decision_policy.json 中"
+                        f"映射到 {policy_bucket}；防御工具映射会被核心 exposure 覆盖"
+                    ),
+                    "details": {
+                        "code": code,
+                        "config_bucket": config_bucket,
+                        "policy_bucket": policy_bucket,
+                        "policy_kind": match["kind"],
+                    },
+                }
+            )
+            continue
+        mapped_config_bucket = _CONFIG_POLICY_BUCKET.get(config_bucket)
+        if mapped_config_bucket != policy_bucket:
+            conflicts.append(
+                {
+                    "severity": "blocker",
+                    "code": "etf_bucket_mismatch",
+                    "message": (
+                        f"ETF {code} 的桶不一致：config.json={config_bucket or '—'}，"
+                        f"decision_policy.json={policy_bucket}"
+                    ),
+                    "details": {
+                        "code": code,
+                        "config_bucket": config_bucket,
+                        "policy_bucket": policy_bucket,
+                        "policy_kind": match["kind"],
+                    },
+                }
+            )
+        else:
+            conflicts.append(
+                {
+                    "severity": "warning",
+                    "code": "etf_duplicate_same_bucket",
+                    "message": (
+                        f"ETF {code} 同时出现在 config.json（{config_bucket}）与 "
+                        f"decision_policy.json（{policy_bucket}，{match['kind']}），需保持两处定义同步"
+                    ),
+                    "details": {
+                        "code": code,
+                        "config_bucket": config_bucket,
+                        "policy_bucket": policy_bucket,
+                        "policy_kind": match["kind"],
+                    },
+                }
+            )
+
+    order = {"blocker": 0, "warning": 1}
+    conflicts.sort(
+        key=lambda item: (
+            order.get(str(item.get("severity")), 9),
+            str(item.get("code")),
+            str((item.get("details") or {}).get("code", "")),
+        )
+    )
+    return conflicts
