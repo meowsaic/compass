@@ -88,7 +88,68 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
         raise PolicyError("portfolio.sleeve_buckets: 必须是字符串列表")
     if int(portfolio.get("min_history_points", 2)) < 2:
         raise PolicyError("portfolio.min_history_points: 至少为 2")
+    _validate_core(policy)
+    _validate_rebalance(policy)
     return policy
+
+
+def _validate_core(policy: dict[str, Any]) -> None:
+    core = policy.get("core")
+    if not isinstance(core, dict):
+        raise PolicyError("core: 必须存在核心层配置")
+    a_cfg = core.get("a_share_broad")
+    if not isinstance(a_cfg, dict) or not a_cfg.get("etfs"):
+        raise PolicyError("core.a_share_broad.etfs: 不能为空")
+    seen_codes: set[str] = set()
+    for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity"):
+        cfg = core.get(bucket_id)
+        if not isinstance(cfg, dict):
+            raise PolicyError(f"core.{bucket_id}: 必须是对象")
+        for key in ("target_weight", "default_weight", "max_weight"):
+            if key in cfg:
+                value = float(cfg[key])
+                if not (0 <= value <= 1):
+                    raise PolicyError(f"core.{bucket_id}.{key}: 必须在 0–1 内")
+        if float(cfg.get("max_weight", 1.0)) < float(cfg.get("target_weight", cfg.get("default_weight", 0.0))):
+            raise PolicyError(f"core.{bucket_id}: target_weight 不能超过 max_weight")
+        etfs = cfg.get("etfs") or []
+        if not isinstance(etfs, list):
+            raise PolicyError(f"core.{bucket_id}.etfs: 必须是列表")
+        for item in etfs:
+            code = str(item.get("code") or "")
+            if not (code.isdigit() and len(code) == 6):
+                raise PolicyError(f"core.{bucket_id}.etfs: 非法 ETF 代码 {code!r}")
+            if code in seen_codes:
+                raise PolicyError(f"core: ETF 代码重复 {code}")
+            seen_codes.add(code)
+            market = str(item.get("market") or "")
+            if market not in ("sh", "sz", "bj"):
+                raise PolicyError(f"core.{bucket_id}.etfs[{code}].market: 必须是 sh/sz/bj")
+            subs = item.get("substitutes") or []
+            if not isinstance(subs, list) or any(not (str(s).isdigit() and len(str(s)) == 6) for s in subs):
+                raise PolicyError(f"core.{bucket_id}.etfs[{code}].substitutes: 必须是 6 位代码列表")
+
+
+def _validate_rebalance(policy: dict[str, Any]) -> None:
+    cfg = policy.get("rebalance")
+    if not isinstance(cfg, dict):
+        raise PolicyError("rebalance: 必须存在调仓配置")
+    if int(cfg.get("lot_size", 100)) <= 0:
+        raise PolicyError("rebalance.lot_size: 必须大于 0")
+    if float(cfg.get("min_trade_amount", 0)) < 0:
+        raise PolicyError("rebalance.min_trade_amount: 不能为负")
+    if float(cfg.get("fee_rate", 0)) < 0 or float(cfg.get("min_fee", 0)) < 0:
+        raise PolicyError("rebalance.fee_rate/min_fee: 不能为负")
+    if int(cfg.get("window_days", 0)) < 0:
+        raise PolicyError("rebalance.window_days: 不能为负")
+    if str(cfg.get("frequency", "quarterly")) not in ("quarterly", "monthly"):
+        raise PolicyError("rebalance.frequency: 只支持 quarterly / monthly")
+    if str(cfg.get("outside_window_policy", "risk_reduction_only")) not in (
+        "risk_reduction_only",
+        "allow_all",
+        "block",
+    ):
+        raise PolicyError("rebalance.outside_window_policy: 取值不合法")
 
 
 def load_decision_policy(source: dict[str, Any] | str | Path | None = None) -> dict[str, Any]:

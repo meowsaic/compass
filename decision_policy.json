@@ -205,5 +205,134 @@
     "min_risk_score": 0.5,
     "min_gap": 0.05,
     "max_increase_per_month": 0.1
+  },
+  "core": {
+    "excluded_sleeves": [
+      "dividend",
+      "value",
+      "industry",
+      "theme"
+    ],
+    "a_share_broad": {
+      "name": "A股宽基",
+      "enabled": true,
+      "allocation_rule": "equal_weight",
+      "etfs": [
+        {
+          "code": "510300",
+          "market": "sh",
+          "name": "沪深300ETF华泰柏瑞",
+          "ref": "cs:000300",
+          "substitutes": [
+            "510310",
+            "510330",
+            "510360",
+            "159919",
+            "515330"
+          ]
+        },
+        {
+          "code": "563360",
+          "market": "sh",
+          "name": "A500ETF华泰柏瑞",
+          "ref": "cs:000510",
+          "substitutes": [
+            "512050",
+            "563800",
+            "159352",
+            "159338",
+            "159361",
+            "159351",
+            "563220",
+            "560610",
+            "159353"
+          ]
+        },
+        {
+          "code": "510500",
+          "market": "sh",
+          "name": "中证500ETF南方",
+          "ref": "cs:000905",
+          "substitutes": [
+            "510580",
+            "510510",
+            "159922",
+            "512500"
+          ]
+        },
+        {
+          "code": "512100",
+          "market": "sh",
+          "name": "中证1000ETF南方",
+          "ref": "cs:000852",
+          "substitutes": [
+            "560010",
+            "159845",
+            "159633",
+            "159629"
+          ]
+        }
+      ]
+    },
+    "overseas_broad": {
+      "name": "海外宽基（可选）",
+      "enabled": true,
+      "default_weight": 0.0,
+      "target_weight": 0.0,
+      "max_weight": 0.15,
+      "allocation_rule": "equal_weight",
+      "etfs": [
+        {
+          "code": "513500",
+          "market": "sh",
+          "name": "标普500ETF博时",
+          "ref": "spx",
+          "substitutes": [
+            "159612"
+          ]
+        },
+        {
+          "code": "513100",
+          "market": "sh",
+          "name": "纳指ETF国泰",
+          "ref": "ndx",
+          "substitutes": [
+            "159941",
+            "513300"
+          ]
+        }
+      ]
+    },
+    "gold_commodity": {
+      "name": "黄金商品（可选）",
+      "enabled": true,
+      "default_weight": 0.0,
+      "target_weight": 0.0,
+      "max_weight": 0.1,
+      "allocation_rule": "equal_weight",
+      "etfs": [
+        {
+          "code": "518880",
+          "market": "sh",
+          "name": "黄金ETF华安",
+          "ref": "gold",
+          "substitutes": [
+            "159934",
+            "518800"
+          ]
+        }
+      ]
+    }
+  },
+  "rebalance": {
+    "lot_size": 100,
+    "min_trade_amount": 500.0,
+    "fee_rate": 0.0003,
+    "min_fee": 0.0,
+    "frequency": "quarterly",
+    "window_days": 10,
+    "outside_window_policy": "risk_reduction_only",
+    "settlement": "T+1",
+    "t_plus": 1
   }
 }

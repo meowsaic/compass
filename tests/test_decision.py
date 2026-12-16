@@ -8,8 +8,10 @@ import pandas as pd
 import pytest
 
 from compass.domain.decision import (
+    allocate_core_weights,
     apply_guardrail_control,
     apply_reentry,
+    build_core_rebalance,
     build_erp_score,
     build_odds_score,
     build_risk_state_score,
@@ -19,6 +21,7 @@ from compass.domain.decision import (
     evaluate_guardrail,
     flow_adjusted_drawdown,
     load_decision_policy,
+    rebalance_window,
     sleeve_nav_from_transactions,
 )
 
@@ -417,6 +420,12 @@ def test_service_snapshot_and_cli_json(tmp_path, capsys) -> None:
     assert snapshot["portfolio_drawdown"] is None
     assert snapshot["guardrail"]["status"] == "unavailable"
     assert snapshot["guardrail"]["name"] == "guardrail unavailable"
+    assert "core_allocations" in snapshot and "orders" in snapshot
+    assert snapshot["core_allocations"]["buckets"]["defensive"]["target_weight"] + sum(
+        snapshot["core_allocations"]["buckets"][key]["target_weight"]
+        for key in ("a_share_broad", "overseas_broad", "gold_commodity")
+    ) == pytest.approx(1.0)
+    assert snapshot["orders"] == []  # 无现金、无持仓、无价格时不生成订单
     assert snapshot["drawdown_source"] == "unavailable"
     assert snapshot["market_drawdown"] is not None
     assert snapshot["equity_target"] > 0.0
@@ -658,3 +667,282 @@ def test_service_uses_ledger_core_sleeve_flow_adjusted_nav(tmp_path) -> None:
     assert snap["drawdown_source"] == "ledger_core_equity_sleeve"
     assert snap["guardrail"]["level"] == 0
     assert snap["equity_target"] > 0.0
+
+
+# ---------------------------------------------------------------------------
+# 核心配置与调仓单
+# ---------------------------------------------------------------------------
+
+
+def _core_holding(code: str, shares: float, price: float, bucket: str = "broad", name: str = "") -> dict:
+    return {
+        "code": code,
+        "market": "sh",
+        "name": name or code,
+        "shares": shares,
+        "price": price,
+        "value": shares * price,
+        "bucket": bucket,
+        "ref": "",
+    }
+
+
+def test_zero_equity_produces_no_buys_and_defensive_takes_residual() -> None:
+    policy = _policy()
+    alloc = allocate_core_weights(0.0, policy)
+    assert alloc["buckets"]["a_share_broad"]["target_weight"] == 0.0
+    assert alloc["buckets"]["overseas_broad"]["target_weight"] == 0.0
+    assert alloc["buckets"]["gold_commodity"]["target_weight"] == 0.0
+    assert alloc["buckets"]["defensive"]["target_weight"] == pytest.approx(1.0)
+    assert all(etf["target_weight"] == 0.0 for etf in alloc["etfs"])
+
+    result = build_core_rebalance(
+        0.0,
+        policy,
+        "2025-12-31",
+        holdings=[],
+        cash=100000.0,
+        prices={"510300": 4.0, "563360": 1.2, "510500": 6.0, "512100": 2.5},
+    )
+    assert result["orders"] == []
+    assert result["core_allocations"]["buckets"]["defensive"]["target_amount"] == pytest.approx(100000.0)
+
+    # 有核心持仓时 0% 权益只允许卖出，不允许任何买入
+    with_holdings = build_core_rebalance(
+        0.0,
+        policy,
+        "2025-12-31",
+        holdings=[_core_holding("510300", 1000, 4.0)],
+        cash=0.0,
+        prices={"510300": 4.0},
+    )
+    assert all(order["side"] == "sell" for order in with_holdings["orders"])
+    assert not any(order["side"] == "buy" for order in with_holdings["orders"])
+
+
+def test_non_core_holdings_never_receive_orders() -> None:
+    policy = _policy()
+    result = build_core_rebalance(
+        0.4,
+        policy,
+        "2025-12-31",
+        holdings=[
+            _core_holding("512890", 1000, 1.0, bucket="dividend", name="红利低波ETF"),
+            _core_holding("512690", 500, 2.0, bucket="value", name="酒ETF"),
+        ],
+        cash=50000.0,
+        prices={"510300": 4.0, "563360": 1.2, "510500": 6.0, "512100": 2.5},
+    )
+    core_codes = {etf["code"] for etf in allocate_core_weights(0.4, policy)["etfs"]}
+    assert all(order["code"] in core_codes for order in result["orders"])
+    assert result["orders"]
+    assert {item["code"] for item in result["core_allocations"]["non_core_holdings"]} == {"512890", "512690"}
+    assert result["core_allocations"]["non_core_value"] == pytest.approx(2000.0)
+
+
+def test_same_index_substitute_is_not_forced_to_switch() -> None:
+    policy = _policy()
+    # 目标权益 40%，总资产 100000；沪深300 目标 10% = 10000，由非清单 510310 等额满足
+    result = build_core_rebalance(
+        0.4,
+        policy,
+        "2025-12-31",
+        holdings=[_core_holding("510310", 10000, 1.0, name="沪深300ETF易方达")],
+        cash=90000.0,
+        prices={
+            "510300": 4.0,
+            "563360": 1.2,
+            "510500": 6.0,
+            "512100": 2.5,
+        },
+    )
+    codes = {order["code"] for order in result["orders"]}
+    assert "510300" not in codes
+    assert "510310" not in codes
+    assert any(item["code"] == "510310" and item["matched_core_code"] == "510300" for item in result["core_allocations"]["substitutes"])
+    assert result["core_allocations"]["etfs"][0]["substitute_value"] == pytest.approx(10000.0)
+    assert result["core_allocations"]["etfs"][0]["exposure_delta_amount"] == pytest.approx(0.0)
+    # 其他核心 ETF 仍按目标补齐
+    assert any(order["code"] == "510500" and order["side"] == "buy" for order in result["orders"])
+
+
+def test_orders_sell_first_then_buy_and_cash_never_negative() -> None:
+    policy = _policy()
+    result = build_core_rebalance(
+        0.8,
+        policy,
+        "2025-12-31",
+        holdings=[_core_holding("510300", 10000, 1.0)],
+        cash=0.0,
+        prices={"510300": 1.0, "563360": 1.2, "510500": 6.0, "512100": 2.5},
+    )
+    orders = result["orders"]
+    sides = [order["side"] for order in orders]
+    assert "sell" in sides and "buy" in sides
+    first_buy = sides.index("buy")
+    assert all(side == "sell" for side in sides[:first_buy])
+    assert all(side == "buy" for side in sides[first_buy:])
+    assert result["rebalance"]["cash_never_negative"] is True
+    assert result["rebalance"]["cash_after"] >= 0
+    assert result["rebalance"]["cash_before"] == 0.0
+    # 买入总额（含费用）不超过卖出净回款
+    sell_proceeds = sum(order["cash_flow"] for order in orders if order["side"] == "sell")
+    buy_outflow = sum(-order["cash_flow"] for order in orders if order["side"] == "buy")
+    assert buy_outflow <= sell_proceeds + 1e-6
+
+    # 现金约束：资金远小于目标时，买入受现金限制且现金不为负
+    constrained = build_core_rebalance(
+        0.5,
+        policy,
+        "2025-12-31",
+        holdings=[_core_holding("512890", 100000, 1.0, bucket="dividend")],
+        cash=500.0,
+        prices={"510300": 1.0, "563360": 1.0, "510500": 1.0, "512100": 1.0},
+    )
+    buys = [order for order in constrained["orders"] if order["side"] == "buy"]
+    assert constrained["rebalance"]["cash_never_negative"] is True
+    assert constrained["rebalance"]["cash_after"] >= 0
+    assert sum(order["notional"] + order["fee"] for order in buys) <= 500.0 + 1e-6
+
+
+def test_orders_round_to_100_shares_and_charge_fees_and_min_trade_amount() -> None:
+    policy = _policy()
+    policy["rebalance"]["min_fee"] = 1.0
+    result = build_core_rebalance(
+        0.4,
+        policy,
+        "2025-12-31",
+        holdings=[],
+        cash=50000.0,
+        prices={"510300": 3.45, "563360": 1.23, "510500": 6.07, "512100": 2.21},
+    )
+    assert result["orders"]
+    for order in result["orders"]:
+        assert order["shares"] > 0
+        assert order["shares"] % 100 == 0
+        expected_fee = max(order["notional"] * policy["rebalance"]["fee_rate"], policy["rebalance"]["min_fee"])
+        assert order["fee"] == pytest.approx(round(expected_fee, 2), abs=0.011)
+        assert order["notional"] == pytest.approx(round(order["shares"] * order["price"], 2), abs=0.02)
+        assert order["trade_date"] == result["rebalance"]["trade_date"]
+        assert order["settlement"] == "T+1"
+    assert result["rebalance"]["total_fees"] == pytest.approx(
+        sum(order["fee"] for order in result["orders"]), abs=0.02
+    )
+
+    # 目标金额低于最小交易额：不生成订单并记录原因
+    small = build_core_rebalance(
+        0.4,
+        _policy(),
+        "2025-12-31",
+        holdings=[],
+        cash=1000.0,
+        prices={"510300": 1.0, "563360": 1.0, "510500": 1.0, "512100": 1.0},
+    )
+    assert small["orders"] == []
+    assert any("最小交易额" in item["reason"] for item in small["rebalance"]["skipped"])
+
+
+def test_overseas_and_gold_default_zero_with_caps_and_defensive_residual() -> None:
+    policy = _policy()
+    alloc = allocate_core_weights(0.5, policy)
+    assert alloc["buckets"]["overseas_broad"]["target_weight"] == 0.0
+    assert alloc["buckets"]["gold_commodity"]["target_weight"] == 0.0
+    assert alloc["buckets"]["a_share_broad"]["target_weight"] == pytest.approx(0.5)
+    assert alloc["buckets"]["defensive"]["target_weight"] == pytest.approx(0.5)
+    weights = [alloc["buckets"][key]["target_weight"] for key in ("a_share_broad", "overseas_broad", "gold_commodity", "defensive")]
+    assert sum(weights) == pytest.approx(1.0)
+
+    result = build_core_rebalance(
+        0.5,
+        policy,
+        "2025-12-31",
+        holdings=[],
+        cash=100000.0,
+        prices={"510300": 4.0, "563360": 1.2, "510500": 6.0, "512100": 2.5, "513500": 5.0, "518880": 7.0},
+    )
+    assert all(order["code"] not in {"513500", "513100", "518880"} for order in result["orders"])
+
+    # 显式开启海外 20%（上限 15%）与黄金 20%（上限 10%）
+    tuned = _policy()
+    tuned["core"]["overseas_broad"]["target_weight"] = 0.20
+    tuned["core"]["gold_commodity"]["target_weight"] = 0.20
+    alloc2 = allocate_core_weights(0.8, tuned)
+    assert alloc2["buckets"]["overseas_broad"]["target_weight"] == pytest.approx(0.15)
+    assert alloc2["buckets"]["overseas_broad"]["capped"] is True
+    assert alloc2["buckets"]["gold_commodity"]["target_weight"] == pytest.approx(0.10)
+    assert alloc2["buckets"]["a_share_broad"]["target_weight"] == pytest.approx(0.65)
+    assert alloc2["buckets"]["defensive"]["target_weight"] == pytest.approx(0.10)
+    assert sum(
+        alloc2["buckets"][key]["target_weight"]
+        for key in ("a_share_broad", "overseas_broad", "gold_commodity", "defensive")
+    ) == pytest.approx(1.0)
+
+
+def test_t_plus_one_and_quarterly_rebalance_window() -> None:
+    policy = _policy()
+    inside = rebalance_window("2025-12-31", policy)
+    assert inside["in_rebalance_window"] is True
+    assert inside["nearest_anchor"] == "2025-12-31"
+    assert inside["trade_date"] > "2025-12-31"
+    assert inside["settlement"] == "T+1"
+    outside = rebalance_window("2025-11-15", policy)
+    assert outside["in_rebalance_window"] is False
+    # 窗口外只允许风险递减卖出：买入被跳过
+    result = build_core_rebalance(
+        0.4,
+        policy,
+        "2025-11-15",
+        holdings=[],
+        cash=50000.0,
+        prices={"510300": 4.0, "563360": 1.2, "510500": 6.0, "512100": 2.5},
+    )
+    assert result["orders"] == []
+    assert any("不在再平衡窗口" in item["reason"] for item in result["rebalance"]["skipped"])
+
+
+def test_service_and_cli_output_core_allocations_and_orders(tmp_path, capsys) -> None:
+    from compass.cli import main
+    from compass.domain.types import Quote
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    store.portfolio.set_cash(50000.0)
+    # 提供 flow-adjusted 组合净值，使护栏可用（否则仅限制新增买入）
+    store.market.upsert_series(
+        "portfolio_nav",
+        "",
+        pd.DataFrame(
+            {
+                "date": pd.to_datetime(["2025-06-30", "2025-12-31"]),
+                "nav": [1.0, 1.02],
+            }
+        ),
+        ["nav"],
+        name="组合净值",
+    )
+    store.portfolio.save_quotes(
+        [
+            Quote(key="sh510300", code="510300", market="sh", name="沪深300ETF华泰柏瑞", price=4.0, updated_at="2025-12-31 15:00:00"),
+            Quote(key="sh563360", code="563360", market="sh", name="A500ETF华泰柏瑞", price=1.2, updated_at="2025-12-31 15:00:00"),
+            Quote(key="sh510500", code="510500", market="sh", name="中证500ETF南方", price=6.0, updated_at="2025-12-31 15:00:00"),
+            Quote(key="sh512100", code="512100", market="sh", name="中证1000ETF南方", price=2.5, updated_at="2025-12-31 15:00:00"),
+        ]
+    )
+    snap = build_decision_snapshot(store, as_of="2025-12-31")
+    assert "core_allocations" in snap and "orders" in snap
+    assert snap["core_allocations"]["buckets"]["overseas_broad"]["target_weight"] == 0.0
+    assert snap["core_allocations"]["buckets"]["gold_commodity"]["target_weight"] == 0.0
+    assert snap["drawdown_source"] == "observations:portfolio_nav"
+    assert snap["guardrail"]["status"] == "ok"
+    assert snap["orders"]
+    assert all(order["side"] == "buy" for order in snap["orders"])
+    assert all(order["shares"] % 100 == 0 for order in snap["orders"])
+    assert snap["rebalance"]["in_rebalance_window"] is True
+    assert snap["rebalance"]["buys_allowed"] is True
+    json.dumps(snap, ensure_ascii=False, allow_nan=False)
+
+    main(["--db", str(store.path), "decide", "--json", "--as-of", "2025-12-31"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["core_allocations"]["buckets"]["a_share_broad"]["target_weight"] == snap["core_allocations"]["buckets"]["a_share_broad"]["target_weight"]
+    assert len(payload["orders"]) == len(snap["orders"])
+    assert payload["orders"][0]["trade_date"] == snap["rebalance"]["trade_date"]

@@ -8,8 +8,10 @@ from typing import Any
 
 import pandas as pd
 
+from compass.domain import ledger
 from compass.domain.decision import (
     apply_position_controls,
+    build_core_rebalance,
     build_erp_score,
     build_odds_score,
     build_risk_state_score,
@@ -221,6 +223,90 @@ def _load_portfolio_drawdown(
     return result
 
 
+def _load_rebalance_context(
+    store: Store,
+    as_of: pd.Timestamp,
+    config: dict[str, Any] | None,
+    policy: dict[str, Any],
+) -> tuple[list[dict[str, Any]], float, dict[str, float], dict[str, str]]:
+    """读取当前持仓、现金、PIT 价格与代码到暴露的映射。"""
+    transactions = [tx.to_dict() for tx in store.portfolio.transactions()]
+    cash = float(store.portfolio.cash())
+    pf = ledger.portfolio_from_rows(transactions, cash)
+    positions = ledger.position_map(pf, config or {}) if transactions else {}
+
+    last_trade_price: dict[str, float] = {}
+    sorted_txs = sorted(
+        transactions,
+        key=lambda tx: (str(tx.get("date") or ""), tx.get("seq") if tx.get("seq") is not None else 2**63 - 1),
+    )
+    for tx in sorted_txs:
+        date = pd.to_datetime(tx.get("date"), errors="coerce")
+        if pd.isna(date) or pd.Timestamp(date).normalize() > as_of:
+            continue
+        price = float(tx.get("price") or 0.0)
+        if price > 0:
+            last_trade_price[str(tx.get("code"))] = price
+
+    quote_prices: dict[str, float] = {}
+    for _key, quote in store.portfolio.quotes().items():
+        price = float(quote.price) if quote.price is not None and quote.price > 0 else 0.0
+        if price <= 0:
+            continue
+        when = pd.to_datetime(quote.updated_at, errors="coerce") if quote.updated_at else pd.NaT
+        if pd.notna(when) and pd.Timestamp(when).normalize() > as_of:
+            continue
+        quote_prices[str(quote.code)] = price
+
+    config_instruments: dict[str, dict[str, Any]] = {}
+    for ins in (config or {}).get("instruments") or []:
+        code = str(ins.get("code") or "")
+        if code:
+            config_instruments[code] = ins
+
+    holdings: list[dict[str, Any]] = []
+    for _key, pos in positions.items():
+        shares = float(pos.get("shares") or 0.0)
+        if shares <= 1e-9:
+            continue
+        code = str(pos.get("code") or "")
+        avg_cost = float(pos.get("cost") or 0.0) / shares if shares > 0 else 0.0
+        price = quote_prices.get(code) or last_trade_price.get(code) or avg_cost
+        ins = config_instruments.get(code) or {}
+        holdings.append(
+            {
+                "code": code,
+                "market": str(pos.get("market") or ins.get("market") or ""),
+                "name": str(pos.get("name") or ins.get("name") or code),
+                "shares": shares,
+                "price": float(price or 0.0),
+                "value": shares * float(price or 0.0),
+                "avg_cost": avg_cost,
+                "bucket": str(pos.get("bucket") or ins.get("bucket") or ""),
+                "ref": str(ins.get("ref") or ""),
+            }
+        )
+
+    prices = dict(last_trade_price)
+    prices.update(quote_prices)
+    for item in holdings:
+        if item["price"] > 0:
+            prices.setdefault(item["code"], float(item["price"]))
+
+    exposure_map: dict[str, str] = {}
+    core_refs = {
+        str(etf.get("ref") or etf["code"])
+        for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity")
+        for etf in ((policy.get("core") or {}).get(bucket_id) or {}).get("etfs") or []
+        if etf.get("enabled", True)
+    }
+    for code, ins in config_instruments.items():
+        ref = str(ins.get("ref") or "")
+        if ref and ref in core_refs:
+            exposure_map[code] = ref
+    return holdings, cash, prices, exposure_map
+
+
 def _signal_envelope(
     key: str,
     result: dict[str, Any],
@@ -368,6 +454,34 @@ def build_decision_snapshot(
     reasons.append(f"[guardrail] {control.get('reason')}")
     reasons.append(f"[reentry] {reentry['reason']}")
 
+    holdings, cash, prices, exposure_map = _load_rebalance_context(store, ts, config, policy_obj)
+    rebalance_result = build_core_rebalance(
+        target,
+        policy_obj,
+        ts,
+        holdings=holdings,
+        cash=cash,
+        prices=prices,
+        exposure_map=exposure_map,
+        allow_buys=bool(control.get("new_buys_allowed", True)),
+    )
+    core_allocations = rebalance_result["core_allocations"]
+    orders = rebalance_result["orders"]
+    rebalance = rebalance_result["rebalance"]
+    buckets = core_allocations["buckets"]
+    reasons.append(
+        f"[alloc] 核心权益 {target:.1%} 分配："
+        f"A股宽基 {buckets['a_share_broad']['target_weight']:.1%}、"
+        f"海外宽基 {buckets['overseas_broad']['target_weight']:.1%}、"
+        f"黄金商品 {buckets['gold_commodity']['target_weight']:.1%}、"
+        f"防御 {buckets['defensive']['target_weight']:.1%}"
+    )
+    reasons.append(
+        f"[orders] 生成 {len(orders)} 笔订单（卖 {sum(1 for o in orders if o['side'] == 'sell')} / "
+        f"买 {sum(1 for o in orders if o['side'] == 'buy')}），T+1 执行日 {rebalance['trade_date']}，"
+        f"再平衡窗口内={rebalance['in_rebalance_window']}，现金 {rebalance['cash_before']:.2f} → {rebalance['cash_after']:.2f}"
+    )
+
     return {
         "schema": "decision_snapshot.v1",
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -394,6 +508,9 @@ def build_decision_snapshot(
         "signals": signals,
         "budget": budget,
         "reentry": reentry,
+        "core_allocations": core_allocations,
+        "orders": orders,
+        "rebalance": rebalance,
         "data_ages": data_ages,
         "reasons": reasons,
     }

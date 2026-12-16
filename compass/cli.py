@@ -197,6 +197,30 @@ def cmd_decide(args: argparse.Namespace) -> None:
     )
     print(f"护栏控制：{guard.get('control_reason', '—')}")
     print(f"再入场：{(snapshot.get('reentry') or {}).get('reason', '—')}")
+    allocations = snapshot.get("core_allocations") or {}
+    buckets = allocations.get("buckets") or {}
+    if buckets:
+        print(
+            "核心配置："
+            + " | ".join(
+                f"{buckets[key].get('name', key)} {float(buckets[key].get('target_weight') or 0):.1%}"
+                for key in ("a_share_broad", "overseas_broad", "gold_commodity", "defensive")
+                if key in buckets
+            )
+        )
+    orders = snapshot.get("orders") or []
+    rebalance = snapshot.get("rebalance") or {}
+    print(
+        f"调仓单：{len(orders)} 笔（卖 {sum(1 for o in orders if o.get('side') == 'sell')} / "
+        f"买 {sum(1 for o in orders if o.get('side') == 'buy')}），"
+        f"执行日 {rebalance.get('trade_date', '—')}（{rebalance.get('settlement', '—')}），"
+        f"现金 {float(rebalance.get('cash_before') or 0):.2f} → {float(rebalance.get('cash_after') or 0):.2f}"
+    )
+    for order in orders[:12]:
+        print(
+            f"  · {order['side']} {order['code']} {order['name']} {order['shares']} 份 @ {order['price']:.3f}"
+            f"（金额 {order['notional']:.2f}，费用 {order['fee']:.2f}）"
+        )
     for reason in snapshot.get("reasons") or []:
         print(f"  · {reason}")
 
