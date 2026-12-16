@@ -69,6 +69,7 @@ def flow_adjusted_drawdown(
             "status": "unavailable",
             "drawdown": None,
             "signed_drawdown": None,
+            "max_drawdown": None,
             "points": int(len(series)),
             "latest_date": str(series.index[-1].date()) if len(series) else None,
             "latest_value": float(series.iloc[-1]) if len(series) else None,

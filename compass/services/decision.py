@@ -358,12 +358,17 @@ def _reconstruct_cash(
                 "reconstructable": False,
                 "reason": f"显式期初现金为负（{opening:.2f}），无法重建 as_of 现金",
             }
-        running = opening
+        daily_flow: dict[pd.Timestamp, float] = {}
         for tx in ordered:
             date = pd.to_datetime(tx.get("date"), errors="coerce")
             if pd.isna(date) or pd.Timestamp(date).normalize() > as_of:
                 continue
-            running += _tx_cash_flow(tx)
+            day = pd.Timestamp(date).normalize()
+            daily_flow[day] = daily_flow.get(day, 0.0) + _tx_cash_flow(tx)
+        running = opening
+        for day in sorted(daily_flow):
+            running += daily_flow[day]
+            # 按日终校验：同日多笔交易（如先买后卖）只看当日结束余额
             if running < -1e-6:
                 return {
                     **base,
@@ -372,7 +377,7 @@ def _reconstruct_cash(
                     "cash": None,
                     "reconstructable": False,
                     "reason": (
-                        f"期初现金 + 流水在 {pd.Timestamp(date).date()} 穿负（{running:.2f}），"
+                        f"期初现金 + 流水在 {day.date()} 日终穿负（{running:.2f}），"
                         "无法重建 as_of 现金"
                     ),
                 }
@@ -580,25 +585,29 @@ def _derive_current_equity(
             if etf.get("enabled", True):
                 ref = str(etf.get("ref") or etf["code"])
                 exposure_bucket[ref] = bucket_id
-    core_equity_missing = [
+    exposure_bucket["defensive"] = "defensive"
+    # 影响核心预算的持仓（核心/替代/防御）缺价 → 无法可靠估值 total_assets，当前仓位不可推导
+    core_budget_missing = [
         str(holding["code"])
         for holding in context["holdings"]
         if holding["code"]
-        and exposure_bucket.get(context["exposure_map"].get(str(holding["code"])) or "") in ("a_share_broad", "overseas_broad")
+        and context["exposure_map"].get(str(holding["code"]))
         and holding.get("price") is None
     ]
-    if core_equity_missing:
+    if core_budget_missing:
         return None, {
             "source": "unavailable",
-            "reason": f"核心权益持仓缺少有效价格：{'、'.join(core_equity_missing)}，无法估值当前权益仓位",
-            "valuation_incomplete": True,
+            "valuation": "unavailable",
+            "reason": f"核心/防御持仓缺少有效价格：{'、'.join(core_budget_missing)}，无法估值当前权益仓位",
+            "core_valuation_incomplete": True,
         }
     total_assets = float(context["cash"]) + sum(float(item["value"]) for item in context["holdings"])
     if total_assets <= 0:
         return None, {
             "source": "unavailable",
+            "valuation": "unavailable",
             "reason": "总资产为 0，无法推导当前权益仓位",
-            "valuation_incomplete": bool(context["price_missing_holdings"]),
+            "non_core_valuation_incomplete": bool(context["price_missing_holdings"]),
         }
     core_value = 0.0
     for holding in context["holdings"]:
@@ -607,15 +616,18 @@ def _derive_current_equity(
             core_value += float(holding["value"])
     weight = core_value / total_assets
     missing_codes = list(context.get("price_missing_holdings") or [])
+    valuation = "upper_bound" if missing_codes else "exact"
     return weight, {
         "source": "derived_ledger",
+        "valuation": valuation,
         "core_equity_value": round(core_value, 2),
         "total_assets": round(total_assets, 2),
         "weight": round(weight, 6),
-        "valuation_incomplete": bool(missing_codes),
+        "non_core_valuation_incomplete": bool(missing_codes),
         "missing_price_codes": missing_codes,
         "note": (
-            "核心权益持仓价格完整；非核心/防御持仓缺价已按已知市值计入，估值不完全"
+            "非核心持仓缺价按 0 计入总资产，当前权益仓位为 upper_bound（偏高）；"
+            "目标差额卖出已停用，不会造成超卖（仅告警）"
             if missing_codes
             else ""
         ),
@@ -712,6 +724,14 @@ def build_decision_snapshot(
 ) -> dict[str, Any]:
     """生成 DecisionSnapshot；只读存储层，不写库、不联网。"""
     policy_obj = load_decision_policy(policy)
+    if config is None:
+        # 未显式传入 config 时加载正式 config.json，确保防御工具（如 511360/511990）可识别
+        try:
+            from compass.config import load_config
+
+            config = load_config().raw
+        except Exception:  # noqa: BLE001 - 配置不可用时按空配置降级
+            config = {}
     if as_of is None:
         ts = _default_as_of(store)
     else:
@@ -780,9 +800,17 @@ def build_decision_snapshot(
         current_eq = float(current_equity)
         if current_eq < 0 or current_eq > 1:
             raise ValueError("当前权益仓位必须在 0–1 之间")
-        current_eq_source = {"source": "explicit"}
+        current_eq_source = {"source": "explicit", "valuation": "exact"}
+        current_equity_valuation = "exact"
     else:
         current_eq, current_eq_source = _derive_current_equity(context, policy_obj)
+        current_equity_valuation = (
+            str(current_eq_source.get("valuation"))
+            if current_eq is not None
+            else ("unavailable" if current_eq_source.get("source") == "unavailable" else "exact")
+        )
+        if current_eq is None:
+            current_equity_valuation = "unavailable"
 
     controls = apply_position_controls(
         float(budget["target"]),
@@ -869,8 +897,6 @@ def build_decision_snapshot(
         allow_buys=bool(control.get("new_buys_allowed", True)),
         trading_dates=context["trading_dates"],
         block_reason=block_reason,
-        decision_target=target,
-        hard_constraint=bool(budget["guardrail"].get("hard_constraint_triggered")),
     )
     core_allocations = rebalance_result["core_allocations"]
     core_allocations["decision_equity_target"] = round(target, 6)
@@ -900,11 +926,23 @@ def build_decision_snapshot(
     )
     if block_reason:
         reasons.append(f"[orders] 买入阻断：{block_reason}")
-    if core_allocations.get("valuation_incomplete"):
+    if core_allocations.get("core_valuation_incomplete"):
         reasons.append(
-            "[valuation] valuation_incomplete=true：持仓缺有效价格 "
-            + "、".join(core_allocations.get("valuation_missing_prices") or [])
-            + "；不基于目标差额交易，仅目标为 0/硬约束时对已定价核心持仓全额卖出"
+            "[valuation] 核心估值不完整（缺价："
+            + "、".join(core_allocations.get("core_missing_prices") or [])
+            + "）：买入/目标差额单停用；仅当执行目标为 0 时对已定价核心全额卖出，"
+            "执行目标 > 0 时按执行目标比例减仓已定价核心持仓"
+        )
+    if core_allocations.get("non_core_valuation_incomplete"):
+        reasons.append(
+            "[valuation] 非核心缺价仅告警（缺价："
+            + "、".join(core_allocations.get("non_core_missing_prices") or [])
+            + "）：允许按已知资产的目标差额买入，停用目标差额卖出以避免超卖"
+        )
+    if current_equity_valuation == "upper_bound":
+        reasons.append(
+            "[equity] 非核心持仓缺价按 0 计入总资产，current_equity 为 upper_bound（偏高）；"
+            "目标差额卖出已停用，不造成超卖"
         )
     if context.get("non_core_price_missing_holdings"):
         reasons.append(
@@ -936,7 +974,15 @@ def build_decision_snapshot(
         "signal_coverage": combined["coverage"],
         "confidence": combined["confidence"],
         "current_equity": round(current_eq, 6) if current_eq is not None else None,
+        "current_equity_valuation": current_equity_valuation,
         "current_equity_source": current_eq_source,
+        "valuation_incomplete": {
+            "any": bool(core_allocations.get("valuation_incomplete")),
+            "core": bool(core_allocations.get("core_valuation_incomplete")),
+            "non_core": bool(core_allocations.get("non_core_valuation_incomplete")),
+            "core_missing_prices": core_allocations.get("core_missing_prices") or [],
+            "non_core_missing_prices": core_allocations.get("non_core_missing_prices") or [],
+        },
         "drawdown": round(portfolio_dd, 6) if portfolio_dd is not None else None,
         "portfolio_drawdown": round(portfolio_dd, 6) if portfolio_dd is not None else None,
         "market_drawdown": round(float(market_dd), 6) if market_dd is not None else None,
@@ -956,6 +1002,7 @@ def build_decision_snapshot(
         "budget": budget,
         "reentry": reentry,
         "core_allocations": core_allocations,
+        "config_loaded": config is not None and bool((config or {}).get("instruments")),
         "orders": orders,
         "rebalance": rebalance,
         "data_ages": data_ages,
