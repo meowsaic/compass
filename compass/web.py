@@ -165,6 +165,9 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
             "decision_policy_fingerprint": decision_fingerprint,
             "decision_policy_error": decision_policy_error,
             "config_conflicts": conflicts,
+            "config_conflicts_blocking": any(
+                item.get("severity") == "blocker" for item in conflicts
+            ),
         }
 
     @app.put("/api/config/profile")

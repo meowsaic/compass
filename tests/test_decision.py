@@ -2602,11 +2602,9 @@ def test_config_load_failure_fail_closed_with_holdings_and_cash(tmp_path, monkey
         for reason in snap["reasons"]
     )
 
-    # 仅有现金、无持仓：首次建仓本会生成买单，同样 fail-closed 阻断
+    # 仅有现金、无持仓且无报价（不会生成订单）：条件纳入 cash > EPS，仍应给出阻断原因
     cash_store = _seed_decision_store(tmp_path / "cash_only")
     cash_store.portfolio.set_cash(50000.0)
-    for code, price in (("510300", 4.0), ("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
-        _add_quote(cash_store, code, price, "2025-12-31 15:00:00")
     cash_snap = build_decision_snapshot(cash_store, as_of="2025-12-31", opening_cash=50000.0)
     assert cash_snap["config_loaded"] is False
     assert cash_snap["orders"] == []
@@ -2688,6 +2686,8 @@ def test_decide_data_quality_blocks_orders_unless_allow_incomplete(tmp_path, cap
     assert blocked["data_quality"]["decision_ready"] is False
     assert blocked["data_quality"]["blocked"] is True
     assert blocked["data_quality_blocked"] is True
+    assert blocked["allow_incomplete"] is False
+    assert blocked["allow_incomplete_applied"] is False
     assert blocked["orders"] == []
     assert blocked["orders_blocked_reason"]
     assert "数据质量" in blocked["orders_blocked_reason"]
@@ -2714,7 +2714,100 @@ def test_decide_data_quality_blocks_orders_unless_allow_incomplete(tmp_path, cap
     assert allowed["data_quality"]["decision_ready"] is False
     assert allowed["data_quality"]["blocked"] is False
     assert allowed["data_quality_blocked"] is False
+    assert allowed["allow_incomplete"] is True
+    assert allowed["allow_incomplete_applied"] is True
+    assert "已因 --allow-incomplete 放行" in (allowed["allow_incomplete_reason"] or "")
     assert allowed["orders"]
+
+    main(
+        [
+            "--db",
+            str(store.path),
+            "decide",
+            "--as-of",
+            "2025-12-31",
+            "--opening-cash",
+            "50000",
+            "--allow-incomplete",
+        ]
+    )
+    human = capsys.readouterr().out
+    assert "已因 allow-incomplete 放行" in human
+
+
+def test_quality_check_failure_cannot_be_overridden_by_allow_incomplete(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    store.portfolio.set_cash(50000.0)
+    for code, price in (("510300", 4.0), ("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-31 15:00:00")
+    failed_quality = {
+        "decision_ready": False,
+        "status": "error",
+        "issue_count": 1,
+        "blocking_issue_count": 1,
+        "issues": [
+            {
+                "code": "data_quality_check_failed",
+                "severity": "error",
+                "message": "质量检查异常",
+            }
+        ],
+    }
+    snap = build_decision_snapshot(
+        store,
+        as_of="2025-12-31",
+        opening_cash=50000.0,
+        data_quality=failed_quality,
+        allow_incomplete=True,
+    )
+    assert snap["allow_incomplete"] is True
+    assert snap["allow_incomplete_applied"] is False
+    assert snap["data_quality"]["check_failed"] is True
+    assert snap["data_quality"]["blocked"] is True
+    assert snap["data_quality_blocked"] is True
+    assert snap["orders"] == []
+    assert "数据质量检查自身失败" in (snap["orders_blocked_reason"] or "")
+    assert "不能覆盖检查失败" in (snap["orders_blocked_reason"] or "")
+
+
+def test_cli_quality_check_exception_blocks_even_with_allow_incomplete(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    import compass.services.data_quality as dq_module
+    from compass.cli import main
+
+    store = _seed_decision_store(tmp_path)
+    store.portfolio.set_cash(50000.0)
+    for code, price in (("510300", 4.0), ("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-31 15:00:00")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("quality check exploded")
+
+    monkeypatch.setattr(dq_module, "assess_data_quality", boom)
+    main(
+        [
+            "--db",
+            str(store.path),
+            "decide",
+            "--json",
+            "--as-of",
+            "2025-12-31",
+            "--opening-cash",
+            "50000",
+            "--allow-incomplete",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["allow_incomplete"] is True
+    assert payload["allow_incomplete_applied"] is False
+    assert payload["data_quality"]["check_failed"] is True
+    assert payload["data_quality"]["blocked"] is True
+    assert payload["data_quality_blocked"] is True
+    assert payload["orders"] == []
+    assert "数据质量检查自身失败" in (payload["orders_blocked_reason"] or "")
 
 
 def test_aggregate_daily_to_monthly_preserves_available_date_and_excludes_provisional() -> None:
@@ -2740,9 +2833,109 @@ def test_aggregate_daily_to_monthly_preserves_available_date_and_excludes_provis
     assert feb["value"].iloc[0] == pytest.approx(7.0)
     assert feb["available_date"].iloc[0] == pd.Timestamp("2024-02-16")
 
-    complete = _aggregate_daily_to_monthly(frame, as_of="2024-02-29")
+    # 真正完整：2 月数据必须覆盖到月末最后交易日且可用
+    complete_frame = pd.concat(
+        [
+            frame,
+            pd.DataFrame(
+                {
+                    "date": pd.to_datetime(["2024-02-29"]),
+                    "value": [5.0],
+                    "release_date": pd.to_datetime(["2024-02-29"]),
+                }
+            ),
+        ],
+        ignore_index=True,
+    )
+    complete = _aggregate_daily_to_monthly(complete_frame, as_of="2024-02-29")
     assert list(complete["date"]) == [pd.Timestamp("2024-01-31"), pd.Timestamp("2024-02-29")]
-    assert complete["value"].tolist() == [pytest.approx(3.0), pytest.approx(7.0)]
+    assert complete["value"].tolist() == [pytest.approx(3.0), pytest.approx(12.0)]
+    assert complete["available_date"].iloc[1] == pd.Timestamp("2024-02-29")
+
+
+def test_aggregate_uses_trading_calendar_for_spring_festival_and_month_end_weekend() -> None:
+    from compass.services.decision import _aggregate_daily_to_monthly
+
+    # 2025-01-27 是春节前最后交易日，下一交易日 2/5 已跨月；不能因 1/31 未到就删掉整月
+    spring = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2025-01-02", "2025-01-27"]),
+            "value": [1.0, 2.0],
+            "available_date": pd.to_datetime(["2025-01-02", "2025-01-27"]),
+        }
+    )
+    calendar = [pd.Timestamp("2025-01-02"), pd.Timestamp("2025-01-27"), pd.Timestamp("2025-02-05")]
+    out = _aggregate_daily_to_monthly(spring, as_of="2025-01-27", trading_dates=calendar)
+    assert list(out["date"]) == [pd.Timestamp("2025-01-31")]
+    assert out["value"].iloc[0] == pytest.approx(3.0)
+    assert bool(out["provisional"].iloc[0]) is False
+
+    # 月末周末：as_of=2024-03-31 周日，最后交易日 3/29 周五
+    weekend = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-03-01", "2024-03-29"]),
+            "value": [2.0, 3.0],
+            "available_date": pd.to_datetime(["2024-03-01", "2024-03-29"]),
+        }
+    )
+    calendar = [
+        pd.Timestamp("2024-03-01"),
+        pd.Timestamp("2024-03-29"),
+        pd.Timestamp("2024-04-01"),
+    ]
+    out = _aggregate_daily_to_monthly(weekend, as_of="2024-03-31", trading_dates=calendar)
+    assert list(out["date"]) == [pd.Timestamp("2024-03-31")]
+    assert out["value"].iloc[0] == pytest.approx(5.0)
+    assert bool(out["provisional"].iloc[0]) is False
+
+    # 日历只到周五 3/29（as_of 也是 3/29）时，剩余周末非交易日，仍应视为完整月
+    out = _aggregate_daily_to_monthly(
+        weekend, as_of="2024-03-29", trading_dates=[pd.Timestamp("2024-03-01"), pd.Timestamp("2024-03-29")]
+    )
+    assert list(out["date"]) == [pd.Timestamp("2024-03-31")]
+    assert bool(out["provisional"].iloc[0]) is False
+
+
+def test_aggregate_provisional_for_lagged_month_end_cross_month_and_future() -> None:
+    from compass.services.decision import _aggregate_daily_to_monthly
+
+    frame = pd.DataFrame(
+        {
+            "date": pd.to_datetime(
+                ["2024-01-10", "2024-01-31", "2024-02-05", "2024-02-15", "2024-03-15"]
+            ),
+            "value": [1.0, 2.0, 3.0, 4.0, 99.0],
+            "available_date": pd.to_datetime(
+                ["2024-01-10", "2024-01-31", "2024-02-05", "2024-02-15", "2024-03-15"]
+            ),
+        }
+    )
+    # 月末 as_of=2024-02-29，但 2 月数据只到 2/15 → provisional
+    lagged = _aggregate_daily_to_monthly(frame, as_of="2024-02-29", drop_provisional=False)
+    feb = lagged[lagged["date"] == pd.Timestamp("2024-02-29")]
+    assert len(feb) == 1
+    assert bool(feb["provisional"].iloc[0]) is True
+    assert feb["value"].iloc[0] == pytest.approx(7.0)
+    assert list(_aggregate_daily_to_monthly(frame, as_of="2024-02-29")["date"]) == [
+        pd.Timestamp("2024-01-31")
+    ]
+
+    # as_of=2024-03-15：2 月数据残缺仍 provisional；3 月当月也 provisional
+    cross = _aggregate_daily_to_monthly(frame, as_of="2024-03-15", drop_provisional=False)
+    assert list(cross["date"]) == [
+        pd.Timestamp("2024-01-31"),
+        pd.Timestamp("2024-02-29"),
+        pd.Timestamp("2024-03-31"),
+    ]
+    assert cross["provisional"].tolist() == [False, True, True]
+    assert list(_aggregate_daily_to_monthly(frame, as_of="2024-03-15")["date"]) == [
+        pd.Timestamp("2024-01-31")
+    ]
+
+    # 未来月直接截断：as_of=2024-02-20 时 3 月数据不得出现
+    before = _aggregate_daily_to_monthly(frame, as_of="2024-02-20", drop_provisional=False)
+    assert not (before["date"] > pd.Timestamp("2024-02-29")).any()
+    assert pd.Timestamp("2024-03-31") not in set(before["date"])
 
 
 def test_daily_fallback_odds_inputs_point_in_time(tmp_path) -> None:
@@ -2804,6 +2997,47 @@ def test_clean_obs_dedupes_by_business_key_not_available_date_or_value() -> None
     assert set(kept["ref"]) == {"all_a", "all_b"}
 
 
+def test_clean_obs_available_date_nat_falls_back_to_release_date(caplog) -> None:
+    import logging
+
+    from compass.domain.decision.signals import _clean_obs
+
+    caplog.set_level(logging.WARNING, logger="compass.domain.decision.signals")
+    frame = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-01-31", "2024-01-31", "2024-02-29"]),
+            "value": [10.0, 5.0, 7.0],
+            "available_date": pd.to_datetime([pd.NaT, pd.Timestamp("2024-02-05"), pd.NaT]),
+            "release_date": pd.to_datetime(
+                ["2024-02-02", "2024-02-01", "2024-03-02"]
+            ),
+        }
+    )
+    out = _clean_obs(frame, as_of="2024-03-31")
+    # 2024-01-31 两行同业务键同可用日（NaT 回退 release_date=2/2；另一行 available=2/5 更新）
+    # 应保留可用日最新的 2/5 行 value=5；NaT 行不能用 date 冒充可用日
+    assert len(out) == 2
+    jan = out[out["date"] == pd.Timestamp("2024-01-31")].iloc[0]
+    assert jan["value"] == pytest.approx(5.0)
+    assert jan["available_date"] == pd.Timestamp("2024-02-05")
+    feb = out[out["date"] == pd.Timestamp("2024-02-29")].iloc[0]
+    assert feb["available_date"] == pd.Timestamp("2024-03-02")
+
+    # 同业务键同可用日冲突值：确定性保留输入最后一条并记录警告
+    conflict = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-01-31", "2024-01-31"]),
+            "value": [10.0, 5.0],
+            "available_date": pd.to_datetime(["2024-02-05", "2024-02-05"]),
+        }
+    )
+    caplog.clear()
+    resolved = _clean_obs(conflict, as_of="2024-03-31")
+    assert len(resolved) == 1
+    assert resolved["value"].iloc[0] == pytest.approx(5.0)
+    assert any("冲突" in record.message for record in caplog.records)
+
+
 def test_decision_policy_fingerprint_changes_with_policy_and_in_snapshot(tmp_path) -> None:
     from compass.domain.decision import decision_policy_fingerprint
     from compass.services.decision import build_decision_snapshot
@@ -2811,6 +3045,13 @@ def test_decision_policy_fingerprint_changes_with_policy_and_in_snapshot(tmp_pat
     policy = _policy()
     base_fp = decision_policy_fingerprint(policy)
     assert base_fp == decision_policy_fingerprint(copy.deepcopy(policy))
+
+    # 纯展示字段不参与指纹
+    display_changed = copy.deepcopy(policy)
+    display_changed["description"] = "只改说明文案"
+    display_changed["core"]["a_share_broad"]["name"] = "改名后的A股宽基"
+    display_changed["odds"]["indicators"][0]["name"] = "改名后的PB"
+    assert decision_policy_fingerprint(display_changed) == base_fp
 
     changed = copy.deepcopy(policy)
     changed["rebalance"]["lot_size"] = 200
@@ -2839,12 +3080,36 @@ def test_config_conflicts_detection_and_grading() -> None:
     clean_config = {"rules": {"max_equity": 0.8}, "instruments": []}
     assert detect_config_conflicts(clean_config, policy) == []
 
-    # 1) max_equity 与 core_equity.max 不一致
+    # 1) max_equity 与 core_equity.max 不一致 → warning，不再阻断
     cap_cfg = {"rules": {"max_equity": 0.7}, "instruments": []}
     conflicts = detect_config_conflicts(cap_cfg, policy)
     assert [(c["code"], c["severity"]) for c in conflicts] == [
-        ("equity_cap_mismatch", "blocker")
+        ("equity_cap_mismatch", "warning")
     ]
+    message = conflicts[0]["message"]
+    assert "仅影响旧分析/回测" in message
+    assert "如需统一请改 config" in message
+    assert "blocker" not in message
+
+    # policy 省略 max 时按默认 0.8 比较
+    omitted_policy = copy.deepcopy(policy)
+    omitted_policy["core_equity"].pop("max")
+    omitted = detect_config_conflicts(cap_cfg, omitted_policy)
+    assert [(c["code"], c["severity"]) for c in omitted] == [
+        ("equity_cap_mismatch", "warning")
+    ]
+    assert omitted[0]["details"]["policy_max_omitted_default"] is True
+
+    # policy max < config max 文案
+    conservative_policy = copy.deepcopy(policy)
+    conservative_policy["core_equity"]["max"] = 0.7
+    conservative = detect_config_conflicts(
+        {"rules": {"max_equity": 0.8}, "instruments": []}, conservative_policy
+    )
+    assert [(c["code"], c["severity"]) for c in conservative] == [
+        ("equity_cap_mismatch", "warning")
+    ]
+    assert "更保守" in conservative[0]["message"]
 
     # 2) 重复 ETF 代码：不同 bucket 为 blocker，同 bucket 为 warning
     mismatch_cfg = {
@@ -2876,25 +3141,117 @@ def test_config_conflicts_detection_and_grading() -> None:
         ("defensive_mapping_conflict", "blocker")
     ]
 
-    # 当前正式配置：0.7 vs 0.8 应被识别为 blocker，且包含重复 ETF warning
+    # enabled=false 的 policy 桶不参与冲突
+    disabled_policy = copy.deepcopy(policy)
+    disabled_policy["core"]["a_share_broad"]["enabled"] = False
+    disabled = detect_config_conflicts(mismatch_cfg, disabled_policy)
+    assert disabled == []
+
+    # config 同代码重复出现在不同桶 → blocker
+    dup_config = {
+        "rules": {"max_equity": 0.8},
+        "instruments": [
+            {"code": "512890", "bucket": "dividend"},
+            {"code": "512890", "bucket": "value"},
+        ],
+    }
+    conflicts = detect_config_conflicts(dup_config, policy)
+    assert [(c["code"], c["severity"]) for c in conflicts] == [
+        ("config_duplicate_code", "blocker")
+    ]
+
+    # 当前正式配置只有 warning、没有 blocker
     real = detect_config_conflicts(load_config().raw, policy)
-    assert any(
-        c["code"] == "equity_cap_mismatch" and c["severity"] == "blocker" for c in real
-    )
-    assert any(c["severity"] == "warning" for c in real)
+    assert real
+    assert all(c["severity"] == "warning" for c in real)
+    assert not any(c["severity"] == "blocker" for c in real)
+    assert any(c["code"] == "equity_cap_mismatch" for c in real)
     assert any(c["code"] == "etf_duplicate_same_bucket" for c in real)
 
 
-def test_snapshot_exposes_policy_fingerprint_and_config_conflicts(tmp_path) -> None:
+def test_default_formal_config_warnings_do_not_block_orders(tmp_path) -> None:
+    from compass.services.decision import build_decision_snapshot
+
+    store = _seed_decision_store(tmp_path)
+    store.portfolio.set_cash(50000.0)
+    for code, price in (("510300", 4.0), ("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-31 15:00:00")
+    snap = build_decision_snapshot(store, as_of="2025-12-31", opening_cash=50000.0)
+    assert snap["config_conflicts"]
+    assert all(c["severity"] == "warning" for c in snap["config_conflicts"])
+    assert snap["config_conflicts_blocking"] is False
+    assert snap["orders"]
+    assert snap["orders_blocked_reason"] is None
+
+
+def test_config_conflict_blockers_clear_orders_but_not_pure_research(tmp_path) -> None:
     from compass.config import load_config
+    from compass.services.decision import build_decision_snapshot
+
+    config = copy.deepcopy(load_config().raw)
+    for ins in config["instruments"]:
+        if ins.get("code") == "510300":
+            ins["bucket"] = "dividend"
+            break
+    store = _seed_decision_store(tmp_path)
+    _add_transaction(store, tx_id="t1", date="2025-01-02", side="buy", code="510300", shares=10000, price=4.0)
+    store.portfolio.set_cash(50000.0)
+    for code, price in (("510300", 4.0), ("563360", 1.2), ("510500", 6.0), ("512100", 2.5)):
+        _add_quote(store, code, price, "2025-12-31 15:00:00")
+    snap = build_decision_snapshot(
+        store, as_of="2025-12-31", opening_cash=50000.0, config=config
+    )
+    assert snap["config_conflicts_blocking"] is True
+    assert any(
+        c["code"] == "etf_bucket_mismatch" and c["severity"] == "blocker"
+        for c in snap["config_conflicts"]
+    )
+    assert snap["orders"] == []
+    assert snap["orders_blocked_reason"]
+    assert "配置冲突阻断" in snap["orders_blocked_reason"]
+    assert "blocker" in snap["orders_blocked_reason"]
+    assert snap["rebalance"]["orders_blocked_reason"] == snap["orders_blocked_reason"]
+    assert snap["rebalance"]["orders_count"] == 0
+
+    # 防御映射冲突同样阻断
+    defensive_policy = _policy()
+    defensive_policy["core"]["a_share_broad"]["etfs"][0]["substitutes"].append("511360")
+    defensive_snap = build_decision_snapshot(
+        store, as_of="2025-12-31", opening_cash=50000.0, policy=defensive_policy
+    )
+    assert defensive_snap["config_conflicts_blocking"] is True
+    assert any(
+        c["code"] == "defensive_mapping_conflict" and c["severity"] == "blocker"
+        for c in defensive_snap["config_conflicts"]
+    )
+    assert defensive_snap["orders"] == []
+    assert "配置冲突阻断" in (defensive_snap["orders_blocked_reason"] or "")
+
+    # 纯研究（无持仓、无现金、无订单）不受影响
+    research_store = _seed_decision_store(tmp_path / "research")
+    research = build_decision_snapshot(
+        research_store, as_of="2025-12-31", config=config
+    )
+    assert research["config_conflicts_blocking"] is True
+    assert research["orders"] == []
+    assert research["orders_blocked_reason"] is None
+
+
+def test_snapshot_exposes_policy_fingerprint_and_config_conflicts(tmp_path) -> None:
+    from compass.config import load_config, policy_fingerprint
     from compass.domain.decision import detect_config_conflicts
     from compass.services.decision import build_decision_snapshot
 
     store = _seed_decision_store(tmp_path)
+    config = load_config().raw
     snap = build_decision_snapshot(store, as_of="2025-12-31")
     policy = _policy()
-    assert snap["config_conflicts"] == detect_config_conflicts(load_config().raw, policy)
-    assert snap["config_conflicts_blocking"] is True
+    assert snap["config_conflicts"] == detect_config_conflicts(config, policy)
+    assert snap["config_conflicts_blocking"] is False
+    assert snap["policy_hash"] == policy_fingerprint(config)
+    assert snap["decision_policy_error"] is None
+    assert snap["allow_incomplete"] is False
+    assert snap["allow_incomplete_applied"] is False
     assert any(
         reason.startswith("[config] 跨配置冲突")
         for reason in snap["reasons"]

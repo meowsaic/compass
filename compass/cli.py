@@ -173,6 +173,7 @@ def cmd_decide(args: argparse.Namespace) -> None:
         data_quality = {
             "decision_ready": False,
             "status": "error",
+            "check_failed": True,
             "issue_count": 1,
             "blocking_issue_count": 1,
             "issues": [
@@ -218,8 +219,11 @@ def cmd_decide(args: argparse.Namespace) -> None:
         print(
             f"数据质量：decision_ready={data_quality_info.get('decision_ready')}"
             f"（阻断 {data_quality_info.get('blocking_issue_count', 0)} 项，"
-            f"allow_incomplete={data_quality_info.get('allow_incomplete')}）"
+            f"allow_incomplete={data_quality_info.get('allow_incomplete')}，"
+            f"已因 allow-incomplete 放行={data_quality_info.get('allow_incomplete_applied')}）"
         )
+    if snapshot.get("allow_incomplete_applied") and snapshot.get("allow_incomplete_reason"):
+        print(f"数据质量放行：{snapshot.get('allow_incomplete_reason')}")
     risk_text = "缺失" if snapshot.get("risk_score") is None else f"{float(snapshot['risk_score']):.3f}"
     current_eq = snapshot.get("current_equity")
     print(

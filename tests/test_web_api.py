@@ -48,11 +48,10 @@ def test_config_exposes_decision_policy_fingerprint_and_conflicts(client) -> Non
     assert body["decision_policy_error"] is None
     conflicts = body["config_conflicts"]
     assert isinstance(conflicts, list)
-    assert any(
-        item["code"] == "equity_cap_mismatch" and item["severity"] == "blocker"
-        for item in conflicts
-    )
-    assert any(item["severity"] == "warning" for item in conflicts)
+    assert body["config_conflicts_blocking"] is False
+    assert all(item["severity"] == "warning" for item in conflicts)
+    assert any(item["code"] == "equity_cap_mismatch" for item in conflicts)
+    assert any(item["code"] == "etf_duplicate_same_bucket" for item in conflicts)
 
 
 def test_unknown_api_returns_json_404_without_hiding_spa(client) -> None:

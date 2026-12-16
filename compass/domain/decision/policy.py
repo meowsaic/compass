@@ -231,12 +231,32 @@ def load_decision_policy(source: dict[str, Any] | str | Path | None = None) -> d
     return validate_policy(raw)
 
 
+_FINGERPRINT_DISPLAY_KEYS = frozenset({"description", "name", "note", "title", "label"})
+
+
+def _strip_display_fields(value: Any) -> Any:
+    """递归剔除纯展示字段，避免文案调整导致策略指纹变化。"""
+    if isinstance(value, dict):
+        return {
+            key: _strip_display_fields(item)
+            for key, item in value.items()
+            if str(key) not in _FINGERPRINT_DISPLAY_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_display_fields(item) for item in value]
+    return value
+
+
 def decision_policy_fingerprint(policy: dict[str, Any] | str | Path | None = None) -> str:
-    """决策参数稳定指纹：对完整 policy 做规范化 JSON 后取 SHA-256。"""
+    """决策参数稳定指纹：剔除纯展示字段后对 policy 做规范化 JSON 并取 SHA-256。"""
     if not isinstance(policy, dict):
         policy = load_decision_policy(policy)
     canonical = json.dumps(
-        policy, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
+        _strip_display_fields(policy),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
@@ -261,24 +281,34 @@ def detect_config_conflicts(
 
     rules = cfg.get("rules") if isinstance(cfg.get("rules"), dict) else {}
     core_equity = pol.get("core_equity") if isinstance(pol.get("core_equity"), dict) else {}
-    if "max_equity" in rules and "max" in core_equity:
+    if "max_equity" in rules:
         try:
             config_max = float(rules["max_equity"])
-            policy_max = float(core_equity["max"])
+            policy_max = float(core_equity.get("max", 0.8))
         except (TypeError, ValueError):
             config_max = policy_max = None
         if config_max is not None and policy_max is not None and abs(config_max - policy_max) > 1e-9:
+            if policy_max < config_max:
+                detail = (
+                    f"decision_policy.json core_equity.max={policy_max:g} 比 config.json "
+                    f"rules.max_equity={config_max:g} 更保守"
+                )
+            else:
+                detail = (
+                    f"config.json rules.max_equity={config_max:g} 与 decision_policy.json "
+                    f"core_equity.max={policy_max:g} 不一致"
+                )
             conflicts.append(
                 {
-                    "severity": "blocker",
+                    "severity": "warning",
                     "code": "equity_cap_mismatch",
                     "message": (
-                        f"config.json rules.max_equity={config_max:g} 与 decision_policy.json "
-                        f"core_equity.max={policy_max:g} 不一致；决策层权益上限可能突破旧配置硬上限"
+                        f"{detail}；仅影响旧分析/回测，新决策不使用旧值，如需统一请改 config"
                     ),
                     "details": {
                         "config_max_equity": config_max,
                         "policy_core_equity_max": policy_max,
+                        "policy_max_omitted_default": "max" not in core_equity,
                     },
                 }
             )
@@ -287,6 +317,8 @@ def detect_config_conflicts(
     core = pol.get("core") if isinstance(pol.get("core"), dict) else {}
     for bucket_id in _POLICY_CORE_BUCKETS:
         bucket = core.get(bucket_id) if isinstance(core.get(bucket_id), dict) else {}
+        if not bool(bucket.get("enabled", True)):
+            continue
         for etf in bucket.get("etfs") or []:
             if not isinstance(etf, dict):
                 continue
@@ -301,18 +333,41 @@ def detect_config_conflicts(
                         sub_code, {"bucket": bucket_id, "kind": "substitute", "via": code}
                     )
 
-    seen_codes: set[str] = set()
+    config_entries: list[tuple[str, str]] = []
     for ins in cfg.get("instruments") or []:
         if not isinstance(ins, dict):
             continue
         code = str(ins.get("code") or "").strip()
-        if not code or code in seen_codes:
+        if not code:
+            continue
+        config_entries.append((code, str(ins.get("bucket") or "")))
+
+    buckets_by_code: dict[str, list[str]] = {}
+    for code, bucket in config_entries:
+        buckets_by_code.setdefault(code, []).append(bucket)
+    for code, buckets in sorted(buckets_by_code.items()):
+        unique_buckets = list(dict.fromkeys(buckets))
+        if len(unique_buckets) > 1:
+            conflicts.append(
+                {
+                    "severity": "blocker",
+                    "code": "config_duplicate_code",
+                    "message": (
+                        f"config.json 中 ETF {code} 重复出现在不同桶："
+                        f"{'、'.join(unique_buckets)}；会导致桶归属不确定"
+                    ),
+                    "details": {"code": code, "config_buckets": unique_buckets},
+                }
+            )
+
+    seen_codes: set[str] = set()
+    for code, config_bucket in config_entries:
+        if code in seen_codes:
             continue
         seen_codes.add(code)
         match = exposure.get(code)
         if not match:
             continue
-        config_bucket = str(ins.get("bucket") or "")
         policy_bucket = match["bucket"]
         if config_bucket == "defensive" and policy_bucket != "defensive":
             conflicts.append(

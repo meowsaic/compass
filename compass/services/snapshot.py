@@ -199,6 +199,9 @@ def export_snapshot(
             "decision_policy_fingerprint": decision_fingerprint,
             "decision_policy_error": decision_policy_error,
             "config_conflicts": config_conflicts,
+            "config_conflicts_blocking": any(
+                item.get("severity") == "blocker" for item in config_conflicts
+            ),
         },
         "industries": {
             "industries": analysis.get("industries", []),
