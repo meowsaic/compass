@@ -17,3 +17,4 @@ def test_markdown_generation(seeded_store, tmp_path, monkeypatch) -> None:
     assert "当前权益目标" in text
     assert "不是实际持仓权重" in text
     assert "本地 Web" in text
+    assert "回测与样本外验证" in text

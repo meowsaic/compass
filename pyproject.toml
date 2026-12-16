@@ -31,7 +31,7 @@ compass = ["storage/schema.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-m 'not full_db'"
+addopts = "-q -m 'not full_db'"
 markers = [
   "integration: 跨层集成测试（合成夹具或本地数据库）",
   "full_db: 依赖正式库/产物数值的验收测试；默认不运行，使用 pytest -m full_db 单独执行",

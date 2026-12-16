@@ -157,20 +157,52 @@ def _seeded_template_db(tmp_path_factory):
         ],
     }
     config_sw = {
-        "801050", "801150", "801120",
-        *[
-            str(m.get("ref", "")).split(":", 1)[1]
-            for b in raw.get("buckets", [])
-            for m in b.get("members", [])
-            if str(m.get("ref", "")).startswith("sw:")
-        ],
+        str(m.get("ref", "")).split(":", 1)[1]
+        for b in raw.get("buckets", [])
+        for m in b.get("members", [])
+        if str(m.get("ref", "")).startswith("sw:") and m.get("active", True)
     }
     cs_codes = sorted(config_cs)
     sw_codes = sorted(config_sw)
 
-    # 申万月度：与配置中全部行业连续无缺月，支撑面板与十年分位。
+    def _frozen_rank_curve(dates: pd.DatetimeIndex, *, low_at_t2: bool) -> np.ndarray:
+        """构造在 2011-03 处于中位、在 2020-03 处于低位/中位的估值序列。
+
+        用于冻结季度权重测试：覆盖估值纪律在中位（mult=1.0）与
+        低位（mult=1.2）两类分支，断言保持原数值不变。
+        """
+        i1 = int(dates.get_loc(pd.Timestamp("2011-03-31")))
+        i2 = int(dates.get_loc(pd.Timestamp("2020-03-31")))
+        head = np.array([
+            16.0, 17.0, 18.0, 17.5, 16.5, 15.5, 14.5, 15.0,
+            15.5, 16.0, 17.0, 17.5, 16.5, 15.5, 16.0,
+        ])
+        values = np.empty(len(dates), dtype=float)
+        values[: i1 + 1] = head[: i1 + 1]
+        for idx in range(i1 + 1, len(dates)):
+            if low_at_t2:
+                if idx == i2:
+                    values[idx] = 10.0
+                elif idx < i2:
+                    values[idx] = 17.5 + 2.0 * np.sin((idx - i1) / 7.0)
+                else:
+                    values[idx] = 15.0 + 2.0 * np.sin((idx - i2) / 9.0)
+            else:
+                values[idx] = 16.0 if idx == i2 else 16.0 + 1.5 * np.sin((idx - i1) / 4.0)
+        return values
+
+    low_curve = _frozen_rank_curve(month_ends, low_at_t2=True)
+    mid_curve = _frozen_rank_curve(month_ends, low_at_t2=False)
+
+    # 申万月度：与配置中启用的行业连续无缺月，支撑面板与十年分位。
     k = np.arange(month_n)
     for i, code in enumerate(sw_codes):
+        pe = 12.0 + (i % 5) * 0.8 + np.cos(k / 10.0 + i) * 0.5
+        pb = 1.2 + (i % 4) * 0.15 + np.sin(k / 9.0 + i) * 0.05
+        if code == "801050":
+            pb = low_curve * 0.11
+        elif code == "801150":
+            pe = mid_curve
         store.market.upsert_series(
             "sw_monthly",
             code,
@@ -178,8 +210,8 @@ def _seeded_template_db(tmp_path_factory):
                 {
                     "date": month_ends,
                     "close": 100.0 + i * 5.0 + k * 0.4 + np.sin(k / 6.0 + i) * 2.0,
-                    "pe": 12.0 + (i % 5) * 0.8 + np.cos(k / 10.0 + i) * 0.5,
-                    "pb": 1.2 + (i % 4) * 0.15 + np.sin(k / 9.0 + i) * 0.05,
+                    "pe": pe,
+                    "pb": pb,
                     "dy": 2.0 + (i % 3) * 0.3 + np.cos(k / 8.0 + i) * 0.1,
                 }
             ),
@@ -209,6 +241,9 @@ def _seeded_template_db(tmp_path_factory):
         dates = bdays_400 if code == "000985" else month_ends
         n = len(dates)
         idx = np.arange(n)
+        pe = 12.0 + (i % 6) * 0.7 + np.cos(idx / 12.0 + i) * 0.3
+        if code in {"000300", "930955"}:
+            pe = low_curve
         store.market.upsert_series(
             "cs_index_long",
             code,
@@ -216,7 +251,7 @@ def _seeded_template_db(tmp_path_factory):
                 {
                     "date": dates,
                     "close": 3000.0 + i * 100.0 + idx * 0.5 + np.sin(idx / 10.0 + i) * 20.0,
-                    "pe": 12.0 + (i % 6) * 0.7 + np.cos(idx / 12.0 + i) * 0.3,
+                    "pe": pe,
                 }
             ),
             ["close", "pe"],
@@ -264,12 +299,20 @@ def _seeded_template_db(tmp_path_factory):
     )
 
     treasury_dates = pd.bdate_range("2010-01-04", last_bday)
-    treasury_idx = np.arange(len(treasury_dates))
+    treasury_origin = treasury_dates[0]
+    treasury_days = np.asarray((treasury_dates - treasury_origin).days, dtype=float)
+    t1_days = float((pd.Timestamp("2011-03-31") - treasury_origin).days)
+    t2_days = float((pd.Timestamp("2020-03-31") - treasury_origin).days)
+    y10 = np.interp(
+        treasury_days,
+        [0.0, t1_days, t2_days, float(treasury_days[-1])],
+        [4.0, 3.75, 2.0, 2.5],
+    )
     treasury_frame = pd.DataFrame(
         {
             "date": treasury_dates,
-            "cn10y": 2.5 + np.sin(treasury_idx / 200.0) * 0.5,
-            "cn2y": 1.8 + np.cos(treasury_idx / 180.0) * 0.3,
+            "cn10y": y10,
+            "cn2y": y10 - 0.6,
         }
     )
     store.market.upsert_series(
@@ -486,12 +529,22 @@ def _seeded_template_db(tmp_path_factory):
     if quotes:
         store.portfolio.save_quotes(quotes)
 
-    # 通过生产管线落 analysis artifact，确保报告/CLI 测试读真实结构。
+    # 通过生产管线落 analysis / backtest artifact，确保报告/CLI 测试读真实结构。
+    from compass.engine.backtest import build_backtest_payload
     from compass.services.update import run_update
 
     sink = io.StringIO()
     with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
         run_update(store, cfg, fetch=False, log=lambda *a, **k: None)
+        backtest_run = build_backtest_payload(store, cfg)
+    store.artifacts.put(
+        "backtest",
+        backtest_run.payload,
+        config_version=cfg.version,
+        data_as_of=backtest_run.payload["data_as_of"],
+        config_hash=backtest_run.payload["config_hash"],
+        engine_version=backtest_run.payload["engine_version"],
+    )
     return path
 
 
@@ -499,8 +552,8 @@ def _seeded_template_db(tmp_path_factory):
 def seeded_store(tmp_path, _seeded_template_db):
     """用合成数据构建的最小完整库，默认集成测试不依赖真实库或其产物。
 
-    覆盖面板/回测、资金面、报告与 CLI 所需数据集；日期按运行当天生成，
-    避免数据新鲜度校验把夹具本身判成过期。
+    覆盖面板与回测、资金面、报告与 CLI 所需数据集，并预置 analysis/backtest
+    artifact；日期按运行当天生成，避免数据新鲜度校验把夹具本身判成过期。
     """
     from compass.storage.db import backup
     from compass.storage.repositories import Store

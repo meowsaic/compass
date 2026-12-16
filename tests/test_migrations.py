@@ -38,14 +38,13 @@ def content_checksum(path, tables=TABLES, columns=None) -> dict[str, str]:
 
 
 @pytest.mark.integration
-@pytest.mark.full_db
-def test_reconstructed_v3_schema_migrates_losslessly_and_idempotently(db_store: Store) -> None:
-    """用真实数据重建 v3 结构后迁移，验证 v3→v5 无损且可重复打开。
+def test_reconstructed_v3_schema_migrates_losslessly_and_idempotently(seeded_store: Store) -> None:
+    """用合成数据重建 v3 结构后迁移，验证 v3→v5 无损且可重复打开。
 
-    原始 v3 备份已随迁移清理，无法作为夹具保留；这里在真实数据副本上精确
-    还原 v3 的表/列（去掉 v4/v5 新增结构），再执行完整迁移并逐表校验和。
+    在合成库副本上精确还原 v3 的表/列（去掉 v4/v5 新增结构），再执行完整迁移
+    并逐表校验和，不依赖真实数据库或旧归档。
     """
-    path = db_store.path
+    path = seeded_store.path
     with db.transaction(path) as conn:
         conn.execute("DROP INDEX IF EXISTS ix_transactions_seq")
         conn.execute("ALTER TABLE transactions DROP COLUMN seq")
