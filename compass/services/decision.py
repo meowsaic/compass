@@ -9,7 +9,22 @@ from typing import Any
 
 import pandas as pd
 
-from compass.domain import ledger, pit
+from compass.decision_inputs import (
+    default_as_of as _default_as_of,
+)
+from compass.decision_inputs import (
+    load_field as _load_field,
+)
+from compass.decision_inputs import (
+    load_index_inputs as _load_index_inputs,
+)
+from compass.decision_inputs import (
+    load_odds_inputs as _load_odds_inputs,
+)
+from compass.decision_inputs import (
+    load_trading_dates as _load_trading_dates,
+)
+from compass.domain import ledger
 from compass.domain.decision import (
     apply_position_controls,
     build_core_rebalance,
@@ -19,7 +34,6 @@ from compass.domain.decision import (
     build_trend_score,
     combine_risk_score,
     decision_policy_fingerprint,
-    detect_config_conflicts,
     evaluate_budget,
     flow_adjusted_drawdown,
     initial_buildup_cap,
@@ -30,147 +44,6 @@ from compass.services import frame_cache
 from compass.storage.repositories import Store
 
 EPS = 1e-9
-
-
-def _load_field(store: Store, dataset: str, ref: str, field: str) -> pd.DataFrame:
-    long = store.market.load_series(dataset, ref=ref, fields=[field], with_release=True)
-    if long is None or long.empty:
-        return pd.DataFrame(columns=["date", "value", "available_date"])
-    return pit.normalize_observations(
-        long[["date", "value", "available_date"]],
-        available_priority=("available_date",),
-        normalize_day=False,
-        drop_nonfinite=False,
-        dedup="none",
-        dedup_key=None,
-        sort_by=(),
-        filter_as_of=False,
-    )
-
-
-# 最小中国 A 股节假日表（覆盖近年春节/国庆等跨月末假期）；库内交易日历优先。
-_CN_MARKET_HOLIDAY_RANGES = pit.CN_MARKET_HOLIDAY_RANGES
-_CN_MARKET_HOLIDAYS = pit.CN_MARKET_HOLIDAYS
-
-
-def _last_trading_day_fallback(month_end: pd.Timestamp) -> pd.Timestamp:
-    return pit.last_trading_day_fallback(month_end, _CN_MARKET_HOLIDAYS)
-
-
-def _month_has_ended(
-    month_end: pd.Timestamp,
-    reference: pd.Timestamp,
-    calendar_dates: list[pd.Timestamp],
-) -> bool:
-    """判断某月是否已走完；稀疏事件数据不要求月末当天有观测。"""
-    return pit.month_completed(
-        month_end,
-        reference,
-        calendar_dates,
-        strategy="last_trading_day",
-        holidays=_CN_MARKET_HOLIDAYS,
-    )
-
-
-def _aggregate_daily_to_monthly(
-    frame: pd.DataFrame,
-    *,
-    as_of: str | datetime | pd.Timestamp | None = None,
-    drop_provisional: bool = True,
-    trading_dates: list[Any] | tuple[Any, ...] | pd.DatetimeIndex | None = None,
-) -> pd.DataFrame:
-    """日频聚合到月频：PIT 截断、保留该月最大可用日、未完成月标记 provisional 并默认排除。"""
-    return pit.aggregate_to_monthly(
-        frame,
-        agg="sum",
-        as_of=as_of,
-        drop_provisional=drop_provisional,
-        trading_dates=trading_dates,
-        month_strategy="last_trading_day",
-        pit_filter="date_and_available",
-        available_priority=("available_date", "release_date"),
-        normalize_day=False,
-        drop_nonfinite=False,
-        require_value_column=True,
-        dedup="none",
-        dedup_key=None,
-        sort_by=(),
-        include_provisional=True,
-        holidays=_CN_MARKET_HOLIDAYS,
-    )
-
-
-def _month_count(frame: pd.DataFrame) -> int:
-    if frame is None or frame.empty:
-        return 0
-    dates = pd.to_datetime(frame["date"], errors="coerce").dropna()
-    return int(dates.dt.to_period("M").nunique())
-
-
-def _load_odds_inputs(
-    store: Store,
-    policy: dict[str, Any],
-    *,
-    as_of: str | datetime | pd.Timestamp | None = None,
-    trading_dates: list[Any] | tuple[Any, ...] | pd.DatetimeIndex | None = None,
-) -> dict[str, pd.DataFrame]:
-    raw: dict[str, pd.DataFrame] = {}
-    calendar = trading_dates
-    for spec in (policy.get("odds") or {}).get("indicators") or []:
-        key = str(spec["key"])
-        frame = _load_field(store, str(spec["dataset"]), str(spec.get("ref", "")), str(spec["field"]))
-        if spec.get("fallback_dataset"):
-            fallback = _load_field(
-                store,
-                str(spec["fallback_dataset"]),
-                str(spec.get("fallback_ref", "")),
-                str(spec.get("fallback_field", spec["field"])),
-            )
-            if not fallback.empty:
-                if calendar is None:
-                    calendar = _load_trading_dates(store)
-                fallback = _aggregate_daily_to_monthly(
-                    fallback, as_of=as_of, trading_dates=calendar
-                )
-                fallback = fallback[["date", "value", "available_date"]]
-                # 主表可能因上游只保留近三年而历史偏短；回退表（逐只成立日明细）
-                # 覆盖更长历史时优先使用，避免赔率分位只建立在少数月份上。
-                if frame.empty or _month_count(fallback) > _month_count(frame):
-                    frame = fallback
-        raw[key] = frame
-    return raw
-
-
-def _load_index_inputs(store: Store, cfg: dict[str, Any]) -> tuple[pd.DataFrame, str]:
-    source = str(cfg.get("source") or "cs_index_long")
-    field = str(cfg.get("field") or "close")
-    primary_ref = str(cfg.get("ref") or "000985")
-    frame = _load_field(store, source, primary_ref, field)
-    if not frame.empty:
-        return frame, primary_ref
-    fallback_ref = cfg.get("fallback_ref")
-    if fallback_ref:
-        fallback = _load_field(store, source, str(fallback_ref), field)
-        if not fallback.empty:
-            return fallback, str(fallback_ref)
-    return frame, primary_ref
-
-
-def _default_as_of(store: Store) -> pd.Timestamp:
-    candidates: list[str] = []
-    for dataset, ref in (
-        ("cs_index_long", "000985"),
-        ("cs_index_long", "000300"),
-        ("cs_index", "000300"),
-        ("treasury_long", ""),
-        ("treasury", ""),
-    ):
-        latest = store.market.latest_date(dataset, ref)
-        if latest:
-            candidates.append(str(latest))
-    if not candidates:
-        raise ValueError("数据库没有可用于决策的核心行情数据（需要指数/国债观测）")
-    return pd.Timestamp(max(candidates)).normalize()
 
 
 def _coerce_nav_input(value: Any) -> Any:
@@ -480,20 +353,6 @@ def _reconstruct_cash(
             "且未提供 --opening-cash：不得用当前现金余额反推历史现金；阻断买入（风险递减卖出仍允许）"
         ),
     }
-
-
-def _load_trading_dates(store: Store) -> list[pd.Timestamp]:
-    dates: set[pd.Timestamp] = set()
-    for dataset in ("cs_index_long", "cs_index", "trade_calendar"):
-        try:
-            values = store.market.available_dates(dataset)
-        except Exception:  # noqa: BLE001
-            continue
-        if not values:
-            continue
-        parsed = pd.DatetimeIndex(pd.to_datetime(values, errors="coerce")).normalize()
-        dates.update(parsed[parsed.notna()])
-    return sorted(dates)
 
 
 def _load_account_context(
@@ -875,13 +734,8 @@ def build_decision_snapshot(
     else:
         ts = pd.Timestamp(as_of).normalize()
 
-    config_conflicts = detect_config_conflicts(
-        config_for_conflicts if config_for_conflicts is not None else config,
-        policy_obj,
-    )
-    config_conflicts_blocking = any(
-        item.get("severity") == "blocker" for item in config_conflicts
-    )
+    config_conflicts: list[dict[str, Any]] = []
+    config_conflicts_blocking = False
     try:
         from compass.config import policy_fingerprint
 
@@ -893,7 +747,7 @@ def build_decision_snapshot(
 
     erp_cfg = policy_obj.get("erp") or {}
     pe_frame = _load_field(
-        store, str(erp_cfg.get("pe_dataset") or "cs_index_long"), str(erp_cfg.get("pe_ref") or "000300"), str(erp_cfg.get("pe_field") or "pe")
+        store, str(erp_cfg.get("pe_dataset") or "cs_index"), str(erp_cfg.get("pe_ref") or "000300"), str(erp_cfg.get("pe_field") or "pe")
     )
     pe_fallback = pd.DataFrame()
     if erp_cfg.get("pe_fallback_dataset"):
@@ -904,7 +758,7 @@ def build_decision_snapshot(
             str(erp_cfg.get("pe_fallback_field") or "static_pe"),
         )
     y10_frame = _load_field(
-        store, str(erp_cfg.get("y10_dataset") or "treasury_long"), str(erp_cfg.get("y10_ref") or ""), str(erp_cfg.get("y10_field") or "cn10y")
+        store, str(erp_cfg.get("y10_dataset") or "treasury"), str(erp_cfg.get("y10_ref") or ""), str(erp_cfg.get("y10_field") or "cn10y")
     )
     erp = build_erp_score(pe_frame, y10_frame, ts, policy_obj, pe_fallback_frame=pe_fallback)
 

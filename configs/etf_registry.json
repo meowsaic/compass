@@ -1,0 +1,1580 @@
+{
+  "version": "1.0.0",
+  "description": "唯一 ETF 登记表：核心层、替代标的、防御工具、建议层/观察标的与资金面专题池。名称/市场/exposure 以本表为准；策略文件只引用代码。",
+  "updated_at": "2026-12-17",
+  "etfs": [
+    {
+      "code": "510300",
+      "market": "sh",
+      "name": "沪深300ETF华泰柏瑞",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000300",
+      "group": "沪深300",
+      "kind": "broad",
+      "preferred": true,
+      "enabled": true,
+      "substitutes": [
+        "510310",
+        "510330",
+        "510360",
+        "159919",
+        "515330"
+      ],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "沪深300",
+      "flow_kind": "broad",
+      "listing_date": "2012-05-28",
+      "fee_rate": 0.0015,
+      "verified_at": null
+    },
+    {
+      "code": "510500",
+      "market": "sh",
+      "name": "中证500ETF南方",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000905",
+      "group": "中证500",
+      "kind": "broad",
+      "preferred": true,
+      "enabled": true,
+      "substitutes": [
+        "510580",
+        "510510",
+        "159922",
+        "512500"
+      ],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "中证500",
+      "flow_kind": "broad",
+      "listing_date": "2013-02-06",
+      "fee_rate": 0.0015,
+      "verified_at": null
+    },
+    {
+      "code": "511360",
+      "market": "sh",
+      "name": "短融ETF海富通",
+      "layer": "core",
+      "sleeve": "defensive",
+      "exposure": "defensive",
+      "group": "防御",
+      "kind": "defensive",
+      "preferred": true,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "defensive"
+      ],
+      "flow_group": "",
+      "flow_kind": "",
+      "verified_at": null
+    },
+    {
+      "code": "511990",
+      "market": "sh",
+      "name": "华宝添益ETF",
+      "layer": "core",
+      "sleeve": "defensive",
+      "exposure": "defensive",
+      "group": "防御",
+      "kind": "defensive",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "defensive"
+      ],
+      "flow_group": "",
+      "flow_kind": "",
+      "verified_at": null
+    },
+    {
+      "code": "512100",
+      "market": "sh",
+      "name": "中证1000ETF南方",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000852",
+      "group": "中证1000",
+      "kind": "broad",
+      "preferred": true,
+      "enabled": true,
+      "substitutes": [
+        "560010",
+        "159845",
+        "159633",
+        "159629"
+      ],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "中证1000",
+      "flow_kind": "broad",
+      "listing_date": "2016-11-04",
+      "fee_rate": 0.0015,
+      "verified_at": null
+    },
+    {
+      "code": "513100",
+      "market": "sh",
+      "name": "纳指ETF国泰",
+      "layer": "core",
+      "sleeve": "overseas_broad",
+      "exposure": "ndx",
+      "group": "纳斯达克100",
+      "kind": "broad",
+      "preferred": true,
+      "enabled": true,
+      "substitutes": [
+        "159941",
+        "513300"
+      ],
+      "tags": [],
+      "flow_group": "",
+      "flow_kind": "",
+      "listing_date": "2013-05-15",
+      "fee_rate": 0.008,
+      "verified_at": null
+    },
+    {
+      "code": "513500",
+      "market": "sh",
+      "name": "标普500ETF博时",
+      "layer": "core",
+      "sleeve": "overseas_broad",
+      "exposure": "spx",
+      "group": "标普500",
+      "kind": "broad",
+      "preferred": true,
+      "enabled": true,
+      "substitutes": [
+        "159612"
+      ],
+      "tags": [],
+      "flow_group": "",
+      "flow_kind": "",
+      "listing_date": "2013-12-05",
+      "fee_rate": 0.006,
+      "verified_at": null
+    },
+    {
+      "code": "518880",
+      "market": "sh",
+      "name": "黄金ETF华安",
+      "layer": "core",
+      "sleeve": "gold_commodity",
+      "exposure": "gold",
+      "group": "黄金",
+      "kind": "commodity",
+      "preferred": true,
+      "enabled": true,
+      "substitutes": [
+        "159934",
+        "518800"
+      ],
+      "tags": [],
+      "flow_group": "",
+      "flow_kind": "",
+      "listing_date": "2013-07-29",
+      "fee_rate": 0.005,
+      "verified_at": null
+    },
+    {
+      "code": "563360",
+      "market": "sh",
+      "name": "A500ETF华泰柏瑞",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000510",
+      "group": "中证A500",
+      "kind": "broad",
+      "preferred": true,
+      "enabled": true,
+      "substitutes": [
+        "512050",
+        "563800",
+        "159352",
+        "159338",
+        "159361",
+        "159351",
+        "563220",
+        "560610",
+        "159353"
+      ],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "中证A500",
+      "flow_kind": "broad",
+      "listing_date": "2024-10-15",
+      "fee_rate": 0.0015,
+      "verified_at": null
+    },
+    {
+      "code": "159338",
+      "market": "sz",
+      "name": "中证A500ETF国泰",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000510",
+      "group": "中证A500",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "563360",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证A500",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "159351",
+      "market": "sz",
+      "name": "A500ETF嘉实",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000510",
+      "group": "中证A500",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "563360",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证A500",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "159352",
+      "market": "sz",
+      "name": "A500ETF南方",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000510",
+      "group": "中证A500",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "563360",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证A500",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "159353",
+      "market": "sz",
+      "name": "中证A500ETF景顺",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000510",
+      "group": "中证A500",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "563360",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证A500",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "159361",
+      "market": "sz",
+      "name": "A500ETF易方达",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000510",
+      "group": "中证A500",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "563360",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证A500",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "159612",
+      "market": "sz",
+      "name": "标普500ETF国泰",
+      "layer": "core",
+      "sleeve": "overseas_broad",
+      "exposure": "spx",
+      "group": "标普500",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "513500",
+      "tags": [
+        "substitute"
+      ],
+      "flow_group": "",
+      "flow_kind": "",
+      "verified_at": null
+    },
+    {
+      "code": "159629",
+      "market": "sz",
+      "name": "中证1000ETF富国",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000852",
+      "group": "中证1000",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "512100",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证1000",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "159633",
+      "market": "sz",
+      "name": "中证1000ETF易方达",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000852",
+      "group": "中证1000",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "512100",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证1000",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "159845",
+      "market": "sz",
+      "name": "中证1000ETF华夏",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000852",
+      "group": "中证1000",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "512100",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证1000",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "159919",
+      "market": "sz",
+      "name": "沪深300ETF嘉实",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000300",
+      "group": "沪深300",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "510300",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "沪深300",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "159922",
+      "market": "sz",
+      "name": "中证500ETF嘉实",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000905",
+      "group": "中证500",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "510500",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证500",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "159934",
+      "market": "sz",
+      "name": "黄金ETF易方达",
+      "layer": "core",
+      "sleeve": "gold_commodity",
+      "exposure": "gold",
+      "group": "黄金",
+      "kind": "commodity",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "518880",
+      "tags": [
+        "substitute"
+      ],
+      "flow_group": "",
+      "flow_kind": "",
+      "verified_at": null
+    },
+    {
+      "code": "159941",
+      "market": "sz",
+      "name": "纳指ETF广发",
+      "layer": "core",
+      "sleeve": "overseas_broad",
+      "exposure": "ndx",
+      "group": "纳斯达克100",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "513100",
+      "tags": [
+        "substitute"
+      ],
+      "flow_group": "",
+      "flow_kind": "",
+      "verified_at": null
+    },
+    {
+      "code": "510310",
+      "market": "sh",
+      "name": "HS300ETF",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000300",
+      "group": "沪深300",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "510300",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "沪深300",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "510330",
+      "market": "sh",
+      "name": "华夏300",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000300",
+      "group": "沪深300",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "510300",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "沪深300",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "510360",
+      "market": "sh",
+      "name": "广发300",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000300",
+      "group": "沪深300",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "510300",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "沪深300",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "510510",
+      "market": "sh",
+      "name": "广发500",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000905",
+      "group": "中证500",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "510500",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证500",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "510580",
+      "market": "sh",
+      "name": "ZZ500ETF",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000905",
+      "group": "中证500",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "510500",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证500",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "512050",
+      "market": "sh",
+      "name": "A500E",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000510",
+      "group": "中证A500",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "563360",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证A500",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "512500",
+      "market": "sh",
+      "name": "中证500",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000905",
+      "group": "中证500",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "510500",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证500",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "513300",
+      "market": "sh",
+      "name": "纳斯达克",
+      "layer": "core",
+      "sleeve": "overseas_broad",
+      "exposure": "ndx",
+      "group": "纳斯达克100",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "513100",
+      "tags": [
+        "substitute"
+      ],
+      "flow_group": "",
+      "flow_kind": "",
+      "verified_at": null
+    },
+    {
+      "code": "515330",
+      "market": "sh",
+      "name": "天弘300",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000300",
+      "group": "沪深300",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "510300",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "沪深300",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "518800",
+      "market": "sh",
+      "name": "黄金基金",
+      "layer": "core",
+      "sleeve": "gold_commodity",
+      "exposure": "gold",
+      "group": "黄金",
+      "kind": "commodity",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "518880",
+      "tags": [
+        "substitute"
+      ],
+      "flow_group": "",
+      "flow_kind": "",
+      "verified_at": null
+    },
+    {
+      "code": "560010",
+      "market": "sh",
+      "name": "1000基金",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000852",
+      "group": "中证1000",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "512100",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证1000",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "560610",
+      "market": "sh",
+      "name": "A500指数",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000510",
+      "group": "中证A500",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "563360",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证A500",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "563220",
+      "market": "sh",
+      "name": "A500富国",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000510",
+      "group": "中证A500",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "563360",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证A500",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "563800",
+      "market": "sh",
+      "name": "A500龙头",
+      "layer": "core",
+      "sleeve": "a_share_broad",
+      "exposure": "cs:000510",
+      "group": "中证A500",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "substitute_for": "563360",
+      "tags": [
+        "substitute",
+        "flows"
+      ],
+      "flow_group": "中证A500",
+      "flow_kind": "broad",
+      "verified_at": null
+    },
+    {
+      "code": "159611",
+      "market": "sz",
+      "name": "电力ETF广发",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "sw:801160",
+      "group": "周期资源",
+      "kind": "industry",
+      "preferred": false,
+      "enabled": false,
+      "substitutes": [],
+      "tags": [
+        "resources"
+      ],
+      "flow_group": "",
+      "flow_kind": ""
+    },
+    {
+      "code": "159870",
+      "market": "sz",
+      "name": "化工ETF鹏华",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "sw:801030",
+      "group": "周期资源",
+      "kind": "industry",
+      "preferred": false,
+      "enabled": false,
+      "substitutes": [],
+      "tags": [
+        "resources"
+      ],
+      "flow_group": "",
+      "flow_kind": ""
+    },
+    {
+      "code": "159998",
+      "market": "sz",
+      "name": "计算机ETF天弘",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "sw:801750",
+      "group": "主题观察",
+      "kind": "theme",
+      "preferred": false,
+      "enabled": false,
+      "substitutes": [],
+      "tags": [
+        "ai_watch"
+      ],
+      "flow_group": "",
+      "flow_kind": ""
+    },
+    {
+      "code": "512010",
+      "market": "sh",
+      "name": "医药ETF易方达",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "sw:801150",
+      "group": "价值",
+      "kind": "style",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "value",
+        "flows"
+      ],
+      "flow_group": "医药",
+      "flow_kind": "sector"
+    },
+    {
+      "code": "512400",
+      "market": "sh",
+      "name": "有色金属ETF南方",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "sw:801050",
+      "group": "周期资源",
+      "kind": "industry",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "resources"
+      ],
+      "flow_group": "",
+      "flow_kind": ""
+    },
+    {
+      "code": "512480",
+      "market": "sh",
+      "name": "半导体ETF国联安",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "cs:H30184",
+      "group": "主题观察",
+      "kind": "theme",
+      "preferred": false,
+      "enabled": false,
+      "substitutes": [],
+      "tags": [
+        "ai_watch",
+        "flows"
+      ],
+      "flow_group": "半导体",
+      "flow_kind": "sector"
+    },
+    {
+      "code": "512800",
+      "market": "sh",
+      "name": "银行ETF华宝",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "sw:801780",
+      "group": "红利低波",
+      "kind": "style",
+      "preferred": false,
+      "enabled": false,
+      "substitutes": [],
+      "tags": [
+        "dividend",
+        "flows"
+      ],
+      "flow_group": "银行",
+      "flow_kind": "sector"
+    },
+    {
+      "code": "512880",
+      "market": "sh",
+      "name": "证券ETF国泰",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "sw:801790",
+      "group": "价值",
+      "kind": "style",
+      "preferred": false,
+      "enabled": false,
+      "substitutes": [],
+      "tags": [
+        "value",
+        "flows"
+      ],
+      "flow_group": "证券",
+      "flow_kind": "sector"
+    },
+    {
+      "code": "512890",
+      "market": "sh",
+      "name": "红利低波ETF华泰柏瑞",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "cs:H30269",
+      "group": "红利低波",
+      "kind": "style",
+      "preferred": false,
+      "enabled": false,
+      "substitutes": [],
+      "tags": [
+        "dividend",
+        "flows"
+      ],
+      "flow_group": "红利",
+      "flow_kind": "sector"
+    },
+    {
+      "code": "515070",
+      "market": "sh",
+      "name": "人工智能ETF华夏",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": null,
+      "group": "主题观察",
+      "kind": "theme",
+      "preferred": false,
+      "enabled": false,
+      "substitutes": [],
+      "tags": [
+        "ai_watch"
+      ],
+      "flow_group": "",
+      "flow_kind": ""
+    },
+    {
+      "code": "515100",
+      "market": "sh",
+      "name": "红利低波100ETF景顺",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "cs:930955",
+      "group": "红利低波",
+      "kind": "style",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "dividend"
+      ],
+      "flow_group": "",
+      "flow_kind": ""
+    },
+    {
+      "code": "515170",
+      "market": "sh",
+      "name": "食品饮料ETF华夏",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "sw:801120",
+      "group": "价值",
+      "kind": "style",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "value"
+      ],
+      "flow_group": "",
+      "flow_kind": ""
+    },
+    {
+      "code": "515210",
+      "market": "sh",
+      "name": "钢铁ETF国泰",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "sw:801040",
+      "group": "周期资源",
+      "kind": "industry",
+      "preferred": false,
+      "enabled": false,
+      "substitutes": [],
+      "tags": [
+        "resources"
+      ],
+      "flow_group": "",
+      "flow_kind": ""
+    },
+    {
+      "code": "515220",
+      "market": "sh",
+      "name": "煤炭ETF国泰",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "sw:801950",
+      "group": "周期资源",
+      "kind": "industry",
+      "preferred": false,
+      "enabled": false,
+      "substitutes": [],
+      "tags": [
+        "resources"
+      ],
+      "flow_group": "",
+      "flow_kind": ""
+    },
+    {
+      "code": "515880",
+      "market": "sh",
+      "name": "通信ETF国泰",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "sw:801770",
+      "group": "主题观察",
+      "kind": "theme",
+      "preferred": false,
+      "enabled": false,
+      "substitutes": [],
+      "tags": [
+        "ai_watch"
+      ],
+      "flow_group": "",
+      "flow_kind": ""
+    },
+    {
+      "code": "561360",
+      "market": "sh",
+      "name": "石油ETF国泰",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "sw:801960",
+      "group": "周期资源",
+      "kind": "industry",
+      "preferred": false,
+      "enabled": false,
+      "substitutes": [],
+      "tags": [
+        "resources"
+      ],
+      "flow_group": "",
+      "flow_kind": ""
+    },
+    {
+      "code": "588000",
+      "market": "sh",
+      "name": "科创50ETF华夏",
+      "layer": "advisory",
+      "sleeve": null,
+      "exposure": "cs:000688",
+      "group": "主题观察",
+      "kind": "theme",
+      "preferred": false,
+      "enabled": false,
+      "substitutes": [],
+      "tags": [
+        "ai_watch",
+        "flows"
+      ],
+      "flow_group": "科创50",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "159531",
+      "market": "sz",
+      "name": "中证2000ETF南方",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "中证2000",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "中证2000",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "159682",
+      "market": "sz",
+      "name": "创业板50ETF景顺",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "创业板",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "创业板",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "159819",
+      "market": "sz",
+      "name": "人工智能ETF易方达",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "人工智能",
+      "kind": "sector",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "人工智能",
+      "flow_kind": "sector"
+    },
+    {
+      "code": "159915",
+      "market": "sz",
+      "name": "创业板ETF易方达",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "创业板",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "创业板",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "159948",
+      "market": "sz",
+      "name": "创业板ETF南方",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "创业板",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "创业板",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "159949",
+      "market": "sz",
+      "name": "创业板50ETF华安",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "创业板",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "创业板",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "159952",
+      "market": "sz",
+      "name": "创业板ETF广发",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "创业板",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "创业板",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "159957",
+      "market": "sz",
+      "name": "创业板ETF华夏",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "创业板",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "创业板",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "159971",
+      "market": "sz",
+      "name": "创业板ETF富国",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "创业板",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "创业板",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "159977",
+      "market": "sz",
+      "name": "创业板ETF天弘",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "创业板",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "创业板",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "159985",
+      "market": "sz",
+      "name": "豆粕ETF华夏",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "商品",
+      "kind": "commodity",
+      "preferred": false,
+      "enabled": false,
+      "substitutes": [],
+      "tags": [
+        "commodity"
+      ],
+      "flow_group": "",
+      "flow_kind": ""
+    },
+    {
+      "code": "159995",
+      "market": "sz",
+      "name": "芯片ETF华夏",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "半导体",
+      "kind": "sector",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "半导体",
+      "flow_kind": "sector"
+    },
+    {
+      "code": "510050",
+      "market": "sh",
+      "name": "上证50ETF华夏",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "上证50",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "上证50",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "510100",
+      "market": "sh",
+      "name": "上证50ETF易方达",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "上证50",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "上证50",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "510810",
+      "market": "sh",
+      "name": "上海国企ETF",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "央国企",
+      "kind": "sector",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "央国企",
+      "flow_kind": "sector"
+    },
+    {
+      "code": "510880",
+      "market": "sh",
+      "name": "红利ETF华泰柏瑞",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "红利",
+      "kind": "sector",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "红利",
+      "flow_kind": "sector"
+    },
+    {
+      "code": "512000",
+      "market": "sh",
+      "name": "券商ETF华宝",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "证券",
+      "kind": "sector",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "证券",
+      "flow_kind": "sector"
+    },
+    {
+      "code": "512170",
+      "market": "sh",
+      "name": "医疗ETF华宝",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "医药",
+      "kind": "sector",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "医药",
+      "flow_kind": "sector"
+    },
+    {
+      "code": "512950",
+      "market": "sh",
+      "name": "央企改革ETF",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "央国企",
+      "kind": "sector",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "央国企",
+      "flow_kind": "sector"
+    },
+    {
+      "code": "515980",
+      "market": "sh",
+      "name": "人工智能ETF",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "人工智能",
+      "kind": "sector",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "人工智能",
+      "flow_kind": "sector"
+    },
+    {
+      "code": "562660",
+      "market": "sh",
+      "name": "中证2000ETF华夏",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "中证2000",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "中证2000",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "563300",
+      "market": "sh",
+      "name": "中证2000ETF",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "中证2000",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "中证2000",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "588020",
+      "market": "sh",
+      "name": "科创成长ETF工银",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "科创成长",
+      "kind": "sector",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "科创成长",
+      "flow_kind": "sector"
+    },
+    {
+      "code": "588050",
+      "market": "sh",
+      "name": "科创50ETF工银",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "科创50",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "科创50",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "588060",
+      "market": "sh",
+      "name": "科创50ETF广发",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "科创50",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "科创50",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "588080",
+      "market": "sh",
+      "name": "科创50ETF易方达",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "科创50",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "科创50",
+      "flow_kind": "broad"
+    },
+    {
+      "code": "588090",
+      "market": "sh",
+      "name": "科创50ETF华泰柏瑞",
+      "layer": "monitor",
+      "sleeve": null,
+      "exposure": null,
+      "group": "科创50",
+      "kind": "broad",
+      "preferred": false,
+      "enabled": true,
+      "substitutes": [],
+      "tags": [
+        "flows"
+      ],
+      "flow_group": "科创50",
+      "flow_kind": "broad"
+    }
+  ]
+}

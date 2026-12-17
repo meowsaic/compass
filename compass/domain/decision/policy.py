@@ -9,7 +9,9 @@ from typing import Any
 
 from compass.paths import ROOT
 
-DEFAULT_POLICY_PATH = ROOT / "decision_policy.json"
+DEFAULT_POLICY_PATH = ROOT / "configs" / "decision.json"
+DEFAULT_REGISTRY_PATH = ROOT / "configs" / "etf_registry.json"
+CORE_BUCKETS = ("a_share_broad", "overseas_broad", "gold_commodity")
 FIXED_SIGNAL_WEIGHTS = {
     "odds": 0.30,
     "erp": 0.20,
@@ -48,21 +50,19 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
         raise PolicyError("core_equity: 需满足 0 <= min <= max <= 0.8")
     if "max_drawdown" in core:
         max_dd = float(core["max_drawdown"])
-        if abs(max_dd - 0.2) > 1e-12:
-            raise PolicyError("core_equity.max_drawdown: 固定为 0.2，不可配置为其他值")
+        if not (0.0 < max_dd <= 0.5 + 1e-12):
+            raise PolicyError("core_equity.max_drawdown: 必须在 (0, 0.5] 内")
     else:
-        max_dd = 0.2
+        max_dd = 0.25
 
     weights = policy.get("signal_weights") or {}
     _validate_weights("signal_weights", weights)
     expected = set(FIXED_SIGNAL_WEIGHTS)
     if set(weights) != expected:
         raise PolicyError(f"signal_weights: 必须且只能包含 {sorted(expected)}")
-    for key, required in FIXED_SIGNAL_WEIGHTS.items():
-        if abs(float(weights[key]) - required) > 1e-9:
-            raise PolicyError(
-                f"signal_weights.{key}: 固定为 {required:.2f}（30/20/25/25），且权重和必须为 1"
-            )
+    for key, value in weights.items():
+        if float(value) < 0:
+            raise PolicyError(f"signal_weights.{key}: 权重不能为负")
     if abs(sum(float(value) for value in weights.values()) - 1.0) > 1e-9:
         raise PolicyError("signal_weights: 权重和必须严格为 1")
 
@@ -94,7 +94,9 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
         if not (0 <= cap <= 1):
             raise PolicyError(f"budget.guardrails[{idx}].cap: 超出 0–1")
         if threshold >= max_dd - 1e-12 and abs(cap) > 1e-12:
-            raise PolicyError("budget.guardrails: 20% 最大回撤硬约束对应的上限必须封顶 0")
+            raise PolicyError(
+                f"budget.guardrails: {max_dd:.0%} 最大回撤硬约束对应的上限必须封顶 0"
+            )
     stress_shock = float(budget.get("stress_shock", 0.25))
     if stress_shock <= 0:
         raise PolicyError("budget.stress_shock: 必须大于 0")
@@ -138,8 +140,53 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
     ):
         raise PolicyError("prices.history_datasets: 必须是非空字符串列表")
 
+    for bucket_id in CORE_BUCKETS:
+        cfg = (policy.get("core") or {}).get(bucket_id)
+        if isinstance(cfg, dict) and "codes" in cfg and "etfs" not in cfg:
+            raise PolicyError(f"core.{bucket_id}.codes: 必须先经 resolve_core_from_registry 解析")
     _validate_core(policy)
     _validate_rebalance(policy)
+    return policy
+
+
+def resolve_core_from_registry(
+    policy: dict[str, Any],
+    registry: dict[str, Any] | list[dict[str, Any]],
+) -> dict[str, Any]:
+    """把 core.*.codes 解析为运行期 etfs 清单（单一 ETF 登记表在此生效）。"""
+    entries = registry.get("etfs") if isinstance(registry, dict) else registry
+    if not isinstance(entries, list):
+        raise PolicyError("etf_registry: 缺少 etfs 列表")
+    by_code = {str(item.get("code")): item for item in entries if isinstance(item, dict)}
+    core = policy.get("core")
+    if not isinstance(core, dict):
+        return policy
+    for bucket_id in CORE_BUCKETS:
+        cfg = core.get(bucket_id)
+        if not isinstance(cfg, dict) or "codes" not in cfg:
+            continue
+        etfs: list[dict[str, Any]] = []
+        for raw_code in cfg.get("codes") or []:
+            code = str(raw_code)
+            entry = by_code.get(code)
+            if entry is None:
+                raise PolicyError(f"core.{bucket_id}: ETF {code} 未在 etf_registry.json 登记")
+            if entry.get("layer") != "core" or entry.get("sleeve") != bucket_id:
+                raise PolicyError(
+                    f"core.{bucket_id}: ETF {code} 在登记表中不是该核心子仓（layer={entry.get('layer')}, sleeve={entry.get('sleeve')}）"
+                )
+            etfs.append(
+                {
+                    "code": code,
+                    "market": str(entry.get("market") or "sh"),
+                    "name": str(entry.get("name") or code),
+                    "ref": str(entry.get("exposure") or code),
+                    "substitutes": [str(sub) for sub in entry.get("substitutes") or []],
+                    "enabled": bool(entry.get("enabled", True)),
+                }
+            )
+        cfg.pop("codes", None)
+        cfg["etfs"] = etfs
     return policy
 
 
@@ -220,14 +267,43 @@ def _validate_rebalance(policy: dict[str, Any]) -> None:
 
 
 def load_decision_policy(source: dict[str, Any] | str | Path | None = None) -> dict[str, Any]:
-    """加载决策参数；source 可为路径、字典或 None（默认仓库根 decision_policy.json）。"""
+    """加载决策参数；source 可为路径、字典或 None（默认 configs/decision.json）。
+
+    当策略文件的核心子仓使用 `codes` 引用 ETF 登记表时，自动从同目录
+    etf_registry.json（不存在时退回默认 configs/etf_registry.json）解析。
+    """
     if isinstance(source, dict):
-        return validate_policy(copy.deepcopy(source))
+        raw = copy.deepcopy(source)
+        core = raw.get("core") if isinstance(raw, dict) else None
+        needs_registry = isinstance(core, dict) and any(
+            isinstance(core.get(bucket), dict) and "codes" in core[bucket] and "etfs" not in core[bucket]
+            for bucket in CORE_BUCKETS
+        )
+        if needs_registry:
+            if not DEFAULT_REGISTRY_PATH.exists():
+                raise PolicyError(f"ETF 登记表不存在：{DEFAULT_REGISTRY_PATH}")
+            with open(DEFAULT_REGISTRY_PATH, encoding="utf-8") as f:
+                raw = resolve_core_from_registry(raw, json.load(f))
+        return validate_policy(raw)
     path = Path(source) if source is not None else DEFAULT_POLICY_PATH
     if not path.exists():
         raise PolicyError(f"决策层参数文件不存在：{path}")
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
+    core = raw.get("core") if isinstance(raw, dict) else None
+    needs_registry = isinstance(core, dict) and any(
+        isinstance(core.get(bucket), dict) and "codes" in core[bucket] and "etfs" not in core[bucket]
+        for bucket in CORE_BUCKETS
+    )
+    if needs_registry:
+        registry_path = path.parent / "etf_registry.json"
+        if not registry_path.exists():
+            registry_path = DEFAULT_REGISTRY_PATH
+        if not registry_path.exists():
+            raise PolicyError(f"ETF 登记表不存在：{registry_path}")
+        with open(registry_path, encoding="utf-8") as f:
+            registry = json.load(f)
+        raw = resolve_core_from_registry(raw, registry)
     return validate_policy(raw)
 
 

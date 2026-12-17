@@ -1,50 +1,55 @@
-"""配置加载、校验与原子保存。"""
+"""统一配置：configs/ 下按域拆分，单一 ETF 登记表，统一校验与指纹。
+
+文件划分：
+- profile.json      个人金额与展示信息（不进入策略指纹）
+- etf_registry.json 唯一 ETF 登记表（核心/替代/防御/建议层/资金面）
+- decision.json     核心层决策参数（信号、预算、护栏、调仓约束）
+- advisory.json     建议层参数（只给研究建议，无权重/无订单/不进回测）
+- research.json     研究/展示参数与核心回测样本切分
+- sources.json      数据源抓取参数与 TLS 例外
+
+运行期 `Config.raw` 是由以上文件派生的只读兼容视图（flows/instruments 等），
+不再作为事实来源。所有写配置的入口都只改对应域文件。
+"""
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import os
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from compass.domain.config_contract import (
-    EXPECTED_BUCKET_IDS,
-    KNOWN_BUCKET_IDS,
-    POLICY_KEYS,
-    TACTICAL_BUCKET_IDS,
-    policy_fingerprint,
-)
-from compass.paths import CONFIG
+from compass.paths import CONFIGS
 
 __all__ = [
     "Config",
     "ConfigError",
-    "EXPECTED_BUCKET_IDS",
-    "KNOWN_BUCKET_IDS",
-    "POLICY_KEYS",
-    "TACTICAL_BUCKET_IDS",
+    "DOMAIN_FILES",
+    "config_fingerprint",
     "load_config",
     "policy_fingerprint",
-    "retention_keep",
-    "save_config",
-    "validate_config",
+    "save_json_atomic",
 ]
 
-_RULE_KEYS = {
-    "score_bands",
-    "defensive_min",
-    "max_equity",
-    "min_equity",
-    "rebalance_threshold",
-    "lump_sum_months",
-    "ai_entry_rules",
-    "sell_rules",
-    "certainty_caps",
-    "certainty_thresholds",
-    "erp_bands",
-    "bucket_valuation_control",
+DOMAIN_FILES = {
+    "profile": "profile.json",
+    "registry": "etf_registry.json",
+    "decision": "decision.json",
+    "advisory": "advisory.json",
+    "research": "research.json",
+    "sources": "sources.json",
 }
+
+_LAYER_ORDER = ("core", "advisory", "monitor")
+_SLEEVE_TO_BUCKET = {
+    "a_share_broad": "broad",
+    "overseas_broad": "overseas",
+    "gold_commodity": "gold",
+    "defensive": "defensive",
+}
+
 
 class ConfigError(ValueError):
     """配置结构或取值不合法。"""
@@ -54,31 +59,121 @@ def _fail(where: str, msg: str) -> None:
     raise ConfigError(f"{where}: {msg}")
 
 
-def _num(where: str, value: Any, lo: float | None = None, hi: float | None = None) -> float:
-    try:
-        v = float(value)
-    except (TypeError, ValueError):
-        _fail(where, f"必须是数字：{value!r}")
-    if lo is not None and v < lo:
-        _fail(where, f"不能小于 {lo}：{v}")
-    if hi is not None and v > hi:
-        _fail(where, f"不能大于 {hi}：{v}")
-    return v
+def _canonical(obj: Any) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
 
 
-def _date(where: str, value: Any) -> datetime:
+def _sha(obj: Any) -> str:
+    return hashlib.sha256(_canonical(obj)).hexdigest()
+
+
+def save_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        raise ConfigError(f"配置文件不存在：{path}")
     try:
-        return datetime.fromisoformat(str(value)[:10])
-    except (TypeError, ValueError):
-        _fail(where, f"日期无法解析：{value!r}")
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"{path.name}: JSON 解析失败：{exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path.name}: 必须是 JSON 对象")
+    return raw
+
+
+def _validate_profile(profile: dict[str, Any]) -> None:
+    for key in ("capital", "monthly"):
+        value = profile.get(key, 0.0)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            _fail(f"profile.{key}", f"必须是非负数字：{value!r}")
+    if not str(profile.get("version") or "").strip():
+        _fail("profile", "缺少 version")
+
+
+def _validate_registry(registry: dict[str, Any]) -> None:
+    if not str(registry.get("version") or "").strip():
+        _fail("etf_registry", "缺少 version")
+    etfs = registry.get("etfs")
+    if not isinstance(etfs, list) or not etfs:
+        _fail("etf_registry.etfs", "必须是非空列表")
+    seen: set[str] = set()
+    core_sleeves = set(_SLEEVE_TO_BUCKET)
+    for idx, item in enumerate(etfs):
+        where = f"etf_registry.etfs[{idx}]"
+        if not isinstance(item, dict):
+            _fail(where, "必须是对象")
+        code = str(item.get("code") or "")
+        if not (code.isdigit() and len(code) == 6):
+            _fail(where, f"非法 ETF 代码：{code!r}")
+        if code in seen:
+            _fail(where, f"ETF 代码重复：{code}")
+        seen.add(code)
+        if item.get("market") not in ("sh", "sz", "bj"):
+            _fail(where, f"{code} market 必须是 sh/sz/bj")
+        if item.get("layer") not in _LAYER_ORDER:
+            _fail(where, f"{code} layer 必须是 {_LAYER_ORDER}")
+        sleeve = item.get("sleeve")
+        if item["layer"] == "core":
+            if sleeve not in core_sleeves:
+                _fail(where, f"{code} 核心层 sleeve 必须是 {sorted(core_sleeves)}")
+        elif sleeve not in (None, ""):
+            _fail(where, f"{code} 非核心层 sleeve 必须为空")
+        if not str(item.get("name") or "").strip():
+            _fail(where, f"{code} 缺少 name")
+        subs = item.get("substitutes") or []
+        if not isinstance(subs, list):
+            _fail(where, "substitutes 必须是列表")
+        for sub in subs:
+            if not (isinstance(sub, str) and sub.isdigit() and len(sub) == 6):
+                _fail(where, f"substitutes 必须是 6 位代码：{sub!r}")
+    by_code = {str(item["code"]): item for item in etfs}
+    for item in etfs:
+        code = str(item["code"])
+        for sub in item.get("substitutes") or []:
+            target = by_code.get(str(sub))
+            if target is None:
+                _fail("etf_registry", f"{code} 的替代标的 {sub} 未登记")
+            if target.get("sleeve") != item.get("sleeve") or target.get("exposure") != item.get("exposure"):
+                _fail("etf_registry", f"{code} 的替代标的 {sub} 必须同 sleeve/exposure")
+
+
+def _validate_research_domains(research: dict[str, Any], sources: dict[str, Any]) -> None:
+    if not str(research.get("version") or "").strip():
+        _fail("research.json", "缺少 version")
+    if not str(sources.get("version") or "").strip():
+        _fail("sources.json", "缺少 version")
+    for name, doc in (("research", research), ("sources", sources)):
+        flows = doc.get("flows")
+        if flows is not None and not isinstance(flows, dict):
+            _fail(f"{name}.flows", "必须是对象")
 
 
 @dataclass
 class Config:
-    """对原始 JSON 的轻量封装：保留 raw 供算法/报告使用，同时提供类型化视图。"""
+    """拆分后配置的统一运行期视图。"""
 
-    raw: dict[str, Any]
     path: Path
+    profile_raw: dict[str, Any]
+    registry_raw: dict[str, Any]
+    decision_raw: dict[str, Any]
+    advisory_raw: dict[str, Any]
+    research: dict[str, Any]
+    sources: dict[str, Any]
+    decision_policy: dict[str, Any]
+    advisory_policy: dict[str, Any]
+    raw: dict[str, Any] = field(default_factory=dict)
+    fingerprints: dict[str, str] = field(default_factory=dict)
+    policy_hash: str = ""
 
     @property
     def meta(self) -> dict[str, Any]:
@@ -97,426 +192,197 @@ class Config:
         return str(self.meta.get("version", "unknown"))
 
     @property
-    def buckets(self) -> list[dict[str, Any]]:
-        return list(self.raw.get("buckets") or [])
-
-    @property
-    def artifact_runs_keep(self) -> int | None:
-        """artifact_runs 自动裁剪条数；缺省为 None，表示保留全部历史。"""
-        return retention_keep(self.raw)
-
-    @property
     def instruments(self) -> list[dict[str, Any]]:
         return list(self.raw.get("instruments") or [])
 
     @property
-    def cs_codes(self) -> list[str]:
-        """配置中启用的中证指数代码，去重排序。"""
-        refs = [str(m.get("ref", "")) for b in self.buckets for m in b.get("members", [])]
-        return sorted({ref.split(":", 1)[1] for ref in refs if ref.startswith("cs:")})
+    def registry(self) -> list[dict[str, Any]]:
+        return list(self.registry_raw.get("etfs") or [])
 
-    def save_profile(self, capital: float, monthly: float) -> None:
+    @property
+    def registry_by_code(self) -> dict[str, dict[str, Any]]:
+        return {str(item["code"]): item for item in self.registry_raw.get("etfs") or []}
+
+    @property
+    def cs_codes(self) -> list[str]:
+        refs = []
+        for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity"):
+            for etf in ((self.decision_policy.get("core") or {}).get(bucket_id) or {}).get("etfs") or []:
+                refs.append(str(etf.get("ref") or ""))
+        codes = {ref.split(":", 1)[1] for ref in refs if ref.startswith("cs:")}
+        codes.add("000985")
+        return sorted(codes)
+
+    @property
+    def artifact_runs_keep(self) -> int | None:
+        return None
+
+    def save_profile(self, capital: float, monthly: float, *, name: str | None = None) -> None:
         if capital < 0 or monthly < 0:
             raise ConfigError("本金与月结余不能为负")
-        self.raw.setdefault("profile", {})
-        self.raw["profile"]["capital"] = float(capital)
-        self.raw["profile"]["monthly"] = float(monthly)
-        save_config(self.raw, self.path)
+        updated = copy.deepcopy(self.profile_raw)
+        updated["capital"] = float(capital)
+        updated["monthly"] = float(monthly)
+        if name is not None:
+            updated["name"] = name
+        save_json_atomic(self.path / DOMAIN_FILES["profile"], updated)
+        self.profile_raw = updated
+        self.raw["profile"] = {k: updated.get(k) for k in ("capital", "monthly", "note")}
+
+    def fingerprints_report(self) -> dict[str, Any]:
+        return {"overall": self.policy_hash, "domains": dict(self.fingerprints)}
 
 
-def load_config(path: Path | None = None) -> Config:
-    p = Path(path or CONFIG)
-    with open(p, encoding="utf-8") as f:
-        raw = json.load(f)
-    validate_config(raw)
-    # 证书豁免名单是进程级抓取策略：每次加载配置都刷新，未配置时恢复为全部校验。
+def _load_domain_dir(config_dir: Path) -> dict[str, dict[str, Any]]:
+    docs: dict[str, dict[str, Any]] = {}
+    for domain, filename in DOMAIN_FILES.items():
+        docs[domain] = _read_json(config_dir / filename)
+    return docs
+
+
+def _build_config(config_dir: Path) -> Config:
+    docs = _load_domain_dir(config_dir)
+    profile = docs["profile"]
+    registry = docs["registry"]
+    decision_raw = docs["decision"]
+    advisory_raw = docs["advisory"]
+    research = docs["research"]
+    sources = docs["sources"]
+
+    _validate_profile(profile)
+    _validate_registry(registry)
+    _validate_research_domains(research, sources)
+
+    from compass.domain.advisory.policy import advisory_policy_fingerprint, validate_advisory_policy
+    from compass.domain.decision.policy import (
+        decision_policy_fingerprint,
+        resolve_core_from_registry,
+        validate_policy,
+    )
+
+    try:
+        decision_policy = validate_policy(resolve_core_from_registry(copy.deepcopy(decision_raw), registry))
+    except ValueError as exc:
+        raise ConfigError(f"decision.json: {exc}") from exc
+    try:
+        advisory_policy = validate_advisory_policy(copy.deepcopy(advisory_raw))
+    except ValueError as exc:
+        raise ConfigError(f"advisory.json: {exc}") from exc
+
+    def fingerprint_etfs() -> list[dict[str, Any]]:
+        keep = ("code", "market", "layer", "sleeve", "exposure", "preferred", "enabled", "substitutes", "tags")
+        return [{k: item.get(k) for k in keep} for item in registry.get("etfs") or []]
+
+    fingerprints = {
+        "registry": _sha(fingerprint_etfs()),
+        "decision": decision_policy_fingerprint(decision_policy),
+        "advisory": advisory_policy_fingerprint(advisory_policy),
+        "research": _sha(research),
+        "sources": _sha(sources),
+    }
+    policy_hash = _sha(fingerprints)
+
+    # ---- 运行期派生视图 ----
+    flow_etfs = [
+        {
+            "code": item["code"],
+            "market": item.get("market") or "sh",
+            "name": item.get("name") or item["code"],
+            "group": str(item.get("flow_group") or item.get("group") or ""),
+            "kind": str(item.get("flow_kind") or item.get("kind") or "broad"),
+        }
+        for item in registry.get("etfs") or []
+        if "flows" in (item.get("tags") or [])
+    ]
+    research_flows = copy.deepcopy(research.get("flows") or {})
+    source_flows = copy.deepcopy(sources.get("flows") or {})
+    flows: dict[str, Any] = dict(research_flows)
+    for key in ("national_team", "fund_position", "fund_industry"):
+        merged = {**(research_flows.get(key) or {}), **(source_flows.get(key) or {})}
+        if key == "national_team":
+            merged["etfs"] = flow_etfs
+            universe = dict(merged.get("universe") or {})
+            exclude = source_flows.get("national_team", {}).get("exclude_names")
+            if exclude is not None:
+                universe["exclude_names"] = exclude
+            merged["universe"] = universe
+        flows[key] = merged
+
+    instruments: list[dict[str, Any]] = []
+    for item in registry.get("etfs") or []:
+        sleeve = item.get("sleeve") or ""
+        bucket = _SLEEVE_TO_BUCKET.get(sleeve) or str(item.get("layer") or "monitor")
+        instruments.append(
+            {
+                "code": item["code"],
+                "name": item.get("name") or item["code"],
+                "market": item.get("market") or "sh",
+                "bucket": bucket,
+                "ref": item.get("exposure") or "",
+                "weight": 1.0,
+                "active": bool(item.get("enabled", True)),
+                "otc": "",
+            }
+        )
+
+    raw: dict[str, Any] = {
+        "meta": {
+            "name": profile.get("name") or "个人投资罗盘",
+            "version": str(profile.get("version") or "7.0.0"),
+            "description": profile.get("note") or "",
+        },
+        "profile": {k: profile.get(k) for k in ("capital", "monthly", "note")},
+        "industry_meta": research.get("industry_meta") or {},
+        "research": research,
+        "flows": flows,
+        "instruments": instruments,
+        "sources": sources,
+        "registry": registry,
+        "config_fingerprint": policy_hash,
+    }
+
+    # TLS 策略属于进程级抓取设置：每次加载配置都刷新。
     from compass.sources.http import configure_tls_policy
 
     configure_tls_policy(raw)
-    return Config(raw=raw, path=p)
+
+    return Config(
+        path=config_dir,
+        profile_raw=profile,
+        registry_raw=registry,
+        decision_raw=decision_raw,
+        advisory_raw=advisory_raw,
+        research=research,
+        sources=sources,
+        decision_policy=decision_policy,
+        advisory_policy=advisory_policy,
+        raw=raw,
+        fingerprints=fingerprints,
+        policy_hash=policy_hash,
+    )
 
 
-def save_config(raw: dict[str, Any], path: Path | None = None) -> None:
-    """原子写：先写临时文件，再 os.replace。"""
-    p = Path(path or CONFIG)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(raw, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, p)
+def load_config(path: Path | None = None) -> Config:
+    """加载 configs 目录（或其下任一文件所在的目录）。"""
+    target = Path(path) if path is not None else CONFIGS
+    if target.is_file():
+        target = target.parent
+    if not target.is_dir():
+        raise ConfigError(f"配置目录不存在：{target}")
+    return _build_config(target)
 
 
-def retention_keep(raw: dict[str, Any]) -> int | None:
-    """artifact_runs 自动裁剪条数；未显式配置时返回 None（保留全部历史）。
-
-    该键不属于策略键，因此不参与 policy_fingerprint。
-    """
-    block = raw.get("retention")
-    if not isinstance(block, dict):
-        return None
-    value = block.get("artifact_runs_per_name")
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        return None
-    return value
+def config_fingerprint(config: Config | dict[str, Any] | None = None) -> str:
+    if isinstance(config, Config):
+        return config.policy_hash
+    if isinstance(config, dict):
+        value = config.get("config_fingerprint")
+        if value:
+            return str(value)
+        return _sha(config)
+    return load_config().policy_hash
 
 
-def _declared_custom_bucket(bucket: dict[str, Any]) -> bool:
-    """自定义桶必须显式声明 role 或 custom: true，否则视为拼写错误。"""
-    if bucket.get("custom") is True:
-        return True
-    role = bucket.get("role")
-    return isinstance(role, str) and bool(role.strip())
-
-
-def validate_config(config: dict[str, Any]) -> None:
-    """配置结构与枚举校验：非法值直接报错，避免静默切换算法。"""
-    if not isinstance(config, dict):
-        _fail("config", "必须是 JSON 对象")
-    meta = config.get("meta") or {}
-    if not str(meta.get("version", "")).strip():
-        _fail("config", "缺少 meta.version")
-    rules = config.get("rules")
-    if not isinstance(rules, dict):
-        _fail("config", "缺少 rules")
-    unknown = sorted(set(rules) - _RULE_KEYS)
-    if unknown:
-        _fail("config", f"rules 含未知配置项：{unknown}")
-    months = rules.get("lump_sum_months")
-    if not isinstance(months, int) or months < 1:
-        _fail("config", "rules.lump_sum_months 必须是大于等于 1 的整数")
-    profile = config.get("profile") or {}
-    _num("profile.capital", profile.get("capital", 0.0), 0.0)
-    _num("profile.monthly", profile.get("monthly", 0.0), 0.0)
-    _num("rules.rebalance_threshold", rules.get("rebalance_threshold", 0.05), 0.0, 1.0)
-    thresholds = rules.get("certainty_thresholds") or {}
-    if thresholds:
-        high_th = _num("rules.certainty_thresholds.high", thresholds.get("high", 65), 0.0, 100.0)
-        medium_th = _num("rules.certainty_thresholds.medium", thresholds.get("medium", 50), 0.0, 100.0)
-        if high_th < medium_th:
-            _fail("config", "certainty_thresholds 必须 high >= medium")
-    score_bands = rules.get("score_bands")
-    if not isinstance(score_bands, list) or len(score_bands) < 2:
-        _fail("config", "rules.score_bands 必须是至少两档的列表")
-    prev_score = None
-    for item in score_bands:
-        if not isinstance(item, (list, tuple)) or len(item) not in (2, 3):
-            _fail("config", f"score_bands 档位格式错误：{item!r}")
-        floor, label = float(item[0]), str(item[1]).strip()
-        if not 0.0 <= floor <= 100.0:
-            _fail("config", f"score_bands 分数超出 0-100：{item!r}")
-        if not label:
-            _fail("config", f"score_bands 标签为空：{item!r}")
-        if len(item) == 3 and not str(item[2]).strip():
-            _fail("config", f"score_bands 操作标签为空：{item!r}")
-        if prev_score is not None and floor >= prev_score:
-            _fail("config", "score_bands 阈值必须严格降序")
-        prev_score = floor
-    bands = rules.get("erp_bands")
-    if not isinstance(bands, list) or len(bands) < 2:
-        _fail("config", "rules.erp_bands 必须是至少两档的列表")
-    prev = None
-    for item in bands:
-        if not isinstance(item, (list, tuple)) or len(item) != 2:
-            _fail("config", f"erp_bands 档位格式错误：{item!r}")
-        th, w = float(item[0]), float(item[1])
-        if not 0.0 <= w <= 1.0:
-            _fail("config", f"erp_bands 权重超出 0-1：{item!r}")
-        if prev is not None and th >= prev:
-            _fail("config", "erp_bands 阈值必须严格降序")
-        prev = th
-    prev_weight = -1.0
-    for _th, w in sorted((float(x[0]), float(x[1])) for x in bands):
-        if w < prev_weight - 1e-12:
-            _fail("config", "erp_bands 权重必须随 ERP 升高而单调不减，否则会出现 ERP 越高权益越低")
-        prev_weight = w
-    bvc = rules.get("bucket_valuation_control") or {}
-    if bvc:
-        specs = {"": bvc}
-        specs.update({str(k): v for k, v in (bvc.get("buckets") or {}).items() if isinstance(v, dict)})
-        for name, spec in specs.items():
-            where = f"rules.bucket_valuation_control{'.' + name if name else ''}"
-            metric = str(spec.get("metric") or ("pb_pct" if name == "resources" else "pe_pct"))
-            if metric not in ("pe_pct", "pb_pct", "score"):
-                _fail(where, f"metric 非法：{metric!r}（可选 pe_pct/pb_pct/score）")
-            if metric == "score":
-                cheap = _num(f"{where}.cheap_score", spec.get("cheap_score", 70), 0.0, 100.0)
-                expensive = _num(f"{where}.expensive_score", spec.get("expensive_score", 30), 0.0, 100.0)
-                if cheap <= expensive:
-                    _fail(where, "cheap_score 必须大于 expensive_score")
-                _num(f"{where}.cheap_mult", spec.get("cheap_mult", 1.2), 0.0, 2.0)
-                _num(f"{where}.expensive_mult", spec.get("expensive_mult", 0.7), 0.0, 2.0)
-            else:
-                high_pct = _num(f"{where}.high_pct", spec.get("high_pct", 85), 0.0, 100.0)
-                low_pct = _num(f"{where}.low_pct", spec.get("low_pct", 15), 0.0, 100.0)
-                if high_pct <= low_pct:
-                    _fail(where, "high_pct 必须大于 low_pct")
-                _num(f"{where}.high_mult", spec.get("high_mult", 0.8), 0.0, 2.0)
-                _num(f"{where}.low_mult", spec.get("low_mult", 1.2), 0.0, 2.0)
-            if spec.get("max_transfer") is not None:
-                _num(f"{where}.max_transfer", spec.get("max_transfer"), 0.0, 0.5)
-    _num("rules.max_equity", rules.get("max_equity", 0.7), 0.0, 1.0)
-    _num("rules.min_equity", rules.get("min_equity", 0.0), 0.0, 1.0)
-    if float(rules.get("min_equity", 0)) > float(rules.get("max_equity", 1)):
-        _fail("config", "min_equity 不能大于 max_equity")
-    _num("rules.defensive_min", rules.get("defensive_min", 0.3), 0.0, 1.0)
-    caps = rules.get("certainty_caps") or {}
-    if caps:
-        high = _num("rules.certainty_caps.high", caps.get("high", 0.15), 0.0, 1.0)
-        medium = _num("rules.certainty_caps.medium", caps.get("medium", 0.08), 0.0, 1.0)
-        low = _num("rules.certainty_caps.low", caps.get("low", 0.04), 0.0, 1.0)
-        if not high >= medium >= low > 0:
-            _fail("config", "certainty_caps 必须 high >= medium >= low > 0")
-
-    buckets = config.get("buckets")
-    if not isinstance(buckets, list) or not buckets:
-        _fail("config", "buckets 不能为空")
-    ids: set[str] = set()
-    refs: set[str] = set()
-    for b in buckets:
-        bid = str(b.get("id", ""))
-        if not bid or bid in ids:
-            _fail("config", f"bucket id 为空或重复：{bid!r}")
-        ids.add(bid)
-        if bid not in KNOWN_BUCKET_IDS and not _declared_custom_bucket(b):
-            _fail(
-                "config",
-                f"bucket {bid!r} 不在已知桶 {sorted(KNOWN_BUCKET_IDS)} 中；"
-                '自定义桶需在桶定义中显式声明 role（如 "role": "行业轮动"）或 "custom": true '
-                "（若为拼写错误，请改成已知桶 id）",
-            )
-        lo, hi = float(b.get("min", 0.0)), float(b.get("max", 1.0))
-        if not 0.0 <= lo <= hi <= 1.0:
-            _fail("config", f"bucket {bid} 的 min/max 非法：{lo}/{hi}")
-        base = float(b.get("base", 0.0))
-        if base < 0:
-            _fail("config", f"bucket {bid} 的 base 不能为负")
-        for m in b.get("members", []):
-            ref = str(m.get("ref", ""))
-            if not ref or ref in refs:
-                _fail("config", f"bucket {bid} 的成员 ref 为空或重复：{ref!r}")
-            refs.add(ref)
-            if float(m.get("weight", 0.0)) < 0:
-                _fail("config", f"成员 {ref} 的 weight 不能为负")
-
-    codes: set[str] = set()
-    for ins in config.get("instruments", []):
-        if ins.get("bucket") not in ids:
-            _fail("config", f"标的 {ins.get('name')} 引用了不存在的 bucket：{ins.get('bucket')!r}")
-        code = str(ins.get("code", "")).strip()
-        if not code:
-            _fail("config", f"标的 {ins.get('name')} 缺少 code")
-        if code in codes:
-            _fail("config", f"标的代码重复：{code}")
-        codes.add(code)
-        if ins.get("market") not in ("sh", "sz", "bj"):
-            _fail("config", f"标的 {code} 的 market 非法：{ins.get('market')!r}")
-        ref = ins.get("ref")
-        if ref is not None and ref not in refs:
-            _fail("config", f"标的 {code} 的 ref 不在任何桶成员中：{ref}")
-
-    # 启用成员必须有对应启用标的（同一 ref 允许多个标的）
-    active_refs = {
-        str(m["ref"])
-        for b in buckets
-        for m in b.get("members", [])
-        if m.get("active", True) and m.get("ref")
-    }
-    instrument_refs = {
-        str(i.get("ref"))
-        for i in config.get("instruments", [])
-        if i.get("active", True) and i.get("ref")
-    }
-    missing = sorted(active_refs - instrument_refs)
-    if missing:
-        _fail("config", f"启用成员缺少启用标的：{missing}")
-    orphan = sorted(instrument_refs - active_refs)
-    if orphan:
-        _fail("config", f"启用标的引用了未启用成员：{orphan}")
-
-    # 战术桶的真实权重来自 members；桶内有启用标的却没有任何启用成员，
-    # 或启用标的的 ref 不在该桶启用成员中时，分析会把目标权重静默算成 0。
-    for b in buckets:
-        bid = str(b.get("id", ""))
-        if bid not in TACTICAL_BUCKET_IDS:
-            continue
-        active_ins = [
-            ins
-            for ins in config.get("instruments", [])
-            if str(ins.get("bucket")) == bid and ins.get("active", True)
-        ]
-        if not active_ins:
-            continue
-        active_members = {
-            str(m.get("ref"))
-            for m in b.get("members", [])
-            if m.get("active", True) and m.get("ref")
-        }
-        if not active_members:
-            _fail(
-                "config",
-                f"bucket {bid} 有启用标的但 members 为空或没有启用成员；"
-                "战术桶目标权重会被静默算成 0，请补齐成员或把标的移出该桶",
-            )
-        lost = sorted(
-            str(ins.get("ref") or ins.get("code"))
-            for ins in active_ins
-            if str(ins.get("ref") or "") not in active_members
-        )
-        if lost:
-            _fail(
-                "config",
-                f"bucket {bid} 的启用标的 {lost} 未包含在该桶启用成员中；"
-                "ref 缺失或未启用会让其目标权重为 0",
-            )
-    tactical_base = sum(float(b.get("base", 0.0)) for b in buckets if b.get("id") in ("broad", "resources", "dividend", "value"))
-    if tactical_base <= 0:
-        _fail("config", "战术桶 base 合计必须大于 0")
-    fixed_base = sum(float(b.get("base", 0.0)) for b in buckets if b.get("id") in ("gold", "commodity"))
-    if float(rules.get("min_equity", 0.0)) + float(rules.get("defensive_min", 0.3)) + fixed_base > 1.0 + 1e-9:
-        _fail("config", "min_equity + defensive_min + 黄金/商品 base 不能超过 1")
-
-    cyclical = (config.get("industry_meta") or {}).get("cyclical")
-    if not isinstance(cyclical, list) or not all(isinstance(x, str) for x in cyclical):
-        _fail("config", "industry_meta.cyclical 必须是字符串代码列表")
-
-    engine = config.get("engine")
-    if not isinstance(engine, dict):
-        _fail("config", "缺少 engine")
-    start = _date("engine.start", engine.get("start", "2011-03-31"))
-    design_end = _date("engine.design_end", engine.get("design_end", "2018-12-31"))
-    valid_start = _date("engine.valid_start", engine.get("valid_start", "2019-01-01"))
-    if not start < design_end < valid_start:
-        _fail("config", "engine 日期必须满足 start < design_end < valid_start")
-    _num("engine.cost_rate", engine.get("cost_rate", 0.001), 0.0, 0.02)
-    for key, value in (engine.get("fees") or {}).items():
-        _num(f"engine.fees.{key}", value, 0.0, 0.05)
-
-    _validate_research(config)
-    _validate_flows(config)
-    _validate_sources(config)
-    _validate_retention(config)
-
-
-def _validate_sources(config: dict[str, Any]) -> None:
-    """数据源选项：目前只有 TLS 证书豁免，缺省表示全部校验证书。"""
-    sources = config.get("sources")
-    if sources is None:
-        return
-    if not isinstance(sources, dict):
-        _fail("sources", "必须是 JSON 对象")
-    unknown = sorted(set(sources) - {"tls"})
-    if unknown:
-        _fail("sources", f"含未知配置项：{unknown}")
-    tls = sources.get("tls")
-    if tls is None:
-        return
-    if not isinstance(tls, dict):
-        _fail("sources.tls", "必须是 JSON 对象")
-    unknown = sorted(set(tls) - {"insecure_hosts"})
-    if unknown:
-        _fail("sources.tls", f"含未知配置项：{unknown}")
-    hosts = tls.get("insecure_hosts")
-    if hosts is None:
-        return
-    if not isinstance(hosts, list):
-        _fail("sources.tls.insecure_hosts", "必须是主机名列表")
-    for host in hosts:
-        if not isinstance(host, str) or not host.strip() or "/" in host or ":" in host:
-            _fail("sources.tls.insecure_hosts", f"只能填主机名（不含协议/端口/路径）：{host!r}")
-
-
-def _validate_retention(config: dict[str, Any]) -> None:
-    """历史产物保留策略：整块可省略（默认不裁剪）；显式值必须是 ≥1 的整数。"""
-    retention = config.get("retention")
-    if retention is None:
-        return
-    if not isinstance(retention, dict):
-        _fail("retention", "必须是 JSON 对象")
-    unknown = sorted(set(retention) - {"artifact_runs_per_name"})
-    if unknown:
-        _fail("retention", f"含未知配置项：{unknown}")
-    if "artifact_runs_per_name" not in retention:
-        return
-    keep = retention["artifact_runs_per_name"]
-    if isinstance(keep, bool) or not isinstance(keep, int) or keep < 1:
-        _fail("retention.artifact_runs_per_name", "必须是大于等于 1 的整数")
-
-
-def _validate_research(config: dict[str, Any]) -> None:
-    research = config.get("research")
-    if research is None:
-        return
-    if not isinstance(research, dict):
-        _fail("research", "必须是 JSON 对象")
-    for key in ("long_window", "stress"):
-        block = research.get(key) or {}
-        if block and block.get("start") is not None:
-            _date(f"research.{key}.start", block["start"])
-
-
-def _validate_probe_codes(where: str, block: dict[str, Any]) -> None:
-    """探测代码用于挑出仍在披露的基金；非法代码会被数据源静默跳过。"""
-    codes = block.get("probe_codes")
-    if codes is None:
-        return
-    if not isinstance(codes, list):
-        _fail(where, "必须是 6 位数字代码列表")
-    for code in codes:
-        if len(str(code)) != 6 or not str(code).isdigit():
-            _fail(where, f"探测代码必须是 6 位数字：{code!r}")
-
-
-def _validate_flows(config: dict[str, Any]) -> None:
-    flows = config.get("flows")
-    if flows is None:
-        return
-    if not isinstance(flows, dict):
-        _fail("flows", "必须是 JSON 对象")
-    margin = flows.get("margin") or {}
-    if margin:
-        _date("flows.margin.start", margin.get("start", "2012-09-27"))
-    nt = flows.get("national_team") or {}
-    if nt:
-        _date("flows.national_team.start", nt.get("start", "2023-01-01"))
-        seen_codes: set[str] = set()
-        for etf in nt.get("etfs") or []:
-            code = str(etf.get("code", ""))
-            if len(code) != 6 or not code.isdigit():
-                _fail("flows.national_team.etfs", f"ETF 代码必须是 6 位数字：{code!r}")
-            if etf.get("market") not in ("sh", "sz"):
-                _fail("flows.national_team.etfs", f"{code} 的 market 必须是 sh/sz")
-            if etf.get("kind") not in ("broad", "sector"):
-                _fail("flows.national_team.etfs", f"{code} 的 kind 必须是 broad/sector")
-            if code in seen_codes:
-                _fail("flows.national_team.etfs", f"ETF 代码重复会重复计数：{code}")
-            seen_codes.add(code)
-    fp = flows.get("fund_position") or {}
-    if fp:
-        types = fp.get("types")
-        if not isinstance(types, list) or not types or not all(isinstance(t, str) and t.strip() for t in types):
-            _fail("flows.fund_position.types", "必须是非空的基金类型字符串列表")
-        workers = int(fp.get("workers", 8))
-        if not 1 <= workers <= 32:
-            _fail("flows.fund_position.workers", "必须在 1-32 之间")
-        rate = float(fp.get("rate_limit", 5.0))
-        if not 0.5 <= rate <= 20:
-            _fail("flows.fund_position.rate_limit", "必须在 0.5-20 之间（东财对突发并发会返回空页）")
-        max_fetch = int(fp.get("max_fetch", 600))
-        if max_fetch < 1:
-            _fail("flows.fund_position.max_fetch", "必须大于 0；单次抓取上限用于规避东财风控")
-        _validate_probe_codes("flows.fund_position.probe_codes", fp)
-    fi = flows.get("fund_industry") or {}
-    if fi:
-        workers = int(fi.get("workers", 8))
-        if not 1 <= workers <= 32:
-            _fail("flows.fund_industry.workers", "必须在 1-32 之间")
-        rate = float(fi.get("rate_limit", 2.5))
-        if not 0.5 <= rate <= 20:
-            _fail("flows.fund_industry.rate_limit", "必须在 0.5-20 之间")
-        if int(fi.get("max_fetch", 600)) < 1:
-            _fail("flows.fund_industry.max_fetch", "必须大于 0")
-        if int(fi.get("top_periods", 2)) < 1:
-            _fail("flows.fund_industry.top_periods", "必须大于 0")
-        _validate_probe_codes("flows.fund_industry.probe_codes", fi)
+def policy_fingerprint(raw: dict[str, Any] | None) -> str:
+    """兼容旧调用：优先取统一配置指纹，自定义字典退回规范化哈希。"""
+    return config_fingerprint(raw)

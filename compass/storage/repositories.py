@@ -1,10 +1,8 @@
-"""SQLite 门面：时序、产物、持仓。"""
+"""SQLite 门面：时序、决策日志、核心回测与持仓。"""
 from __future__ import annotations
 
 import json
 import sqlite3
-import threading
-from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,10 +10,10 @@ from typing import Any
 
 import pandas as pd
 
-from compass import SCHEMA_VERSION, __version__
+from compass import SCHEMA_VERSION
 from compass.domain import ledger
 from compass.domain.serialization import clean_json, now_str
-from compass.domain.types import ArtifactInfo, DatasetInfo, Quote, Transaction
+from compass.domain.types import DatasetInfo, Quote, Transaction
 from compass.paths import DB
 from compass.storage import db
 
@@ -1043,225 +1041,154 @@ class MarketStore:
         return db.integrity_check(self.path)
 
 
-_PAYLOAD_CACHE: OrderedDict[tuple[str, str], tuple[str, dict[str, Any]]] = OrderedDict()
-_PAYLOAD_CACHE_LOCK = threading.Lock()
-_PAYLOAD_CACHE_LIMIT = 128
+class DecisionStore:
+    """不可变决策快照与用户反馈。"""
 
-
-def _load_payload(text: str) -> dict[str, Any]:
-    """JSON 解析入口；缓存命中时不会被调用（测试用它统计解析次数）。"""
-    return json.loads(text)
-
-
-def _cached_payload(path: Path, key: str, text: str) -> dict[str, Any]:
-    """进程内缓存 artifact payload 的解析结果，按原始 JSON 文本失效。
-
-    比 mtime 更可靠：同一秒内的同尺寸改写、WAL checkpoint 都不会造成陈旧命中；
-    artifact 一旦重写，文本必然不同，下一次读取自动重新解析。
-    """
-    cache_key = (str(path.resolve()), key)
-    with _PAYLOAD_CACHE_LOCK:
-        hit = _PAYLOAD_CACHE.get(cache_key)
-        if hit is not None and hit[0] == text:
-            _PAYLOAD_CACHE.move_to_end(cache_key)
-            return hit[1]
-        _PAYLOAD_CACHE.pop(cache_key, None)
-    value = _load_payload(text)
-    with _PAYLOAD_CACHE_LOCK:
-        _PAYLOAD_CACHE[cache_key] = (text, value)
-        _PAYLOAD_CACHE.move_to_end(cache_key)
-        while len(_PAYLOAD_CACHE) > _PAYLOAD_CACHE_LIMIT:
-            _PAYLOAD_CACHE.popitem(last=False)
-    return value
-
-
-class ArtifactStore:
-    def __init__(
-        self,
-        path: Path | str | None = None,
-        *,
-        readonly: bool = False,
-        keep_runs: int | None = None,
-        concurrent_reads: bool = False,
-    ) -> None:
-        if keep_runs is not None and keep_runs < 1:
-            raise ValueError("artifact_runs 保留条数必须 ≥ 1，否则会删掉当前 latest 产物")
+    def __init__(self, path: Path | str | None = None, *, readonly: bool = False, concurrent_reads: bool = False) -> None:
         self.path = Path(path or DB)
         self.readonly = readonly
-        self.keep_runs = None if keep_runs is None else int(keep_runs)
         self.concurrent_reads = concurrent_reads
 
-    def put(
+    def save_run(
         self,
-        name: str,
         payload: dict[str, Any],
         *,
-        config_version: str,
-        data_as_of: str | None,
-        config_hash: str = "",
-        engine_version: str = "",
-    ) -> None:
+        as_of: str,
+        generated_at: str,
+        status: str,
+        policy_version: str,
+        policy_hash: str,
+        decision_policy_fingerprint: str = "",
+        data_fingerprint: str = "",
+    ) -> int:
         text = json.dumps(clean_json(payload), ensure_ascii=False, allow_nan=False)
-        generated_at = str(payload.get("generated_at") or now_str())
-        config_hash = config_hash or str(payload.get("config_hash") or "")
-        engine_version = engine_version or str(payload.get("engine_version") or __version__)
         with db.transaction(self.path) as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
-                INSERT INTO artifacts(name,schema_version,config_version,config_hash,engine_version,
-                                      data_as_of,generated_at,payload)
-                VALUES(?,?,?,?,?,?,?,?)
-                ON CONFLICT(name) DO UPDATE SET
-                  schema_version=excluded.schema_version, config_version=excluded.config_version,
-                  config_hash=excluded.config_hash, engine_version=excluded.engine_version,
-                  data_as_of=excluded.data_as_of, generated_at=excluded.generated_at,
-                  payload=excluded.payload
+                INSERT INTO decision_runs(as_of,generated_at,status,policy_version,policy_hash,
+                                          decision_policy_fingerprint,data_fingerprint,schema_version,payload)
+                VALUES(?,?,?,?,?,?,?,?,?)
                 """,
-                (name, SCHEMA_VERSION, config_version, config_hash, engine_version, data_as_of, generated_at, text),
+                (
+                    str(as_of), str(generated_at), str(status), str(policy_version), str(policy_hash),
+                    str(decision_policy_fingerprint), str(data_fingerprint), SCHEMA_VERSION, text,
+                ),
             )
-            conn.execute(
-                """
-                INSERT INTO artifact_runs(name,schema_version,config_version,config_hash,engine_version,
-                                          data_as_of,generated_at,payload)
-                VALUES(?,?,?,?,?,?,?,?)
-                """,
-                (name, SCHEMA_VERSION, config_version, config_hash, engine_version, data_as_of, generated_at, text),
-            )
-            # 默认不限量：只有显式配置 retention.artifact_runs_per_name 才自动裁剪。
-            if self.keep_runs is not None:
-                self._prune_locked(conn, name, self.keep_runs)
+            return int(cur.lastrowid)
 
-    @staticmethod
-    def _prune_locked(conn: sqlite3.Connection, name: str, keep: int) -> int:
-        """在写入事务内裁剪某产物名的历史；永远保留最近 keep 条（含 latest）。"""
-        cursor = conn.execute(
-            """
-            DELETE FROM artifact_runs
-            WHERE name=? AND id NOT IN (
-              SELECT id FROM artifact_runs WHERE name=? ORDER BY id DESC LIMIT ?
-            )
-            """,
-            (name, name, keep),
-        )
-        return int(cursor.rowcount or 0)
+    def latest(self) -> dict[str, Any] | None:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
+            row = conn.execute(
+                "SELECT id,as_of,generated_at,status,policy_version,policy_hash,decision_policy_fingerprint,payload "
+                "FROM decision_runs ORDER BY as_of DESC, id DESC LIMIT 1"
+            ).fetchone()
+        if not row:
+            return None
+        return {**dict(row), "payload": json.loads(row["payload"])}
 
-    def prune_runs(self, keep: int | None = None, *, dry_run: bool = False) -> dict[str, Any]:
-        """按产物名保留最近 keep 条 artifact_runs；返回每个名字的处理结果。
+    def get_run(self, run_id: int) -> dict[str, Any] | None:
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
+            row = conn.execute(
+                "SELECT id,as_of,generated_at,status,policy_version,policy_hash,decision_policy_fingerprint,payload "
+                "FROM decision_runs WHERE id=?",
+                (int(run_id),),
+            ).fetchone()
+        if not row:
+            return None
+        return {**dict(row), "payload": json.loads(row["payload"])}
 
-        只删除历史行，不改 artifacts 表，因此任何情况下都不会删除当前 latest 产物。
-        keep 与实例配置都缺省时拒绝执行，避免误把全部历史清空。
-        """
-        limit = self.keep_runs if keep is None else keep
-        if limit is None:
-            raise ValueError(
-                "未指定 artifact_runs 保留条数：请传 --keep N，"
-                "或在 config.json 配置 retention.artifact_runs_per_name"
-            )
-        limit = int(limit)
-        if limit < 1:
-            raise ValueError("artifact_runs 保留条数必须 ≥ 1，否则会删掉当前 latest 产物")
-        if dry_run:
-            with read_scope(self.path, readonly=True) as conn:
-                names = [str(r[0]) for r in conn.execute("SELECT DISTINCT name FROM artifact_runs ORDER BY name")]
-                detail = {}
-                for name in names:
-                    total = int(
-                        conn.execute("SELECT COUNT(*) FROM artifact_runs WHERE name=?", (name,)).fetchone()[0]
-                    )
-                    detail[name] = {
-                        "before": total,
-                        "after": min(total, limit),
-                        "deleted": max(0, total - limit),
-                    }
-        else:
-            with db.transaction(self.path) as conn:
-                names = [str(r[0]) for r in conn.execute("SELECT DISTINCT name FROM artifact_runs ORDER BY name")]
-                detail = {}
-                for name in names:
-                    before = int(
-                        conn.execute("SELECT COUNT(*) FROM artifact_runs WHERE name=?", (name,)).fetchone()[0]
-                    )
-                    removed = self._prune_locked(conn, name, limit)
-                    detail[name] = {"before": before, "after": before - removed, "deleted": removed}
-        return {
-            "keep": limit,
-            "dry_run": dry_run,
-            "names": detail,
-            "deleted": sum(item["deleted"] for item in detail.values()),
-        }
-
-    def history(self, name: str, limit: int = 20) -> list[dict[str, Any]]:
+    def history(self, limit: int = 12) -> list[dict[str, Any]]:
         with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
-                """
-                SELECT id,name,schema_version,config_version,config_hash,engine_version,data_as_of,generated_at
-                FROM artifact_runs WHERE name=? ORDER BY id DESC LIMIT ?
-                """,
-                (name, limit),
+                "SELECT id,as_of,generated_at,status,policy_version,policy_hash,payload "
+                "FROM decision_runs ORDER BY id DESC LIMIT ?",
+                (max(1, int(limit)),),
             ).fetchall()
-        return [dict(row) for row in rows]
-
-    def recent_daily_runs(self, name: str, limit: int = 12) -> list[dict[str, Any]]:
-        """每个自然日只取最新一条历史（带 payload），最多 limit 天。
-
-        决策快照只需要“每天最后一份”，在 SQL 里先聚合可避免把 3 倍候选的
-        全量 payload 全部解析一遍。
-        """
-        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
-            rows = conn.execute(
-                """
-                SELECT r.id,r.config_version,r.data_as_of,r.generated_at,r.payload
-                FROM artifact_runs r
-                JOIN (
-                  SELECT MAX(id) AS id FROM artifact_runs
-                  WHERE name=? GROUP BY substr(generated_at,1,10)
-                ) latest ON latest.id=r.id
-                ORDER BY r.generated_at DESC, r.id DESC LIMIT ?
-                """,
-                (name, max(1, int(limit))),
-            ).fetchall()
-        out: list[dict[str, Any]] = []
+        out = []
         for row in rows:
             try:
-                payload = _cached_payload(self.path, f"run:{row['id']}", row["payload"])
+                payload = json.loads(row["payload"])
             except (TypeError, ValueError):
                 payload = {}
             out.append(
                 {
                     "id": row["id"],
-                    "config_version": row["config_version"],
-                    "data_as_of": row["data_as_of"],
+                    "as_of": row["as_of"],
                     "generated_at": row["generated_at"],
-                    "payload": payload,
+                    "status": row["status"],
+                    "policy_version": row["policy_version"],
+                    "policy_hash": row["policy_hash"],
+                    "equity_target": payload.get("equity_target"),
+                    "execution_target": payload.get("execution_target"),
+                    "risk_score": payload.get("risk_score"),
+                    "current_equity": payload.get("current_equity"),
+                    "guardrail": (payload.get("guardrail") or {}).get("status"),
+                    "orders_count": len(payload.get("orders") or []),
                 }
             )
         return out
 
-    def get_run(self, run_id: int) -> dict[str, Any] | None:
-        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
-            row = conn.execute("SELECT payload FROM artifact_runs WHERE id=?", (run_id,)).fetchone()
-        return dict(_cached_payload(self.path, f"run:{run_id}", row["payload"])) if row else None
+    def add_feedback(self, run_id: int, order_id: str, action: str, reason: str = "") -> dict[str, Any]:
+        if action not in ("executed", "partial", "skipped", "deferred"):
+            raise ValueError(f"未知反馈动作：{action}")
+        created_at = now_str()
+        with db.transaction(self.path) as conn:
+            exists = conn.execute("SELECT 1 FROM decision_runs WHERE id=?", (int(run_id),)).fetchone()
+            if not exists:
+                raise ValueError(f"决策快照不存在：{run_id}")
+            cur = conn.execute(
+                "INSERT INTO decision_feedback(run_id,order_id,action,reason,created_at) VALUES(?,?,?,?,?)",
+                (int(run_id), str(order_id), action, str(reason or ""), created_at),
+            )
+            fid = int(cur.lastrowid)
+        return {"id": fid, "run_id": int(run_id), "order_id": order_id, "action": action, "reason": reason, "created_at": created_at}
 
-    def get(self, name: str) -> dict[str, Any] | None:
-        """读取当前产物。返回的顶层键可改，嵌套结构视为只读共享（不要原地修改）。"""
+    def feedback(self, run_id: int | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM decision_feedback"
+        args: list[Any] = []
+        if run_id is not None:
+            sql += " WHERE run_id=?"
+            args.append(int(run_id))
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(max(1, int(limit)))
         with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
-            row = conn.execute("SELECT payload FROM artifacts WHERE name=?", (name,)).fetchone()
-        return dict(_cached_payload(self.path, f"artifact:{name}", row["payload"])) if row else None
+            rows = conn.execute(sql, args).fetchall()
+        return [dict(row) for row in rows]
 
-    def info(self, name: str) -> ArtifactInfo | None:
+
+class BacktestStore:
+    """核心层回测产物（只保留历史，不写旧 artifacts 表）。"""
+
+    def __init__(self, path: Path | str | None = None, *, readonly: bool = False, concurrent_reads: bool = False) -> None:
+        self.path = Path(path or DB)
+        self.readonly = readonly
+        self.concurrent_reads = concurrent_reads
+
+    def save(self, payload: dict[str, Any], *, policy_hash: str, data_as_of: str | None = None) -> int:
+        text = json.dumps(clean_json(payload), ensure_ascii=False, allow_nan=False)
+        with db.transaction(self.path) as conn:
+            cur = conn.execute(
+                "INSERT INTO backtest_runs(generated_at,policy_hash,data_as_of,payload) VALUES(?,?,?,?)",
+                (str(payload.get("generated_at") or now_str()), str(policy_hash), data_as_of, text),
+            )
+            return int(cur.lastrowid)
+
+    def latest(self) -> dict[str, Any] | None:
         with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             row = conn.execute(
-                "SELECT name,schema_version,config_version,data_as_of,generated_at,config_hash,engine_version FROM artifacts WHERE name=?",
-                (name,),
+                "SELECT id,generated_at,policy_hash,data_as_of,payload FROM backtest_runs ORDER BY id DESC LIMIT 1"
             ).fetchone()
-        return ArtifactInfo(**dict(row)) if row else None
+        if not row:
+            return None
+        return {**dict(row), "payload": json.loads(row["payload"])}
 
-    def list(self) -> list[ArtifactInfo]:
+    def history(self, limit: int = 10) -> list[dict[str, Any]]:
         with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
             rows = conn.execute(
-                "SELECT name,schema_version,config_version,data_as_of,generated_at,config_hash,engine_version FROM artifacts ORDER BY name"
+                "SELECT id,generated_at,policy_hash,data_as_of FROM backtest_runs ORDER BY id DESC LIMIT ?",
+                (max(1, int(limit)),),
             ).fetchall()
-        return [ArtifactInfo(**dict(r)) for r in rows]
+        return [dict(row) for row in rows]
 
 
 class PortfolioStore:
@@ -1437,24 +1364,51 @@ class PortfolioStore:
             )
 
 
+def _portfolio_flows(self) -> list[dict[str, Any]]:
+    with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
+        rows = conn.execute("SELECT * FROM portfolio_flows ORDER BY date, id").fetchall()
+    return [dict(row) for row in rows]
+
+
+def _add_portfolio_flow(self, date: str, amount: float, note: str = "") -> dict[str, Any]:
+    created_at = now_str()
+    with db.transaction(self.path) as conn:
+        cur = conn.execute(
+            "INSERT INTO portfolio_flows(date,amount,note,created_at) VALUES(?,?,?,?)",
+            (str(date), float(amount), str(note or ""), created_at),
+        )
+        fid = int(cur.lastrowid)
+    return {"id": fid, "date": str(date), "amount": float(amount), "note": str(note or ""), "created_at": created_at}
+
+
+def _delete_portfolio_flow(self, flow_id: int) -> bool:
+    with db.transaction(self.path) as conn:
+        cur = conn.execute("DELETE FROM portfolio_flows WHERE id=?", (int(flow_id),))
+        return bool(cur.rowcount)
+
+
+PortfolioStore.flows = _portfolio_flows
+PortfolioStore.add_flow = _add_portfolio_flow
+PortfolioStore.delete_flow = _delete_portfolio_flow
+
+
 class Store:
-    """同一 DB 的三个门面。"""
+    """同一 DB 的门面：市场时序、决策日志、核心回测与交易账本。"""
 
     def __init__(
         self,
         path: Path | str | None = None,
         *,
         readonly: bool = False,
-        keep_runs: int | None = None,
+        keep_runs: int | None = None,  # 兼容旧参数：新表不再自动裁剪
         concurrent_reads: bool = False,
     ) -> None:
         self.path = Path(path or DB)
         self.readonly = readonly
         self.concurrent_reads = concurrent_reads
         self.market = MarketStore(self.path, readonly=readonly, concurrent_reads=concurrent_reads)
-        self.artifacts = ArtifactStore(
-            self.path, readonly=readonly, keep_runs=keep_runs, concurrent_reads=concurrent_reads
-        )
+        self.decisions = DecisionStore(self.path, readonly=readonly, concurrent_reads=concurrent_reads)
+        self.backtests = BacktestStore(self.path, readonly=readonly, concurrent_reads=concurrent_reads)
         self.portfolio = PortfolioStore(self.path, readonly=readonly, concurrent_reads=concurrent_reads)
 
     def init(self) -> None:
@@ -1488,9 +1442,23 @@ class Store:
         return export_csv(self, out_dir, dataset)
 
     def export_json(self, out_dir: Path | None = None, name: str | None = None) -> list[Path]:
-        from compass.storage.export import export_json
+        """导出决策/回测最新 payload 为 JSON（保留旧调用名）。"""
+        import json
 
-        return export_json(self, out_dir, name)
+        target = Path(out_dir or DB.parent / "exports")
+        target.mkdir(parents=True, exist_ok=True)
+        written: list[Path] = []
+        latest_decision = self.decisions.latest()
+        if latest_decision is not None and (name is None or name == "decision"):
+            path = target / "decision.json"
+            path.write_text(json.dumps(latest_decision["payload"], ensure_ascii=False, indent=2), encoding="utf-8")
+            written.append(path)
+        latest_backtest = self.backtests.latest()
+        if latest_backtest is not None and (name is None or name == "backtest"):
+            path = target / "backtest.json"
+            path.write_text(json.dumps(latest_backtest["payload"], ensure_ascii=False, indent=2), encoding="utf-8")
+            written.append(path)
+        return written
 
     def close(self) -> None:
         return None

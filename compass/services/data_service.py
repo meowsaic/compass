@@ -1,4 +1,4 @@
-"""数据维护与产物读取服务：Web/CLI 通过这里访问存储层公共能力。"""
+"""数据维护与决策/回测日志读取服务：Web/CLI 通过这里访问存储层公共能力。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,7 +12,7 @@ def data_stamp(path: Path | str | None = None) -> tuple[int, int, int, int]:
     return repository.data_stamp(path)
 
 
-def database_version(path: Path | str) -> int:
+def database_version(path: Path | str | None = None) -> int:
     return repository.database_version(path)
 
 
@@ -47,52 +47,34 @@ def open_store(
 ) -> Store:
     """按 CLI/Web 约定打开 Store：写命令可初始化，只读命令绝不建库或写库头。"""
     if initialize:
-        store = Store(path, keep_runs=keep_runs) if keep_runs is not None else Store(path)
+        store = Store(path)
         store.init()
         return store
     return Store(path, readonly=readonly, concurrent_reads=concurrent_reads)
 
 
 class DataService:
-    """产物、抓取日志与维护动作的统一入口，避免适配层直接碰存储细节。"""
+    """抓取日志、维护动作与决策/回测日志的统一入口。"""
 
     def __init__(self, store: Store) -> None:
         self.store = store
 
-    # 产物
-    def artifact_info(self, name: str):
-        return self.store.artifacts.info(name)
+    # 决策日志
+    def decision_latest(self) -> dict[str, Any] | None:
+        return self.store.decisions.latest()
 
-    def artifact_payload(self, name: str) -> dict[str, Any] | None:
-        return self.store.artifacts.get(name)
+    def decision_run(self, run_id: int) -> dict[str, Any] | None:
+        return self.store.decisions.get_run(run_id)
 
-    def artifact_history(self, name: str, limit: int = 20) -> list[dict[str, Any]]:
-        return self.store.artifacts.history(name, limit)
+    def decision_history(self, limit: int = 12) -> list[dict[str, Any]]:
+        return self.store.decisions.history(limit)
 
-    def artifact_list(self):
-        return self.store.artifacts.list()
+    # 回测日志
+    def backtest_latest(self) -> dict[str, Any] | None:
+        return self.store.backtests.latest()
 
-    def artifact_put(
-        self,
-        name: str,
-        payload: dict[str, Any],
-        *,
-        config_version: str,
-        data_as_of: str | None,
-        config_hash: str = "",
-        engine_version: str = "",
-    ) -> None:
-        self.store.artifacts.put(
-            name,
-            payload,
-            config_version=config_version,
-            data_as_of=data_as_of,
-            config_hash=config_hash,
-            engine_version=engine_version,
-        )
-
-    def prune_runs(self, keep: int | None = None, *, dry_run: bool = False) -> dict[str, Any]:
-        return self.store.artifacts.prune_runs(keep, dry_run=dry_run)
+    def backtest_history(self, limit: int = 10) -> list[dict[str, Any]]:
+        return self.store.backtests.history(limit)
 
     # 抓取日志与数据集
     def fetch_log(self, limit: int = 200) -> list[dict[str, Any]]:
@@ -128,6 +110,3 @@ class DataService:
 
     def export_csv(self, out_dir: Path | None = None, dataset: str | None = None) -> list[Path]:
         return self.store.export_csv(out_dir, dataset)
-
-    def export_json(self, out_dir: Path | None = None, name: str | None = None) -> list[Path]:
-        return self.store.export_json(out_dir, name)

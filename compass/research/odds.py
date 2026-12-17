@@ -26,8 +26,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from compass.engine.panels import Panels
 from compass.paths import ROOT
+from compass.research.panels import Panels
 from compass.storage.repositories import Store
 
 OUT_DIR = ROOT / "文档" / "研究"
@@ -497,7 +497,7 @@ def _monthly_index(panels: Panels) -> pd.DatetimeIndex:
 
 def _daily_index(store: Store, panels: Panels) -> pd.DatetimeIndex:
     """日频日历：中证全指（000985）的交易日；缺失时回退面板月历。"""
-    equity = store.market.load_frame("cs_index_long", ref="000985")
+    equity = store.market.load_frame("cs_index", ref="000985")
     if equity is not None and not equity.empty:
         return pd.DatetimeIndex(pd.to_datetime(equity.index)).sort_values().unique()
     return _monthly_index(panels)
@@ -787,10 +787,10 @@ def _load_high_freq_inputs(
         inputs.reasons["guarantee_ratio"] = "margin 数据集为空"
 
     # 全A 指数（中证全指 000985）
-    equity = store.market.load_frame("cs_index_long", ref="000985")
+    equity = store.market.load_frame("cs_index", ref="000985")
     if equity.empty:
         for key in ("equity_ret_all_a", "index_drawdown"):
-            inputs.reasons[key] = "cs_index_long/000985 为空"
+            inputs.reasons[key] = "cs_index/000985 为空"
     else:
         close = _frame_series(equity, "close")
         if len(close) > 0:
@@ -1002,7 +1002,7 @@ def _load_monthly_inputs(
     """月频输入（原文口径）：按月聚合、按发布日/保守滞后 asof 到月末。
 
     数据来源与口径（对应 SPEC.repo_source）：
-    - `cs_index_long/000985`：中证全指日线（close/amount/pe）→ 回撤、波动、可选整体法 PE；
+    - `cs_index/000985`：中证全指日线（close/amount/pe）→ 回撤、波动、可选整体法 PE；
     - `lg_valuation`：乐咕全A PB 中位数、破净率、股息率、PE 中位数；
     - `macro_cn`：季度名义 GDP（release_date 时点对齐）；
     - `market_monthly`：沪深月报总市值/成交额（release_date 时点对齐）；
@@ -1048,10 +1048,10 @@ def _load_monthly_inputs(
         inputs.pit["guarantee_ratio"] = "交易所 T+1，按 1 天保守滞后"
 
     # 全A 指数（中证全指 000985）：回撤、月收益、成交额、整体法 PE
-    equity = store.market.load_frame("cs_index_long", ref="000985")
+    equity = store.market.load_frame("cs_index", ref="000985")
     if equity.empty:
         for key in ("equity_ret_all_a", "index_drawdown", "amount_all_a", "pe_all_a_index"):
-            inputs.reasons[key] = "cs_index_long/000985 为空：先刷新中证全指长历史"
+            inputs.reasons[key] = "cs_index/000985 为空：先刷新中证全指长历史"
     else:
         equity = equity.reset_index()
         equity["date"] = pd.to_datetime(equity["date"])
@@ -1651,7 +1651,7 @@ def _zone_stats(zone: pd.Series, ret: pd.Series, horizon: int) -> dict[str, Any]
 
 def _index_price(store: Store) -> pd.Series | None:
     """中证全指（000985）日收盘价；没有则返回 None（测试/旧库回退面板收益）。"""
-    frame = store.market.load_frame("cs_index_long", ref="000985")
+    frame = store.market.load_frame("cs_index", ref="000985")
     if frame is None or frame.empty or "close" not in frame.columns:
         return None
     s = _frame_series(frame, "close")

@@ -1,4 +1,4 @@
-"""持仓用例：数据库账本 + 交易校验 + 视图。"""
+"""持仓用例：数据库账本 + 交易校验 + 外部资金流记录。"""
 from __future__ import annotations
 
 from typing import Any
@@ -26,9 +26,6 @@ class PortfolioService:
             d["change"] = (q.price - q.pre_close) if q.price is not None and q.pre_close is not None else None
             out[key] = d
         return out
-
-    def view(self, analysis: dict | None) -> dict[str, Any]:
-        return ledger.build_view(analysis, self.config.raw, self.load(), self.quotes())
 
     def transactions(self) -> list[Transaction]:
         return self.store.portfolio.transactions()
@@ -61,6 +58,15 @@ class PortfolioService:
 
     def set_cash(self, amount: float) -> float:
         return self.store.portfolio.set_cash(amount)
+
+    def flows(self) -> list[dict[str, Any]]:
+        return self.store.portfolio.flows()
+
+    def add_flow(self, date: str, amount: float, note: str = "") -> dict[str, Any]:
+        return self.store.portfolio.add_flow(date, amount, note)
+
+    def delete_flow(self, flow_id: int) -> bool:
+        return self.store.portfolio.delete_flow(flow_id)
 
     def refresh_quotes(self) -> int:
         from compass.sources.quotes import refresh_portfolio_quotes

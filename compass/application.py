@@ -26,12 +26,7 @@ class AppContext:
     ) -> AppContext:
         """打开共享上下文；读路径只读，写路径仍由 db.transaction 打开短生命周期写连接。"""
         config = load_config(Path(config_path) if config_path else None)
-        store = Store(
-            db_path or DB,
-            readonly=True,
-            concurrent_reads=True,
-            keep_runs=config.artifact_runs_keep,
-        )
+        store = Store(db_path or DB, readonly=True, concurrent_reads=True)
         if initialize:
             store.init()
         return cls(store, config)

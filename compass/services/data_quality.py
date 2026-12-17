@@ -646,7 +646,7 @@ def _assess_decision_inputs(
     erp_min_months = int(erp_cfg.get("min_months", 36))
     pe_max_age = int(erp_cfg.get("pe_max_age_days", 60))
     y10_max_age = int(erp_cfg.get("y10_max_age_days", 15))
-    pe_dataset = str(erp_cfg.get("pe_dataset") or "cs_index_long")
+    pe_dataset = str(erp_cfg.get("pe_dataset") or "cs_index")
     pe_ref = str(erp_cfg.get("pe_ref") or "000300")
     pe_field = str(erp_cfg.get("pe_field") or "pe")
     pe_frame = frame_for(pe_dataset, pe_ref, pe_field)
@@ -700,7 +700,7 @@ def _assess_decision_inputs(
             f"ERP 的 PE 历史不足：仅 {pe_metrics['months']} 个月（至少 {erp_min_months} 个月）",
         )
 
-    y10_dataset = str(erp_cfg.get("y10_dataset") or "treasury_long")
+    y10_dataset = str(erp_cfg.get("y10_dataset") or "treasury")
     y10_ref = str(erp_cfg.get("y10_ref") or "")
     y10_field = str(erp_cfg.get("y10_field") or "cn10y")
     y10_metrics = _input_metrics(frame_for(y10_dataset, y10_ref, y10_field), current)
@@ -724,7 +724,7 @@ def _assess_decision_inputs(
 
     # 3) 趋势 / 4) 风险状态：同一核心指数收盘价来源
     def index_metrics(cfg: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
-        source = str(cfg.get("source") or "cs_index_long")
+        source = str(cfg.get("source") or "cs_index")
         field = str(cfg.get("field") or "close")
         primary_ref = str(cfg.get("ref") or "000985")
         frame = frame_for(source, primary_ref, field)
@@ -792,7 +792,7 @@ def _assess_decision_inputs(
             f"风险状态波动率历史不足：{risk_metrics['rows']} 个交易日（至少 {vol_min} 个），当前仅回撤分可用",
         )
 
-    # 5) gold：决策门禁只看 decision policy 的 gold_commodity（config 黄金桶由 analysis 门禁负责）
+    # 5) gold：决策门禁只看 decision policy 的 gold_commodity 目标权重
     from compass.domain.decision.allocation import (
         gold_commodity_target_weight as policy_gold_weight,
     )
@@ -803,14 +803,12 @@ def _assess_decision_inputs(
         if gold_weight > 0:
             record(
                 "error", "gold_missing", "gold", "gold", "", "close", None,
-                "gold 缺失，禁止回测/建议：决策 policy gold_commodity 目标权重 > 0"
-                "（不允许用其他品种冒充上金所；commodity 豆粕为独立桶）",
+                "gold 缺失，禁止回测/建议：决策 policy gold_commodity 目标权重 > 0（不允许用其他品种冒充上金所）",
             )
         else:
             record(
                 "warning", "gold_missing_weight_zero", "gold", "gold", "", "close", None,
-                "gold 缺失，但决策 policy gold_commodity 目标权重为 0：不阻断决策"
-                "（commodity 豆粕为独立桶；config 黄金桶由 analysis 门禁单独检查）",
+                "gold 缺失，但决策 policy gold_commodity 目标权重为 0：不阻断决策",
             )
     elif gold_metrics["age_days"] is not None and gold_metrics["age_days"] > 45:
         severity = "error" if gold_weight > 0 else "warning"
@@ -907,15 +905,22 @@ def assess_data_quality(
     cfg = config.raw if isinstance(config, Config) else (config or {})
     policy_obj = _decision_policy(policy)
     core_refs = {
-        str(m.get("ref", "")).split(":", 1)[1]
-        for b in cfg.get("buckets", []) for m in b.get("members", [])
-        if m.get("active", True) and str(m.get("ref", "")).startswith("cs:")
+        str(etf.get("ref", "")).split(":", 1)[1]
+        for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity")
+        for etf in ((policy_obj.get("core") or {}).get(bucket_id) or {}).get("etfs") or []
+        if str(etf.get("ref", "")).startswith("cs:")
     }
-    active_sw = {
-        str(m.get("ref", "")).split(":", 1)[1]
-        for b in cfg.get("buckets", []) for m in b.get("members", [])
-        if m.get("active", True) and str(m.get("ref", "")).startswith("sw:")
-    }
+    try:
+        from compass.domain.advisory.policy import load_advisory_policy
+
+        advisory_policy = load_advisory_policy()
+        active_sw = {
+            str((exposure.get("benchmark") or {}).get("ref", ""))
+            for exposure in advisory_policy.get("exposures") or []
+            if (exposure.get("benchmark") or {}).get("type") == "sw"
+        }
+    except Exception:  # noqa: BLE001
+        active_sw = set()
     nt_codes = {
         str(etf.get("code", ""))
         for etf in ((cfg.get("flows") or {}).get("national_team") or {}).get("etfs") or []
@@ -1058,7 +1063,7 @@ def assess_data_quality(
         pe_coverage: list[dict[str, Any]] | None = None
         if info.key == "sw_monthly" and info.rows:
             issues.extend(_sw_monthly_audit(store))
-        if info.key in ("cs_index", "cs_index_long") and info.rows:
+        if info.key == "cs_index" and info.rows:
             pe_long = store.market.load_series(info.key, fields=["pe"])
             pe_coverage = _cs_pe_coverage(store, info.key, pe_long=pe_long)
             issues.extend(
@@ -1090,7 +1095,7 @@ def assess_data_quality(
             "issues": issues,
             "last_fetch": log,
         }
-        if info.key in ("cs_index", "cs_index_long"):
+        if info.key == "cs_index":
             item_payload["pe_coverage"] = (
                 pe_coverage if pe_coverage is not None else _cs_pe_coverage(store, info.key)
             )
@@ -1185,35 +1190,6 @@ def assess_data_quality(
     category_rank = {name: idx for idx, name in enumerate(CATEGORY_ORDER)}
     items.sort(key=lambda d: (category_rank.get(str(d.get("category") or "其他"), len(CATEGORY_ORDER)), str(d.get("key"))))
 
-    # config 黄金桶只服务旧 analysis/回测门禁：base > 0 且 gold 缺失必须阻断 analysis。
-    from compass.engine.panels import config_gold_target_weight
-
-    config_gold_weight = config_gold_target_weight(cfg)
-    if config_gold_weight > 0:
-        gold_item = next((it for it in items if it.get("key") == "gold"), None)
-        gold_present = bool(
-            gold_item is not None
-            and gold_item.get("in_database")
-            and int(gold_item.get("rows") or 0) > 0
-        )
-        if not gold_present:
-            config_issue = {
-                "dataset": "gold",
-                "code": "gold_missing_config",
-                "severity": "error",
-                "ref": "",
-                "last_date": None,
-                "message": (
-                    f"config 黄金桶目标权重为 {config_gold_weight:g} > 0，但 gold 数据缺失"
-                    "（旧 analysis/回测门禁禁止运行；commodity 豆粕为独立桶）"
-                ),
-            }
-            issue_rows.append(config_issue)
-            if gold_item is not None:
-                item_issue = {k: v for k, v in config_issue.items() if k != "dataset"}
-                gold_item.setdefault("issues", []).append(item_issue)
-                gold_item["status"] = "error"
-
     dataset_issues = [
         {**issue, "consumer": issue.get("consumer", "dataset")} for issue in issue_rows
     ]
@@ -1282,9 +1258,9 @@ def assess_data_quality(
         "warnings": warnings,
         "decision_issues": decision_issues,
         "readiness_note": {
-            "analysis_ready": "旧 analysis 门禁（非 decision 数据集无 error），run_update 用它阻断分析",
-            "decision_ready": "新决策输入门禁（赔率/ERP/趋势/风险状态/价格净值/gold），不阻断 analysis 重算",
-            "status": "status 保持旧 analysis 语义；decision 门禁请读 decision_status/decision_ready",
+            "analysis_ready": "数据集门禁（critical 数据集无 error），保留用于兼容展示",
+            "decision_ready": "决策输入门禁（赔率/ERP/趋势/风险状态/价格净值/gold）",
+            "status": "decision 门禁请读 decision_status/decision_ready",
             "consumer": "issue.consumer=dataset/decision 用于区分两套门禁；顶层 issues 已按底层问题去重",
         },
         "status": analysis_status,

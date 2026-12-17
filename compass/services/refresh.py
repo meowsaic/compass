@@ -12,11 +12,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from compass.config import Config
-from compass.domain.universes import cs_codes_from_config
 from compass.logging import log as default_log
 from compass.sources import (
     bond_index,
-    csindex,
     etf_universe,
     fund_industry,
     fund_issuance,
@@ -36,7 +34,7 @@ from compass.sources.legulegu import load_lg_pe, refresh_all_a_valuation
 from compass.sources.quotes import refresh_etf_quotes, refresh_portfolio_quotes
 from compass.storage.repositories import Store
 
-LONG_ASSETS = ("gold", "spx", "ndx", "soybean")
+LONG_ASSETS = tuple(long_history.LONG_ASSETS)
 
 # dataset 名与刷新步骤名不一致的别名（fetch_log 里记录的是落库数据集）。
 DATASET_STEP_ALIASES = {
@@ -164,21 +162,11 @@ def core_steps(
     """决策数据 + 资金面数据的日常刷新清单（不含行业基准权重）。"""
     steps: list[RefreshStep] = [
         RefreshStep("sw_monthly", lambda: sw.refresh_monthly(store, force=force)),
-        RefreshStep("sw_weekly", lambda: sw.refresh_weekly(store)),
         RefreshStep("sw_daily", lambda: sw.refresh_daily(store)),
     ]
-    # 长历史放前面：cs_index 会在其已覆盖近期数据时直接切片复用，
-    # 避免同一批中证指数在一轮里重复请求官网接口触发 403 限流。
-    # 代码列表从配置派生，避免新增中证标的被漏抓。
-    for code in cs_codes_from_config(config.raw):
-        steps.append(RefreshStep(f"cs_index_long/{code}", lambda c=code: long_history.refresh_cs_long(store, c)))
-    # 综合赔率的权益主口径是全A（中证全指 000985），与配置里的持仓指数分开抓，
-    # 避免新增标的改变面板/回测口径。
-    for code in long_history.ODDS_INDEXES:
-        steps.append(RefreshStep(f"cs_index_long/{code}", lambda c=code: long_history.refresh_cs_long(store, c)))
-    for code in config.cs_codes:
-        steps.append(RefreshStep(f"cs_index/{code}", lambda c=code: csindex.refresh_history(store, c)))
-        steps.append(RefreshStep(f"cs_dividend/{code}", lambda c=code: csindex.refresh_dividend(store, c)))
+    # 中证长历史统一写入 cs_index；代码列表来自核心配置 + 赔率研究主口径。
+    for code in sorted(set(config.cs_codes) | set(long_history.ODDS_INDEXES)):
+        steps.append(RefreshStep(f"cs_index/{code}", lambda c=code: long_history.refresh_cs_long(store, c)))
     steps.append(RefreshStep("treasury", lambda: treasury.refresh(store)))
     # 刷新失败时即使有缓存也要记失败，否则“用了旧缓存”会被当成抓取成功。
     steps.append(
@@ -203,9 +191,6 @@ def core_steps(
     )
     for asset in LONG_ASSETS:
         steps.append(RefreshStep(asset, lambda d=asset: long_history.refresh_asset(store, d)))
-    steps.append(
-        RefreshStep("etf_real", lambda: long_history.refresh_etf_real(store), label="ETF真实")
-    )
     steps.append(RefreshStep("etf_quotes", lambda: refresh_etf_quotes(store, config)))
     steps.append(RefreshStep("portfolio_quotes", lambda: refresh_portfolio_quotes(store)))
     steps.extend(flows_steps(store, config, force=force, include_sw_benchmark=False))
@@ -356,16 +341,8 @@ def _dynamic_ref_steps(store: Store) -> dict[str, RefreshStep]:
     """fetch_log 里出现的单标的失败（中证代码不在当前配置里时）动态构造步骤。"""
     return {
         "cs_index": lambda code: RefreshStep(
-            f"cs_index/{code}", lambda c=code: csindex.refresh_history(store, c),
+            f"cs_index/{code}", lambda c=code: long_history.refresh_cs_long(store, c),
             dataset="cs_index", ref=code,
-        ),
-        "cs_dividend": lambda code: RefreshStep(
-            f"cs_dividend/{code}", lambda c=code: csindex.refresh_dividend(store, c),
-            dataset="cs_dividend", ref=code,
-        ),
-        "cs_index_long": lambda code: RefreshStep(
-            f"cs_index_long/{code}", lambda c=code: long_history.refresh_cs_long(store, c),
-            dataset="cs_index_long", ref=code,
         ),
     }
 

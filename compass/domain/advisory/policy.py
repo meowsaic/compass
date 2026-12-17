@@ -10,7 +10,7 @@ from typing import Any
 from compass.paths import ROOT
 
 ADVISORY_SCHEMA = "advisory_snapshot.v1"
-DEFAULT_ADVISORY_POLICY_PATH = ROOT / "advisory_policy.json"
+DEFAULT_ADVISORY_POLICY_PATH = ROOT / "configs" / "advisory.json"
 REQUIRED_WEIGHTS = {
     "valuation": 0.35,
     "trend": 0.25,
@@ -62,10 +62,8 @@ def _validate_weights(policy: dict[str, Any]) -> None:
         raise AdvisoryPolicyError(
             f"weights: 必须且只能包含 {sorted(REQUIRED_WEIGHTS)}"
         )
-    for key, required in REQUIRED_WEIGHTS.items():
-        value = _require_number(f"weights.{key}", weights.get(key), minimum=0.0)
-        if abs(value - required) > 1e-9:
-            raise AdvisoryPolicyError(f"weights.{key}: 固定为 {required:.2f}")
+    for key in REQUIRED_WEIGHTS:
+        _require_number(f"weights.{key}", weights.get(key), minimum=0.0)
     if abs(sum(float(value) for value in weights.values()) - 1.0) > 1e-9:
         raise AdvisoryPolicyError("weights: 权重和必须严格为 1")
 
@@ -255,7 +253,7 @@ def validate_advisory_policy(policy: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_advisory_policy(source: dict[str, Any] | str | Path | None = None) -> dict[str, Any]:
-    """加载建议层参数；source 可为路径、字典或 None（仓库根 advisory_policy.json）。"""
+    """加载建议层参数；source 可为路径、字典或 None（默认 configs/advisory.json）。"""
     if isinstance(source, dict):
         return validate_advisory_policy(copy.deepcopy(source))
     path = Path(source) if source is not None else DEFAULT_ADVISORY_POLICY_PATH

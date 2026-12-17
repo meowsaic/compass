@@ -1,10 +1,10 @@
 {
-  "version": "1.0.0",
-  "description": "决策层 MVP 默认参数：核心权益总仓位（0–80%）、核心层配置与持仓感知调仓建议单（不执行交易）；含赔率/ERP/趋势/风险状态四信号与组合回撤护栏。",
+  "version": "decision-v2",
+  "description": "核心层决策参数：权益 0–80%，组合净值回撤 25% 硬约束；四信号（赔率/ERP/趋势/风险状态）+ 持仓感知调仓单；建议层独立不进核心权重与回测。",
   "core_equity": {
     "min": 0.0,
     "max": 0.8,
-    "max_drawdown": 0.2
+    "max_drawdown": 0.25
   },
   "portfolio": {
     "min_history_points": 2
@@ -17,7 +17,6 @@
     "max_age_basis": "calendar_days",
     "history_datasets": [
       "etf_nav",
-      "etf_price",
       "nt_prices"
     ]
   },
@@ -115,7 +114,7 @@
     ]
   },
   "erp": {
-    "pe_dataset": "cs_index_long",
+    "pe_dataset": "cs_index",
     "pe_ref": "000300",
     "pe_field": "pe",
     "pe_fallback_dataset": "legulegu_pe",
@@ -123,7 +122,7 @@
     "pe_fallback_field": "static_pe",
     "pe_lag_days": 0,
     "pe_max_age_days": 60,
-    "y10_dataset": "treasury_long",
+    "y10_dataset": "treasury",
     "y10_ref": "",
     "y10_field": "cn10y",
     "y10_lag_days": 0,
@@ -132,7 +131,7 @@
     "direction": 1
   },
   "trend": {
-    "source": "cs_index_long",
+    "source": "cs_index",
     "ref": "000985",
     "fallback_ref": "000300",
     "field": "close",
@@ -166,7 +165,7 @@
     ]
   },
   "risk_state": {
-    "source": "cs_index_long",
+    "source": "cs_index",
     "ref": "000985",
     "fallback_ref": "000300",
     "field": "close",
@@ -188,21 +187,21 @@
     "guardrails": [
       {
         "level": 1,
-        "threshold": 0.12,
+        "threshold": 0.15,
         "cap": 0.3,
         "name": "一级组合回撤护栏",
         "action": "stop_new_buys"
       },
       {
         "level": 2,
-        "threshold": 0.18,
+        "threshold": 0.22,
         "cap": 0.05,
         "name": "二级组合回撤护栏",
         "action": "stop_new_buys_and_gradual_reduce"
       },
       {
         "level": 3,
-        "threshold": 0.2,
+        "threshold": 0.25,
         "cap": 0.0,
         "name": "三级组合回撤护栏（硬约束）",
         "action": "hard_constraint"
@@ -210,7 +209,7 @@
     ]
   },
   "reentry": {
-    "max_drawdown": 0.1,
+    "max_drawdown": 0.125,
     "min_risk_score": 0.5,
     "min_gap": 0.05,
     "max_increase_per_month": 0.1
@@ -220,61 +219,11 @@
       "name": "A股宽基",
       "enabled": true,
       "allocation_rule": "equal_weight",
-      "etfs": [
-        {
-          "code": "510300",
-          "market": "sh",
-          "name": "沪深300ETF华泰柏瑞",
-          "ref": "cs:000300",
-          "substitutes": [
-            "510310",
-            "510330",
-            "510360",
-            "159919",
-            "515330"
-          ]
-        },
-        {
-          "code": "563360",
-          "market": "sh",
-          "name": "A500ETF华泰柏瑞",
-          "ref": "cs:000510",
-          "substitutes": [
-            "512050",
-            "563800",
-            "159352",
-            "159338",
-            "159361",
-            "159351",
-            "563220",
-            "560610",
-            "159353"
-          ]
-        },
-        {
-          "code": "510500",
-          "market": "sh",
-          "name": "中证500ETF南方",
-          "ref": "cs:000905",
-          "substitutes": [
-            "510580",
-            "510510",
-            "159922",
-            "512500"
-          ]
-        },
-        {
-          "code": "512100",
-          "market": "sh",
-          "name": "中证1000ETF南方",
-          "ref": "cs:000852",
-          "substitutes": [
-            "560010",
-            "159845",
-            "159633",
-            "159629"
-          ]
-        }
+      "codes": [
+        "510300",
+        "563360",
+        "510500",
+        "512100"
       ]
     },
     "overseas_broad": {
@@ -284,26 +233,9 @@
       "target_weight": 0.0,
       "max_weight": 0.15,
       "allocation_rule": "equal_weight",
-      "etfs": [
-        {
-          "code": "513500",
-          "market": "sh",
-          "name": "标普500ETF博时",
-          "ref": "spx",
-          "substitutes": [
-            "159612"
-          ]
-        },
-        {
-          "code": "513100",
-          "market": "sh",
-          "name": "纳指ETF国泰",
-          "ref": "ndx",
-          "substitutes": [
-            "159941",
-            "513300"
-          ]
-        }
+      "codes": [
+        "513500",
+        "513100"
       ]
     },
     "gold_commodity": {
@@ -313,17 +245,8 @@
       "target_weight": 0.0,
       "max_weight": 0.1,
       "allocation_rule": "equal_weight",
-      "etfs": [
-        {
-          "code": "518880",
-          "market": "sh",
-          "name": "黄金ETF华安",
-          "ref": "gold",
-          "substitutes": [
-            "159934",
-            "518800"
-          ]
-        }
+      "codes": [
+        "518880"
       ]
     }
   },

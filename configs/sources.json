@@ -1,0 +1,116 @@
+{
+  "version": "1.0.0",
+  "description": "数据源抓取参数：刷新范围、限速、批量与 TLS 例外；业务展示参数在 research.json，ETF 清单在 etf_registry.json。",
+  "tls": {
+    "insecure_hosts": []
+  },
+  "flows": {
+    "national_team": {
+      "universe": {
+        "start": "2026-01-01",
+        "catalog_limit": 300,
+        "note": "全市场同指数聚合层：份额取沪深交易所日频披露，跟踪标的取天天基金基金概况；括号内为跟踪标的匹配文本，排除名称含增强/联接的产品。",
+        "indexes": [
+          {
+            "name": "沪深300",
+            "match": [
+              "沪深300指数"
+            ]
+          },
+          {
+            "name": "上证50",
+            "match": [
+              "上证50指数"
+            ]
+          },
+          {
+            "name": "中证500",
+            "match": [
+              "中证500指数"
+            ]
+          },
+          {
+            "name": "中证1000",
+            "match": [
+              "中证1000指数"
+            ]
+          },
+          {
+            "name": "中证A500",
+            "match": [
+              "中证A500指数"
+            ]
+          },
+          {
+            "name": "创业板",
+            "match": [
+              "创业板指数",
+              "创业板50指数"
+            ]
+          },
+          {
+            "name": "科创50",
+            "match": [
+              "科创板50"
+            ]
+          },
+          {
+            "name": "中证2000",
+            "match": [
+              "中证2000指数"
+            ]
+          }
+        ],
+        "exclude_names": [
+          "增强",
+          "增指",
+          "指增",
+          "增",
+          "联接",
+          "LOF"
+        ]
+      },
+      "exclude_names": [
+        "增强",
+        "增指",
+        "指增",
+        "增",
+        "联接",
+        "LOF"
+      ]
+    },
+    "fund_position": {
+      "types": [
+        "混合型-偏股",
+        "混合型-灵活",
+        "股票型"
+      ],
+      "workers": 8,
+      "rate_limit": 2.5,
+      "max_fetch": 600,
+      "history_periods": 20,
+      "retain_periods": 0,
+      "probe_codes": [
+        "005827",
+        "000001",
+        "110022"
+      ]
+    },
+    "fund_industry": {
+      "workers": 8,
+      "rate_limit": 2.5,
+      "max_fetch": 600,
+      "top_periods": 1,
+      "retain_periods": 12,
+      "retain_top10": 2,
+      "history_sample": 1000,
+      "history_start": 2014,
+      "history_end": 2024,
+      "history_max_fetch": 1200,
+      "probe_codes": [
+        "005827",
+        "000001"
+      ]
+    }
+  }
+}

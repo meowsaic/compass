@@ -217,7 +217,7 @@ def rebalance_window(
     t_plus = int(cfg.get("t_plus", 1))
 
     calendar_dates: list[pd.Timestamp] = []
-    for value in trading_dates or []:
+    for value in ([] if trading_dates is None else trading_dates):
         parsed = pd.to_datetime(value, errors="coerce")
         if pd.notna(parsed):
             calendar_dates.append(pd.Timestamp(parsed).normalize())

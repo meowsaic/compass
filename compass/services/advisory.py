@@ -51,8 +51,7 @@ def parse_as_of(value: Any) -> pd.Timestamp | None:
 
 def _default_as_of(store: Store) -> pd.Timestamp:
     for dataset, ref in (
-        ("cs_index_long", "000985"),
-        ("cs_index_long", None),
+        ("cs_index", "000985"),
         ("cs_index", None),
         ("sw_monthly", None),
         ("etf_profile", None),
@@ -93,7 +92,7 @@ def _load_long(
 
 def _trading_dates(store: Store) -> list[pd.Timestamp]:
     dates: set[pd.Timestamp] = set()
-    for dataset in ("cs_index_long", "cs_index", "trade_calendar"):
+    for dataset in ("cs_index", "trade_calendar"):
         try:
             values = store.market.available_dates(dataset)
         except Exception:  # noqa: BLE001
@@ -363,7 +362,7 @@ def build_advisory_snapshot(
     benchmark_cfg = policy_obj["relative_strength"]["benchmark"]
     benchmark_long = _load_long(
         store,
-        str(benchmark_cfg.get("dataset") or "cs_index_long"),
+        str(benchmark_cfg.get("dataset") or "cs_index"),
         ref=str(benchmark_cfg.get("ref") or "000985"),
         fields=[str(benchmark_cfg.get("field") or "close")],
     )
@@ -416,7 +415,7 @@ def build_advisory_snapshot(
             else:
                 kind = "cs"
                 valuation_cfg = policy_obj["valuation"]["cs"]
-                dataset = str(valuation_cfg.get("dataset") or "cs_index_long")
+                dataset = str(valuation_cfg.get("dataset") or "cs_index")
                 fields = sorted(
                     {str(metric["field"]) for metric in valuation_cfg.get("metrics") or []}
                     | {"close"}

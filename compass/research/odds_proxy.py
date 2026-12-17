@@ -18,7 +18,6 @@ from typing import Any
 
 import pandas as pd
 
-from compass.engine.panels import Panels
 from compass.paths import ROOT
 from compass.research.odds import (
     DIM_WEIGHT,
@@ -30,6 +29,7 @@ from compass.research.odds import (
     _score,
     pit_thresholds,
 )
+from compass.research.panels import Panels
 from compass.storage.repositories import Store
 
 OUT_DIR = ROOT / "文档" / "研究"

@@ -48,15 +48,57 @@ CREATE TABLE IF NOT EXISTS observations (
 
 CREATE INDEX IF NOT EXISTS ix_obs_dataset_date ON observations(dataset, date);
 
-CREATE TABLE IF NOT EXISTS artifacts (
-  name TEXT PRIMARY KEY,
-  schema_version INTEGER NOT NULL,
-  config_version TEXT NOT NULL,
-  data_as_of TEXT,
+CREATE TABLE IF NOT EXISTS decision_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  as_of TEXT NOT NULL,
   generated_at TEXT NOT NULL,
-  payload TEXT NOT NULL,
-  config_hash TEXT NOT NULL DEFAULT '',
-  engine_version TEXT NOT NULL DEFAULT ''
+  status TEXT NOT NULL CHECK (status IN ('ready','degraded','blocked')),
+  policy_version TEXT NOT NULL,
+  policy_hash TEXT NOT NULL,
+  decision_policy_fingerprint TEXT NOT NULL DEFAULT '',
+  data_fingerprint TEXT NOT NULL DEFAULT '',
+  schema_version INTEGER NOT NULL,
+  payload TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_decision_runs_as_of ON decision_runs(as_of DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS decision_feedback (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL REFERENCES decision_runs(id) ON DELETE CASCADE,
+  order_id TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('executed','partial','skipped','deferred')),
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_decision_feedback_run ON decision_feedback(run_id);
+
+CREATE TABLE IF NOT EXISTS backtest_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  generated_at TEXT NOT NULL,
+  policy_hash TEXT NOT NULL,
+  data_as_of TEXT,
+  payload TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_backtest_runs_id ON backtest_runs(id DESC);
+
+CREATE TABLE IF NOT EXISTS portfolio_flows (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  date TEXT NOT NULL,
+  amount REAL NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_portfolio_flows_date ON portfolio_flows(date);
+
+CREATE TABLE IF NOT EXISTS portfolio_nav (
+  date TEXT PRIMARY KEY,
+  nav REAL NOT NULL,
+  source TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS transactions (
@@ -158,16 +200,4 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
   applied_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS artifact_runs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL,
-  schema_version INTEGER NOT NULL,
-  config_version TEXT NOT NULL,
-  config_hash TEXT NOT NULL DEFAULT '',
-  engine_version TEXT NOT NULL DEFAULT '',
-  data_as_of TEXT,
-  generated_at TEXT NOT NULL,
-  payload TEXT NOT NULL
-);
 
-CREATE INDEX IF NOT EXISTS ix_artifact_runs_name_id ON artifact_runs(name, id DESC);

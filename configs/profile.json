@@ -1,0 +1,7 @@
+{
+  "name": "个人投资罗盘",
+  "version": "7.0.0",
+  "capital": 10000.0,
+  "monthly": 500.0,
+  "note": "capital 与 monthly 为默认金额，可在前端直接修改并即时重算；不参与策略指纹。"
+}

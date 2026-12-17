@@ -203,13 +203,15 @@ def _migrate_to_4(conn: sqlite3.Connection) -> None:
     _rebuild_series_meta(conn)
     if "run_id" not in _table_columns(conn, "fetch_log"):
         conn.execute("ALTER TABLE fetch_log ADD COLUMN run_id TEXT NOT NULL DEFAULT ''")
-    artifact_columns = _table_columns(conn, "artifacts")
-    for name, ddl in (
-        ("config_hash", "TEXT NOT NULL DEFAULT ''"),
-        ("engine_version", "TEXT NOT NULL DEFAULT ''"),
-    ):
-        if name not in artifact_columns:
-            conn.execute(f"ALTER TABLE artifacts ADD COLUMN {name} {ddl}")
+    tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "artifacts" in tables:
+        artifact_columns = _table_columns(conn, "artifacts")
+        for name, ddl in (
+            ("config_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("engine_version", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if name not in artifact_columns:
+                conn.execute(f"ALTER TABLE artifacts ADD COLUMN {name} {ddl}")
     _exec_schema(conn)
 
 
@@ -256,6 +258,13 @@ def _migrate_to_9(conn: sqlite3.Connection) -> None:
     _exec_schema(conn)
 
 
+def _migrate_to_10(conn: sqlite3.Connection) -> None:
+    """v10：以决策日志/核心回测/组合净值表替换旧 artifacts 产物表。"""
+    _exec_schema(conn)
+    conn.execute("DROP TABLE IF EXISTS artifact_runs")
+    conn.execute("DROP TABLE IF EXISTS artifacts")
+
+
 MIGRATIONS: dict[int, tuple[str, callable]] = {
     4: ("artifact_history_and_quality_indexes", _migrate_to_4),
     5: ("transaction_total_order", _migrate_to_5),
@@ -263,12 +272,12 @@ MIGRATIONS: dict[int, tuple[str, callable]] = {
     7: ("fund_equity_catalog", _migrate_to_7),
     8: ("stock_industry_map", _migrate_to_8),
     9: ("observation_release_date", _migrate_to_9),
+    10: ("decision_ledger_and_backtest", _migrate_to_10),
 }
 
 
 REQUIRED_COLUMNS = {
     "transactions": {"seq"},
-    "artifacts": {"config_hash", "engine_version"},
     "fetch_log": {"run_id"},
     "observations": {"release_date"},
 }
