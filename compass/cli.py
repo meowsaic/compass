@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import socket
 import threading
 import warnings
 from pathlib import Path
@@ -65,6 +66,16 @@ def cmd_web(args: argparse.Namespace) -> None:
     if host not in {"127.0.0.1", "localhost", "::1"}:
         raise ValueError("Web 仅允许绑定回环地址 127.0.0.1/localhost/::1")
     port = int(getattr(args, "port", 8765))
+    probe_host = "127.0.0.1" if host == "localhost" else host
+    socket_family = socket.AF_INET6 if ":" in probe_host else socket.AF_INET
+    with socket.socket(socket_family, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.5)
+        if probe.connect_ex((probe_host, port)) == 0:
+            print(
+                f"端口 {port} 已被占用（通常是上一个未退出的罗盘 Web 进程）。"
+                "请关闭该进程后重试；使用 一键更新.bat 会自动结束旧服务。"
+            )
+            raise SystemExit(1)
     url = f"http://{host}:{port}"
     if not getattr(args, "no_browser", False):
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
