@@ -506,6 +506,34 @@ def test_refresh_long_uses_all_configured_cs_codes(store, monkeypatch) -> None:
     assert out["gold"] > 0
 
 
+def test_configured_cs_codes_none_returns_defaults() -> None:
+    from compass.domain.universes import CS_CODES
+    from compass.sources import long_history as lh
+
+    expected = sorted(CS_CODES)
+    assert lh.configured_cs_codes(None) == expected
+    assert lh.configured_cs_codes() == expected
+    assert lh.configured_cs_codes({}) == expected
+    assert lh.configured_cs_codes({"buckets": []}) == expected
+
+
+def test_refresh_long_default_argument_uses_builtin_codes(store, monkeypatch) -> None:
+    from compass.sources import long_history as lh
+
+    seen: list[str] = []
+    frame = pd.DataFrame({"date": ["2026-12-10"], "close": [1.0], "pe": [10.0]})
+    monkeypatch.setattr(lh, "_cs_long", lambda code: seen.append(code) or frame)
+    asset_frame = pd.DataFrame({"date": ["2026-12-10"], "close": [1.0], "cn2y": [1.0], "cn10y": [2.0]})
+    for spec in lh.LONG_ASSETS.values():
+        monkeypatch.setitem(spec, "fn", lambda: asset_frame)
+    monkeypatch.setattr(lh, "load_lg_pe", lambda **kwargs: pd.DataFrame())
+    monkeypatch.setattr(lh, "refresh_etf_real", lambda store: {"counts": {"rows": 0}, "failed": {}})
+
+    out = lh.refresh_long(store)
+    assert seen == lh.configured_cs_codes(None)
+    assert out["gold"] > 0
+
+
 def test_refresh_all_includes_long_history(store, monkeypatch) -> None:
     from compass.services import refresh as refresh_mod
     from compass.sources import long_history as lh

@@ -13,7 +13,14 @@ from compass.config import Config, ConfigError, load_config
 from compass.domain.format import fmt_money, fmt_pct
 from compass.logging import log
 from compass.paths import DB
-from compass.storage.repositories import Store
+from compass.services.data_service import (
+    DataService,
+    database_version,
+    init_database,
+    open_store,
+    vacuum_database,
+    verify_database,
+)
 
 
 def _store(
@@ -22,24 +29,21 @@ def _store(
     initialize: bool = True,
     require_current: bool = True,
     keep_runs: int | None = None,
-) -> Store:
+) -> Any:
     """写命令负责建库/迁移；只读命令使用只读连接，绝不建库或写库头。"""
     path = Path(getattr(args, "db", None) or DB)
     if initialize:
-        store = Store(path, keep_runs=keep_runs) if keep_runs is not None else Store(path)
-        store.init()
-        return store
+        return open_store(path, initialize=True, keep_runs=keep_runs)
     from compass import SCHEMA_VERSION
-    from compass.storage import db as db_module
 
     if not path.exists():
         raise SystemExit(f"数据库不存在：{path}；请先运行 python -m compass update 或 data migrate")
-    version = db_module.database_version(path)
+    version = database_version(path)
     if require_current and version < SCHEMA_VERSION:
         raise SystemExit(
             f"数据库版本 v{version} 低于当前 v{SCHEMA_VERSION}；请先运行 python -m compass data migrate"
         )
-    return Store(path, readonly=True)
+    return open_store(path, readonly=True)
 
 
 def _json_output(args: argparse.Namespace) -> bool:
@@ -138,7 +142,7 @@ def print_summary(a: dict) -> None:
 
 def cmd_check(args: argparse.Namespace) -> None:
     store = _store(args, initialize=False)
-    analysis = store.artifacts.get("analysis")
+    analysis = DataService(store).artifact_payload("analysis")
     if not analysis:
         raise SystemExit("没有分析产物，请先运行：python -m compass update")
     from compass.services.queries import Queries
@@ -583,7 +587,7 @@ def cmd_portfolio(args: argparse.Namespace) -> None:
     svc = PortfolioService(store, config)
     from compass.services.queries import Queries
 
-    base_analysis = store.artifacts.get("analysis") or {}
+    base_analysis = DataService(store).artifact_payload("analysis") or {}
     analysis = Queries(store, config).with_current_profile(base_analysis) if base_analysis else {}
 
     if action in ("add", "sell"):
@@ -615,18 +619,15 @@ def cmd_portfolio(args: argparse.Namespace) -> None:
 
 
 def cmd_data(args: argparse.Namespace) -> None:
-    from compass.storage import db as db_module
-    from compass.storage import export as export_mod
-
     action = args.data_cmd
     if action == "vacuum":
-        result = db_module.vacuum(Path(getattr(args, "db", None) or DB))
+        result = vacuum_database(Path(getattr(args, "db", None) or DB))
         before = result["before_bytes"] / 1024 / 1024
         after = result["after_bytes"] / 1024 / 1024
         print(f"VACUUM 完成：{before:.1f}MB → {after:.1f}MB（回收 {before - after:.1f}MB）")
         return
     if action == "verify":
-        result = db_module.verify_database(Path(getattr(args, "db", None) or DB))
+        result = verify_database(Path(getattr(args, "db", None) or DB))
         if _json_output(args):
             _print_json(result)
         else:
@@ -639,9 +640,8 @@ def cmd_data(args: argparse.Namespace) -> None:
         # 直接调用 init_db：先经 _store(initialize=True) 会把迁移与备份做掉，
         # 再调用时只能得到 None 并误报“无需迁移”。
         from compass import SCHEMA_VERSION
-        from compass.storage.db import init_db
 
-        backup_path = init_db(
+        backup_path = init_database(
             Path(getattr(args, "db", None) or DB),
             repair=bool(getattr(args, "repair_schema", False)),
         )
@@ -730,7 +730,7 @@ def cmd_data(args: argparse.Namespace) -> None:
         return
     if action == "prune-runs":
         keep = args.keep if getattr(args, "keep", None) is not None else _config(args).artifact_runs_keep
-        result = store.artifacts.prune_runs(keep, dry_run=bool(getattr(args, "dry_run", False)))
+        result = DataService(store).prune_runs(keep, dry_run=bool(getattr(args, "dry_run", False)))
         if _json_output(args):
             _print_json(result)
         else:
@@ -740,7 +740,7 @@ def cmd_data(args: argparse.Namespace) -> None:
                 print(f"- {name}: {item['before']} → {item['after']}")
         return
     if action == "prune-fetch-log":
-        result = store.market.prune_fetch_log(
+        result = DataService(store).prune_fetch_log(
             args.keep,
             dataset=getattr(args, "dataset", None),
             dry_run=bool(getattr(args, "dry_run", False)),
@@ -758,10 +758,11 @@ def cmd_data(args: argparse.Namespace) -> None:
                 print(f"- {name}: {item['before']} → {item['after']}")
         return
     if action == "status":
+        datasets = DataService(store).list_datasets()
         if _json_output(args):
-            _print_json({"datasets": [d.__dict__ for d in store.market.list_datasets()]})
+            _print_json({"datasets": [d.__dict__ for d in datasets]})
             return
-        for d in store.market.list_datasets():
+        for d in datasets:
             print(
                 f"{d.key:<20} {d.kind:<8} rows={d.rows:<8} refs={d.refs:<4} "
                 f"{d.first_date or '—'} → {d.last_date or '—'}  {d.updated_at or '—'}"
@@ -796,7 +797,7 @@ def cmd_data(args: argparse.Namespace) -> None:
         config = _config(args)
         config_codes = {m["ref"].split(":", 1)[1] for b in config.buckets for m in b.get("members", []) if str(m.get("ref", "")).startswith("sw:")}
         # 审计覆盖库内全部申万行业（31 个），而不是只修配置启用的子集。
-        present_codes = set(store.market.latest_dates("sw_monthly"))
+        present_codes = set(DataService(store).latest_dates("sw_monthly"))
         codes = sorted(config_codes | present_codes)
         cleaned = None
         if getattr(args, "clean_imp", False):
@@ -836,7 +837,7 @@ def cmd_data(args: argparse.Namespace) -> None:
                 )
         return
     if action == "repair-meta":
-        result = db_module.rebuild_series_meta(store.path)
+        result = DataService(store).rebuild_series_meta()
         _print_json(result) if _json_output(args) else print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     if action == "repair-fund-agg":
@@ -846,11 +847,12 @@ def cmd_data(args: argparse.Namespace) -> None:
         _print_json(result) if _json_output(args) else print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     if action == "backup":
-        path = export_mod.backup(store, Path(args.dest) if args.dest else None)
+        path = DataService(store).backup(Path(args.dest) if args.dest else None)
         print(f"备份已生成：{path}")
         return
     if action == "export":
-        paths = export_mod.export_csv(store, dataset=args.dataset) if args.format == "csv" else export_mod.export_json(store, name=args.dataset)
+        data = DataService(store)
+        paths = data.export_csv(dataset=args.dataset) if args.format == "csv" else data.export_json(name=args.dataset)
         print(f"已导出 {len(paths)} 个文件到 data/exports/")
         return
     if action == "refresh-long":
@@ -879,9 +881,10 @@ def cmd_validation(args: argparse.Namespace) -> None:
 
     config = _config(args)
     store = _store(args, keep_runs=config.artifact_runs_keep)
+    data = DataService(store)
     for name, module in (("long_backtest", long_window), ("stress_2007", stress)):
         payload = module.main(store, config.raw)
-        store.artifacts.put(
+        data.artifact_put(
             name,
             payload,
             config_version=str(payload.get("config_version", config.version)),

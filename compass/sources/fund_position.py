@@ -17,7 +17,7 @@ from typing import Any
 import pandas as pd
 import requests
 
-from compass.config import Config
+from compass.domain.types import ConfigView
 from compass.logging import log
 from compass.sources.http import http_get, log_tls_failure, page_headers, tls_verify
 from compass.sources.http import session as _session
@@ -51,7 +51,7 @@ _SHARE_SUFFIX = re.compile(r"(?<=[\u4e00-\u9fa5)）])[A-Z]{1,2}$")
 _CLASS_PAREN = re.compile(r"[（(](?:后端|前端|美元现汇|美元现钞|美元|人民币)[)）]$")
 
 
-def _cfg(config: Config) -> dict[str, Any]:
+def _cfg(config: ConfigView) -> dict[str, Any]:
     return ((config.flows.get("fund_position")) or {})
 
 
@@ -135,7 +135,7 @@ def _fetch_one(code: str, history: int | None, *, rate: float = DEFAULT_RATE) ->
     return frame.reset_index(drop=True)
 
 
-def fund_pool(config: Config) -> pd.DataFrame:
+def fund_pool(config: ConfigView) -> pd.DataFrame:
     """当前主动权益基金池：按份额归并，返回 code/name/type/base 每个产品一行。"""
     import akshare as ak
 
@@ -191,7 +191,7 @@ def _gap_codes(store: Store) -> set[str]:
     return codes
 
 
-def refresh(store: Store, config: Config, *, force: bool = False, full: bool = False) -> dict[str, Any]:
+def refresh(store: Store, config: ConfigView, *, force: bool = False, full: bool = False) -> dict[str, Any]:
     """目录 -> 待抓清单 -> 限速并发抓取 -> 分块落库；进度可中断恢复。
 
     单次默认只抓 max_fetch 只（东财对高频访问会返回 514 或空页，全量必须分批），

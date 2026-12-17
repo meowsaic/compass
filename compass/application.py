@@ -42,6 +42,16 @@ class AppContext:
 
         return Queries(self.store, self.config)
 
+    @cached_property
+    def data(self):
+        from compass.services.data_service import DataService
+
+        return DataService(self.store)
+
+    @property
+    def db_path(self) -> Path:
+        return self.store.path
+
     @property
     def portfolio(self):
         return self.queries.portfolio

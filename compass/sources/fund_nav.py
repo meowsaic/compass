@@ -14,7 +14,7 @@ from typing import Any
 import pandas as pd
 import requests
 
-from compass.config import Config
+from compass.domain.types import ConfigView
 from compass.logging import log
 from compass.sources.http import log_tls_failure, page_headers, tls_verify
 from compass.sources.http import session as _session
@@ -32,7 +32,7 @@ _TAG = re.compile(r"<[^>]+>")
 _DATE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
 
-def _cfg(config: Config) -> dict[str, Any]:
+def _cfg(config: ConfigView) -> dict[str, Any]:
     return ((config.flows.get("fund_industry")) or {})
 
 
@@ -118,7 +118,7 @@ def nav_frame(store: Store) -> pd.DataFrame:
 
 
 def ensure(
-    store: Store, config: Config, codes: list[str], *, force: bool = False, max_fetch: int | None = None
+    store: Store, config: ConfigView, codes: list[str], *, force: bool = False, max_fetch: int | None = None
 ) -> dict[str, Any]:
     """补齐给定基金的净资产历史；每只基金只需成功一次（一次请求给全部报告期）。"""
     out: dict[str, Any] = {"counts": {}, "failed": {}}

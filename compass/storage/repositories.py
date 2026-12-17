@@ -13,10 +13,40 @@ from typing import Any
 import pandas as pd
 
 from compass import SCHEMA_VERSION, __version__
+from compass.domain import ledger
 from compass.domain.serialization import clean_json, now_str
 from compass.domain.types import ArtifactInfo, DatasetInfo, Quote, Transaction
 from compass.paths import DB
 from compass.storage import db
+
+
+def data_stamp(path: Path | str | None = None) -> tuple[int, int, int, int]:
+    return db.data_stamp(path)
+
+
+def database_version(path: Path | str) -> int:
+    return db.database_version(path)
+
+
+def init_db(path: Path | str | None = None, *, repair: bool = False) -> Path | None:
+    return db.init_db(path, repair=repair)
+
+
+def vacuum(path: Path | str | None = None) -> dict[str, int]:
+    return db.vacuum(path)
+
+
+def verify_database(
+    path: Path | str | None = None,
+    *,
+    quick: bool = False,
+    immutable: bool = True,
+) -> dict:
+    return db.verify_database(path, quick=quick, immutable=immutable)
+
+
+def rebuild_series_meta(path: Path | str | None = None) -> dict:
+    return db.rebuild_series_meta(path)
 
 
 @contextmanager
@@ -1273,6 +1303,46 @@ class PortfolioStore:
         )
         conn.execute(sql, args)
 
+    def add_transaction(
+        self,
+        config: dict[str, Any] | None,
+        *,
+        side: str,
+        code: Any,
+        shares: float,
+        price: float,
+        fee: float = 0.0,
+        date: str | None = None,
+        name: str = "",
+        market: Any = None,
+        bucket: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """在单个写事务内完成“读账本 → 校验 → 写入”，失败整体回滚。"""
+        with db.transaction(self.path) as conn:
+            pf = ledger.portfolio_from_rows(
+                [tx.to_dict() for tx in self.transactions(conn=conn)],
+                self.cash(conn=conn),
+            )
+            tx = ledger.add_transaction(
+                pf, config, side=side, code=code, shares=shares, price=price,
+                fee=fee, date=date, name=name, market=market, bucket=bucket, note=note,
+            )
+            self.add(Transaction(**tx, created_at=now_str()), conn=conn)
+        return tx
+
+    def remove_transaction(self, ref: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
+        """在单个写事务内完成“读账本 → 校验删除 → 删除”，失败整体回滚。"""
+        with db.transaction(self.path) as conn:
+            pf = ledger.portfolio_from_rows(
+                [tx.to_dict() for tx in self.transactions(conn=conn)],
+                self.cash(conn=conn),
+            )
+            removed = ledger.remove_transaction(pf, ref, config)
+            if self.delete_by_id(conn, removed["id"]) != 1:
+                raise ledger.PortfolioError(f"交易记录已被其他操作修改：{ref}")
+        return removed
+
     def remove(self, ref: str) -> Transaction:
         rows = self.transactions()
         target: Transaction | None = None
@@ -1319,13 +1389,17 @@ class PortfolioStore:
             ).fetchone()
         return row is not None
 
-    def set_cash(self, amount: float, conn: sqlite3.Connection | None = None) -> None:
-        if amount < 0:
-            raise ValueError("现金余额不能为负")
+    def set_cash(self, amount: float, conn: sqlite3.Connection | None = None) -> float:
+        value = ledger.set_cash({"cash": 0.0}, amount)
         if conn is None:
             with db.transaction(self.path) as own_conn:
-                self.set_cash(amount, conn=own_conn)
-            return
+                self._write_cash(own_conn, value)
+            return value
+        self._write_cash(conn, value)
+        return value
+
+    @staticmethod
+    def _write_cash(conn: sqlite3.Connection, amount: float) -> None:
         conn.execute(
             "INSERT INTO account(id,cash,updated_at) VALUES(1,?,?) "
             "ON CONFLICT(id) DO UPDATE SET cash=excluded.cash, updated_at=excluded.updated_at",
@@ -1393,6 +1467,30 @@ class Store:
     def data_fingerprint(self, datasets: Iterable[str]) -> str:
         """输入数据指纹；用于在产物中区分数据修订和代码变更。"""
         return db.data_fingerprint(self.path, datasets)
+
+    def verify_database(self, *, quick: bool = False, immutable: bool = True) -> dict:
+        return db.verify_database(self.path, quick=quick, immutable=immutable)
+
+    def vacuum(self) -> dict[str, int]:
+        return db.vacuum(self.path)
+
+    def rebuild_series_meta(self) -> dict:
+        return db.rebuild_series_meta(self.path)
+
+    def backup_to(self, dest: Path | None = None) -> Path:
+        from compass.storage.export import backup
+
+        return backup(self, dest)
+
+    def export_csv(self, out_dir: Path | None = None, dataset: str | None = None) -> list[Path]:
+        from compass.storage.export import export_csv
+
+        return export_csv(self, out_dir, dataset)
+
+    def export_json(self, out_dir: Path | None = None, name: str | None = None) -> list[Path]:
+        from compass.storage.export import export_json
+
+        return export_json(self, out_dir, name)
 
     def close(self) -> None:
         return None

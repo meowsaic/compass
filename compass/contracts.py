@@ -9,6 +9,7 @@ from typing import Any
 from compass import SCHEMA_VERSION, __version__
 from compass.config import POLICY_KEYS, Config, policy_fingerprint
 from compass.services.advisory import cached_advisory_snapshot
+from compass.services.data_service import DataService
 from compass.services.decision import cached_decision_snapshot
 from compass.services.flows import fund_industry_view
 from compass.services.queries import Queries
@@ -58,6 +59,13 @@ class RouteContext:
     snapshot: bool = False
     latest_task: Callable[[], dict[str, Any] | None] | None = None
     verify: Callable[[], dict[str, Any]] | None = None
+    data: DataService | None = None
+
+    @property
+    def data_service(self) -> DataService:
+        if self.data is None:
+            self.data = DataService(self.store)
+        return self.data
 
 
 def health_payload(ctx: RouteContext) -> dict[str, Any]:
@@ -81,7 +89,7 @@ def health_payload(ctx: RouteContext) -> dict[str, Any]:
 def overview_payload(ctx: RouteContext) -> dict[str, Any]:
     analysis = ctx.queries.analysis()
     quality = ctx.queries.quality()
-    info = ctx.store.artifacts.info("analysis")
+    info = ctx.data_service.artifact_info("analysis")
     task = ctx.latest_task() if ctx.latest_task is not None else None
     return {
         "analysis": analysis,
@@ -182,12 +190,11 @@ def source_health_payload(ctx: RouteContext) -> dict[str, Any]:
 
 
 def backtest_payload(ctx: RouteContext) -> dict[str, Any]:
-    store = ctx.store
-    info = store.artifacts.info("backtest")
+    info = ctx.data_service.artifact_info("backtest")
     return {
-        "backtest": store.artifacts.get("backtest") or {},
+        "backtest": ctx.data_service.artifact_payload("backtest") or {},
         "info": info.__dict__ if info is not None else None,
-        "history": store.artifacts.history("backtest", 10),
+        "history": ctx.data_service.artifact_history("backtest", 10),
         "config_hash": policy_fingerprint(ctx.config.raw),
         "engine_version": __version__,
     }
@@ -195,7 +202,7 @@ def backtest_payload(ctx: RouteContext) -> dict[str, Any]:
 
 def portfolio_payload(ctx: RouteContext) -> dict[str, Any]:
     view = ctx.queries.portfolio_view()
-    transactions = ctx.store.portfolio.transactions()
+    transactions = ctx.queries.portfolio.transactions()
     if ctx.snapshot:
         # 静态快照面向浏览器托管，交易备注与内部字段不进入快照。
         view["transactions"] = [
@@ -204,7 +211,7 @@ def portfolio_payload(ctx: RouteContext) -> dict[str, Any]:
         ]
     else:
         view["transactions"] = [tx.to_dict() for tx in transactions]
-    view["has_account"] = ctx.store.portfolio.has_account()
+    view["has_account"] = ctx.queries.portfolio.has_account()
     return view
 
 
@@ -214,8 +221,8 @@ def data_payload(ctx: RouteContext) -> dict[str, Any]:
     quality = ctx.queries.quality()
     return {
         **quality,
-        "fetch_log": ctx.store.market.fetch_log(100),
-        "artifacts": [artifact.__dict__ for artifact in ctx.store.artifacts.list()],
+        "fetch_log": ctx.data_service.fetch_log(100),
+        "artifacts": [artifact.__dict__ for artifact in ctx.data_service.artifact_list()],
         "verification": ctx.verify(),
     }
 

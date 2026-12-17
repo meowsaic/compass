@@ -6,10 +6,9 @@ import hashlib
 
 import pandas as pd
 
-from compass.domain.types import Panels
+from compass.domain.types import Panels, StoreReader
 from compass.domain.universes import cs_codes_from_config
 from compass.logging import log
-from compass.storage.repositories import Store
 
 DY_CONST = {"000300": 2.5, "000905": 1.5, "000852": 1.2, "930955": 4.5, "H30269": 4.5}
 BUCKET_RET = {"overseas": "overseas", "gold": "gold", "commodity": "soybean", "defensive": "defensive"}
@@ -20,7 +19,7 @@ MAX_PE_INPUT_STALE_DAYS = 31
 MAX_RATE_INPUT_STALE_DAYS = 15
 
 
-def sw_frame(store: Store, dataset: str = "sw_monthly") -> pd.DataFrame:
+def sw_frame(store: StoreReader, dataset: str = "sw_monthly") -> pd.DataFrame:
     long = store.market.load_series(dataset)
     if long.empty:
         return pd.DataFrame()
@@ -31,7 +30,7 @@ def sw_frame(store: Store, dataset: str = "sw_monthly") -> pd.DataFrame:
     return wide
 
 
-def _cs_frame(store: Store, dataset: str, code: str) -> pd.DataFrame:
+def _cs_frame(store: StoreReader, dataset: str, code: str) -> pd.DataFrame:
     df = store.market.load_frame(dataset, ref=code)
     if df.empty:
         return pd.DataFrame()
@@ -40,7 +39,7 @@ def _cs_frame(store: Store, dataset: str, code: str) -> pd.DataFrame:
     return out
 
 
-def _lg_frame(store: Store) -> pd.DataFrame:
+def _lg_frame(store: StoreReader) -> pd.DataFrame:
     df = store.market.load_frame("legulegu_pe", ref="000300")
     if df.empty:
         return pd.DataFrame()
@@ -181,7 +180,7 @@ def gold_commodity_target_weight(
 
 
 def build_panels(
-    store: Store,
+    store: StoreReader,
     config: dict | None = None,
     sw_monthly: pd.DataFrame | None = None,
     patch_pe: bool = True,

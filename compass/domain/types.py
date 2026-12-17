@@ -2,7 +2,35 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Protocol
+
+
+class ConfigView(Protocol):
+    """抓取层所需的只读配置视图；避免 sources 反向依赖 compass.config。"""
+
+    raw: dict[str, Any]
+
+    @property
+    def flows(self) -> dict[str, Any]: ...
+
+    @property
+    def instruments(self) -> list[dict[str, Any]]: ...
+
+
+class MarketReader(Protocol):
+    """计算层所需的只读时序读取接口；避免 engine 反向依赖 storage。"""
+
+    def load_series(self, dataset: str, *args: Any, **kwargs: Any) -> Any: ...
+
+    def load_frame(self, dataset: str, *args: Any, **kwargs: Any) -> Any: ...
+
+    def load_wide(self, dataset: str, *args: Any, **kwargs: Any) -> Any: ...
+
+    def series_names(self, dataset: str) -> dict[str, str]: ...
+
+
+class StoreReader(Protocol):
+    market: MarketReader
 
 
 @dataclass

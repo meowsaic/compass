@@ -10,9 +10,9 @@ import numpy as np
 import pandas as pd
 
 from compass import SCHEMA_VERSION, __version__
-from compass.config import load_config, policy_fingerprint
 from compass.domain.allocation import erp_value
 from compass.domain.analysis import build_analysis
+from compass.domain.config_contract import policy_fingerprint
 from compass.domain.metrics import alpha_beta, excess_stats, metrics, period_metrics, yearly_returns
 from compass.domain.serialization import now_str
 from compass.domain.types import Panels
@@ -479,7 +479,12 @@ def run_backtest(config: dict, panels: Panels) -> dict[str, Any]:
 
 def build_backtest_payload(store, config_obj, *, policy: dict | None = None) -> BacktestRun:
     """只计算回测 payload 与报告数据；落盘与 HTML 渲染由 services 负责。"""
-    cfg = config_obj or load_config()
+    if config_obj is None:
+        from compass.config import load_config
+
+        cfg = load_config()
+    else:
+        cfg = config_obj
     config = cfg.raw
     eng = config.get("engine") or {}
     start = str(eng.get("start", START))

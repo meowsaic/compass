@@ -18,10 +18,8 @@ from compass.contracts import API_ROUTES, RouteContext
 from compass.domain.decision.policy import PolicyError
 from compass.domain.ledger import PortfolioError
 from compass.paths import ROOT
+from compass.services.data_service import data_stamp, verify_database
 from compass.services.tasks import TaskManager
-from compass.storage import db as db_module
-from compass.storage.export import backup as backup_db
-from compass.storage.export import export_csv, export_json
 
 log = logging.getLogger(__name__)
 DIST = ROOT / "web" / "dist"
@@ -37,14 +35,14 @@ def _cached_verify(path, store=None) -> dict:
     """
     from compass.services.frame_cache import cached_frame
 
-    key = (str(path), *db_module.data_stamp(path), __version__, "quick")
+    key = (str(path), *data_stamp(path), __version__, "quick")
     hit = _VERIFY_CACHE.get(key)
     if hit is not None:
         return {**hit, "cached": True}
 
     def build() -> dict:
         # 后台刷新可能正在写库：按 WAL 快照校验，而不是假设主库文件不变。
-        return db_module.verify_database(path, quick=True, immutable=False)
+        return verify_database(path, quick=True, immutable=False)
 
     if store is not None:
         result = cached_frame(("verify_database", "quick"), store, build)
@@ -129,7 +127,8 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
             queries=context.queries,
             snapshot=False,
             latest_task=_latest_analysis_task,
-            verify=lambda: _cached_verify(context.store.path, context.store),
+            verify=lambda: _cached_verify(context.db_path, context.store),
+            data=context.data,
         )
 
     @app.get("/api/health")
@@ -245,19 +244,19 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
         return API_ROUTES["/api/data"](_route_context())
 
     @app.post("/api/data/verify")
-    def verify_database():
-        return db_module.verify_database(context.store.path, immutable=False)
+    def verify_database_endpoint():
+        return context.data.verify(immutable=False)
 
     @app.post("/api/data/backup")
     def create_backup():
-        target = context.store.path.parent / "snapshots" / f"compass-{datetime.now():%Y%m%d-%H%M%S}.db"
-        path = backup_db(context.store, target)
+        target = context.db_path.parent / "snapshots" / f"compass-{datetime.now():%Y%m%d-%H%M%S}.db"
+        path = context.data.backup(target)
         return {"path": str(path), "bytes": path.stat().st_size}
 
     @app.post("/api/data/export")
     def export_data():
-        target = context.store.path.parent / "exports"
-        paths = export_csv(context.store, target) + export_json(context.store, target)
+        target = context.db_path.parent / "exports"
+        paths = context.data.export_csv(target) + context.data.export_json(target)
         return {"paths": [str(p) for p in paths], "count": len(paths)}
 
     @app.get("/api/tasks")
