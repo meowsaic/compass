@@ -1,400 +1,409 @@
-import { useState, type FormEvent } from 'react'
-import { api, fmt, pct, shortDate, SNAPSHOT } from '../api'
-import { DataTable, Empty, ErrorBox, JsonDetails, Loading, Metric, PageHeader, Panel, Status, usePolling } from '../components'
+import { useEffect, useMemo, useState } from 'react'
+import { api, fmtDate, fmtMoney, fmtNum, fmtPct, fmtSigned, fmtTime, statusTone } from '../api'
+import { Badge, Card, EChart, ErrorBox, KeyValue, Loading, Progress, Stat } from '../components'
 
 const SIGNAL_LABELS: Record<string, string> = {
-  odds: '赔率',
-  erp: 'ERP',
-  trend: '趋势',
+  odds: '赔率位置',
+  erp: 'ERP 估值锚',
+  trend: '趋势确认',
   risk_state: '风险状态',
 }
 
-const SIGNAL_STATUS: Record<string, string> = {
-  ok: '可用',
-  missing: '缺失',
-  insufficient_history: '历史不足',
-  stale: '陈旧',
-  error: '异常',
+const BUCKET_COLORS: Record<string, string> = {
+  a_share_broad: '#0e6a5c',
+  overseas_broad: '#3d7ea6',
+  gold_commodity: '#c49a3a',
+  defensive: '#b8b0a0',
 }
 
-const GUARDRAIL_STATUS: Record<string, string> = {
-  ok: '正常',
-  triggered: '已触发',
-  unavailable: '不可用',
+const BUCKET_LABELS: Record<string, string> = {
+  a_share_broad: 'A股宽基',
+  overseas_broad: '海外宽基（可选）',
+  gold_commodity: '黄金商品（可选）',
+  defensive: '防御现金/债券',
 }
 
-const CASH_SOURCE: Record<string, string> = {
-  current_balance_as_of: '当前余额（截至 as_of）',
-  unavailable_historical_without_opening_cash: '历史缺期初现金，无法重建',
-  provided_opening_cash: '显式期初现金 + 流水',
-}
-
-const TRADE_SOURCE: Record<string, string> = {
-  market_calendar: '市场交易日历',
-  fallback_weekday: '工作日回退',
-}
-
-function signalStatusText(value: unknown) {
-  const key = String(value ?? '')
-  return SIGNAL_STATUS[key] || (key || '—')
-}
-
-function signalTone(value: unknown): 'good' | 'warn' | 'bad' | 'neutral' {
-  const key = String(value ?? '')
-  if (key === 'ok') return 'good'
-  if (key === 'insufficient_history' || key === 'stale') return 'warn'
-  if (key === 'missing' || key === 'error') return 'bad'
-  return 'neutral'
-}
-
-function guardrailTone(value: unknown): 'good' | 'warn' | 'bad' | 'neutral' {
-  const key = String(value ?? '')
-  if (key === 'ok') return 'good'
-  if (key === 'unavailable') return 'warn'
-  if (key === 'triggered') return 'bad'
-  return 'neutral'
-}
-
-function asText(value: unknown, fallback = '—') {
-  return value === null || value === undefined || value === '' ? fallback : String(value)
-}
-
-function messageList(value: unknown): string[] {
-  if (!Array.isArray(value)) return []
-  return value
-    .map(item => typeof item === 'string' ? item : String((item as any)?.message || ''))
-    .filter(Boolean)
-}
-
-export default function Decision() {
-  const [asOfInput, setAsOfInput] = useState('')
+export default function DecisionPage() {
+  const [data, setData] = useState<any>(null)
+  const [history, setHistory] = useState<any[]>([])
+  const [config, setConfig] = useState<any>(null)
   const [asOf, setAsOf] = useState('')
-  const query = asOf ? `/api/decision?as_of=${encodeURIComponent(asOf)}` : '/api/decision'
-  const { data, error, loading, reload } = usePolling(() => api.get<any>(query), [asOf])
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [toast, setToast] = useState('')
 
-  function applyAsOf(event: FormEvent) {
-    event.preventDefault()
-    setAsOf(asOfInput.trim())
+  const load = async () => {
+    setErr('')
+    try {
+      const q = asOf ? `?as_of=${encodeURIComponent(asOf)}` : ''
+      const [snap, hist, cfg] = await Promise.all([
+        api(`/api/decision${q}`),
+        api('/api/decision/history?limit=8'),
+        api('/api/config'),
+      ])
+      setData(snap)
+      setHistory(hist.snapshots || [])
+      setConfig(cfg)
+    } catch (e: any) {
+      setErr(e.message || '加载失败')
+    }
   }
 
-  if (loading && !data) return <Loading />
-  if (error) return <ErrorBox error={error} onRetry={reload} />
+  useEffect(() => {
+    load()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
-  const snapshot = data || {}
-  const signals = snapshot.signals || {}
-  const odds = signals.odds || {}
-  const oddsIndicators = odds.indicators || []
-  const signalRows = ['odds', 'erp', 'trend', 'risk_state'].map(key => ({ key, label: SIGNAL_LABELS[key], ...(signals[key] || {}) }))
-  const alloc = snapshot.core_allocations || {}
+  const generate = async () => {
+    setBusy(true)
+    setToast('')
+    try {
+      await api('/api/decision/generate', { method: 'POST', body: { as_of: asOf || null } })
+      setToast('已生成并写入决策日志')
+      await load()
+    } catch (e: any) {
+      setErr(e.message || '生成失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const feedback = async (orderId: string, action: string) => {
+    if (!data?.latest_run?.id) return
+    try {
+      await api('/api/decision/feedback', {
+        method: 'POST',
+        body: { run_id: data.latest_run.id, order_id: orderId, action, reason: '' },
+      })
+      setToast(`已记录 ${orderId} → ${action}`)
+    } catch (e: any) {
+      setErr(e.message || '反馈失败')
+    }
+  }
+
+  const alloc = data?.core_allocations || {}
   const buckets = alloc.buckets || {}
-  const bucketRows = ['a_share_broad', 'overseas_broad', 'gold_commodity', 'defensive']
-    .map(id => buckets[id])
-    .filter(Boolean)
   const etfs = alloc.etfs || []
-  const guardrail = snapshot.guardrail || {}
-  const control = snapshot.guardrail_control || {}
-  const reentry = snapshot.reentry || {}
-  const cashBasis = snapshot.cash_basis || {}
-  const portfolio = snapshot.portfolio || {}
-  const confidence = snapshot.confidence || {}
-  const orders = snapshot.orders || []
-  const rebalance = snapshot.rebalance || {}
-  const windowInfo = rebalance.window || {}
-  const skipped = Array.isArray(snapshot.skipped) ? snapshot.skipped : (rebalance.skipped || [])
-  const valuation = snapshot.valuation_incomplete || {}
-  const dq = snapshot.data_quality || {}
-  const qualityBlockers = dq.blockers || []
-  const qualityWarnings = dq.warnings || []
-  const qualityBlockingIssues = dq.blocking_issues || []
-  const conflicts = snapshot.config_conflicts || []
-  const conflictBlockers = conflicts.filter((item: any) => item.severity === 'blocker')
-  const conflictWarnings = conflicts.filter((item: any) => item.severity === 'warning')
+  const orders = data?.orders || []
+  const skipped = data?.skipped || []
+  const quality = data?.data_quality || {}
+  const guardrail = data?.guardrail || {}
+  const reentry = data?.reentry || {}
+  const budget = data?.budget || {}
+  const signals = data?.signals || {}
 
-  const noOrderReasons: string[] = []
-  if (!orders.length) {
-    const push = (value: unknown) => {
-      const text = asText(value, '')
-      if (text && !noOrderReasons.includes(text)) noOrderReasons.push(text)
+  const donutOption = useMemo(() => {
+    const items = Object.entries(buckets).map(([id, b]: [string, any]) => ({
+      name: BUCKET_LABELS[id] || id,
+      value: Math.max(0, Number(b.target_weight || 0)),
+      itemStyle: { color: BUCKET_COLORS[id] || '#ccc' },
+    }))
+    return {
+      tooltip: { trigger: 'item', formatter: (p: any) => `${p.name}<br/>目标 ${(p.value * 100).toFixed(1)}%` },
+      series: [
+        {
+          type: 'pie',
+          radius: ['62%', '84%'],
+          center: ['50%', '50%'],
+          avoidLabelOverlap: true,
+          itemStyle: { borderColor: '#fffdf8', borderWidth: 3, borderRadius: 6 },
+          label: { show: false },
+          data: items,
+        },
+      ],
     }
-    push(snapshot.orders_blocked_reason)
-    push(rebalance.orders_blocked_reason)
-    push(rebalance.blocked_reason || rebalance.buys_blocked_reason)
-    push(snapshot.orders_skipped_reason)
-    if (rebalance.in_rebalance_window === false) {
-      push(`不在再平衡窗口（最近锚点 ${asText(windowInfo.nearest_anchor)}，窗口 ${asText(windowInfo.window_start)} ~ ${asText(windowInfo.window_end)}，窗口外仅允许风险递减卖出）`)
-    }
-    if (guardrail.new_buys_allowed === false) {
-      push(`护栏动作 ${asText(guardrail.executed_action || guardrail.action, 'restrict_new_buys')}：${asText(guardrail.control_reason || guardrail.reason, '当前禁止新增买入')}`)
-    }
-    if (Number(alloc.total_assets || 0) <= 0 && Number(alloc.holdings_value || 0) <= 0) {
-      push('当前账户无持仓且无现金（总资产为 0），无需生成调仓单')
-    }
-    if (!noOrderReasons.length) push('未满足下单条件，详见护栏、再平衡窗口与数据质量说明')
-  }
+  }, [data])
 
-  const guardrailStatus = asText(guardrail.status, '')
-  const guardrailStatusLabel = GUARDRAIL_STATUS[guardrailStatus] || guardrailStatus || '—'
-  const guardrailMetricTone: 'default' | 'good' | 'warn' | 'bad' = guardrailTone(guardrail.status) === 'neutral' ? 'default' : guardrailTone(guardrail.status) as 'good' | 'warn' | 'bad'
-  const fingerprint = asText(snapshot.decision_policy_fingerprint)
+  if (!data && !err) return <Loading text="正在加载核心决策…" />
+  if (err && !data) return <ErrorBox message={err} onRetry={load} />
 
-  return <>
-    <PageHeader
-      eyebrow="DECISION / 决策建议"
-      description="核心层权益风险预算、四信号明细、持仓感知调仓建议单与数据质量门禁；只读计算，不执行交易。"
-      actions={
-        <form className="button-row" onSubmit={applyAsOf}>
-          <input
-            type="date"
-            value={asOfInput}
-            disabled={SNAPSHOT}
-            onChange={event => setAsOfInput(event.target.value)}
-            aria-label="决策日期 as_of"
-          />
-          <button className="button secondary" type="submit" disabled={SNAPSHOT}>应用日期</button>
-          {asOf && !SNAPSHOT && <button className="button secondary" type="button" onClick={() => { setAsOf(''); setAsOfInput('') }}>恢复最新</button>}
-        </form>
-      }
-    />
+  const target = data?.execution_target ?? data?.equity_target
+  const current = data?.current_equity
+  const decisionReady = quality.decision_ready
+  const statusText = quality.status === 'error' ? '数据阻断' : decisionReady === false ? '未就绪' : guardrail.status === 'unavailable' ? '护栏待补数据' : '可执行'
+  const pageTone = quality.status === 'error' || decisionReady === false ? 'bad' : guardrail.status === 'unavailable' ? 'warn' : 'good'
 
-    {snapshot.decision_policy_error && <div className="notice warn">决策策略加载失败（已降级默认策略）：{snapshot.decision_policy_error}</div>}
-    {snapshot.config_load_error && <div className="notice bad">config.json 加载失败：{snapshot.config_load_error}</div>}
-    {snapshot.data_quality_blocked && <div className="notice bad">数据质量门禁已阻断全部订单。{asText(snapshot.orders_blocked_reason, '')}</div>}
-    {snapshot.current_equity_valuation_note && <div className="notice warn">{snapshot.current_equity_valuation_note}</div>}
-
-    <div className="metric-grid">
-      <Metric
-        label="权益目标 / 执行目标"
-        value={pct(snapshot.equity_target, 1)}
-        note={`执行目标 ${pct(snapshot.execution_target, 1)} · 当前 ${snapshot.current_equity === null || snapshot.current_equity === undefined ? '不可推导' : pct(snapshot.current_equity, 1)}`}
-        tone="good"
-      />
-      <Metric
-        label="风险分"
-        value={fmt(snapshot.risk_score, 3)}
-        note={`覆盖率 ${pct(snapshot.signal_coverage, 0)} · 置信度 ${asText(confidence.tier)}（${fmt(confidence.score, 2)}）`}
-      />
-      <Metric
-        label="护栏状态"
-        value={guardrailStatusLabel}
-        note={`${asText(guardrail.name)} · 等级 ${asText(guardrail.level, '0')} · 动作 ${asText(guardrail.executed_action || guardrail.action)}`}
-        tone={guardrailMetricTone}
-      />
-      <Metric
-        label="组合回撤"
-        value={snapshot.drawdown === null || snapshot.drawdown === undefined ? '不可用' : pct(snapshot.drawdown, 1)}
-        note={`来源 ${asText(snapshot.drawdown_source)} · 市场回撤 ${snapshot.market_drawdown === null || snapshot.market_drawdown === undefined ? '—' : pct(snapshot.market_drawdown, 1)}`}
-        tone={snapshot.drawdown === null || snapshot.drawdown === undefined ? 'warn' : 'default'}
-      />
-      <Metric
-        label="现金基准"
-        value={cashBasis.cash === null || cashBasis.cash === undefined ? '不可用' : fmt(cashBasis.cash, 2)}
-        unit={cashBasis.cash === null || cashBasis.cash === undefined ? undefined : '元'}
-        note={`${CASH_SOURCE[cashBasis.source] || asText(cashBasis.source)} · 账本最新 ${shortDate(cashBasis.latest_ledger_date)}`}
-      />
-    </div>
-
-    <div className="panel">
-      <div className="definition-list" style={{ marginTop: 0 }}>
-        <div><span>快照日期</span><b>{asText(snapshot.as_of)}{snapshot.generated_at ? ` · 生成于 ${snapshot.generated_at}` : ''}</b></div>
-        <div><span>当前核心权益仓位</span><b>{snapshot.current_equity === null || snapshot.current_equity === undefined ? '不可推导' : pct(snapshot.current_equity, 1)}（{asText(snapshot.current_equity_valuation)}，来源 {asText(snapshot.current_equity_source?.source)}）</b></div>
-        <div><span>数据质量摘要</span><b>分析门禁 {dq.analysis_ready === undefined ? '—' : dq.analysis_ready ? '可用' : '阻断'} · 决策门禁 {dq.decision_ready === undefined ? '—' : dq.decision_ready ? '可用' : '阻断'} · 阻断 {dq.decision_blocker_count ?? qualityBlockers.length} / 警告 {dq.decision_warning_count ?? qualityWarnings.length}</b></div>
-        <div><span>估值完整性</span><b>{valuation.any ? `不完整（核心 ${valuation.core ? '缺价' : '正常'} / 非核心 ${valuation.non_core ? '缺价' : '正常'}）` : '完整'}</b></div>
-      </div>
-    </div>
-
-    <Panel title="四信号明细" subtitle="缺失不插补、不按可得权重归一化；数据年龄与原因逐项展示。">
-      <DataTable responsiveCards rows={signalRows} rowKey={(row: any) => row.key} columns={[
-        { key: 'label', label: '信号', render: (row: any) => `${row.label}（${row.key}）` },
-        { key: 'weight', label: '权重', align: 'right', render: (row: any) => pct(row.weight, 0) },
-        { key: 'status', label: '状态', render: (row: any) => <Status tone={signalTone(row.status)}>{signalStatusText(row.status)}</Status> },
-        { key: 'score', label: '分数', align: 'right', render: (row: any) => fmt(row.score, 3) },
-        { key: 'coverage', label: '覆盖率', align: 'right', render: (row: any) => pct(row.coverage, 0) },
-        { key: 'age', label: '数据年龄', align: 'right', render: (row: any) => row.data_age_days === null || row.data_age_days === undefined ? '—' : `${row.data_age_days} 天` },
-        { key: 'data_date', label: '数据日期', render: (row: any) => shortDate(row.data_date) },
-        { key: 'reason', label: '原因', width: 320, render: (row: any) => messageList(row.reasons).join('；') || '—' },
-      ]} />
-      <div className="table-details">
-        <DataTable responsiveCards rows={oddsIndicators} rowKey={(row: any) => row.key} columns={[
-          { key: 'name', label: '赔率指标', render: (row: any) => <div><span>{asText(row.name, row.key)}</span><span className="dataset-key">{row.key}</span></div> },
-          { key: 'status', label: '可用性', render: (row: any) => <Status tone={signalTone(row.status)}>{row.status === 'ok' ? '可用' : signalStatusText(row.status)}</Status> },
-          { key: 'value', label: '当前值', align: 'right', render: (row: any) => row.value === null || row.value === undefined ? '—' : `${fmt(row.value, 2)}${row.unit || ''}` },
-          { key: 'score', label: '分数', align: 'right', render: (row: any) => fmt(row.score, 3) },
-          { key: 'coverage', label: '覆盖率', align: 'right', render: (row: any) => pct(row.coverage, 0) },
-          { key: 'age_days', label: '数据年龄', align: 'right', render: (row: any) => row.age_days === null || row.age_days === undefined ? '—' : `${row.age_days} 天` },
-          { key: 'reason', label: '原因', width: 280, render: (row: any) => asText(row.reason) },
-        ]} />
-        <p className="muted" style={{ marginTop: 10 }}>
-          赔率可用 {odds.available_count ?? 0} / {odds.total_count ?? oddsIndicators.length} 项；缺失项：{oddsIndicators.filter((item: any) => item.status !== 'ok').map((item: any) => item.name || item.key).join('、') || '无'}。
-        </p>
-      </div>
-      <JsonDetails data={signals} title="查看四信号原始数据" />
-    </Panel>
-
-    <Panel title="核心配置" subtitle="核心桶权重、ETF 目标与可投资产约束；requested 为策略目标，effective 为扣除不可投资产后封顶的有效目标。">
-      <div className="definition-list" style={{ marginTop: 0 }}>
-        <div><span>requested / effective 权益目标</span><b>{pct(alloc.requested_equity_target, 2)} / {pct(alloc.effective_equity_target, 2)}（执行 {pct(alloc.execution_target, 2)}）</b></div>
-        <div><span>目标是否被可投资产封顶</span><b>{alloc.target_capped_by_investable ? '是' : '否'}</b></div>
-        <div><span>总资产 / 可投资产</span><b>{fmt(alloc.total_assets, 2)} / {fmt(alloc.investable_assets, 2)} 元</b></div>
-        <div><span>非核心市值 / 现金 / 持仓市值</span><b>{fmt(alloc.non_core_value, 2)} / {fmt(alloc.cash, 2)} / {fmt(alloc.holdings_value, 2)} 元</b></div>
-        <div><span>分配规则</span><b>{asText(alloc.allocation_rule)}</b></div>
-      </div>
-      {valuation.any && <div className="notice warn" style={{ marginTop: 14 }}>
-        估值不完整：核心缺价 {asText((valuation.core_missing_prices || []).join('、'), '无')}；非核心缺价 {asText((valuation.non_core_missing_prices || []).join('、'), '无')}。
-      </div>}
-      <div className="grid two-col" style={{ marginTop: 16, marginBottom: 0 }}>
+  return (
+    <div className="stack">
+      <div className="page-head">
         <div>
-          <h3 className="section-heading">核心桶权重（含防御 / 海外 / 黄金）</h3>
-          <DataTable responsiveCards rows={bucketRows} rowKey={(row: any) => row.id} columns={[
-            { key: 'name', label: '桶', render: (row: any) => row.name || row.id },
-            { key: 'target_weight', label: '目标权重', align: 'right', render: (row: any) => pct(row.target_weight, 2) },
-            { key: 'configured_weight', label: '配置 / 上限', align: 'right', render: (row: any) => row.configured_weight === undefined ? '—' : `${pct(row.configured_weight, 1)} / ${pct(row.max_weight, 1)}` },
-            { key: 'target_amount', label: '目标金额', align: 'right', render: (row: any) => fmt(row.target_amount, 0) },
-            { key: 'current_value', label: '当前市值', align: 'right', render: (row: any) => fmt(row.current_value, 0) },
-            { key: 'current_weight', label: '当前权重', align: 'right', render: (row: any) => pct(row.current_weight, 1) },
-            { key: 'delta_amount', label: '差额', align: 'right', render: (row: any) => fmt(row.delta_amount, 0) },
-          ]} />
+          <div className="eyebrow">DECISION SNAPSHOT</div>
+          <h1>核心决策</h1>
+          <p className="sub">
+            数据截止 {fmtDate(data?.as_of)} · 生成于 {fmtTime(data?.generated_at)} · 策略 {data?.policy_version || '—'} · 配置指纹{' '}
+            <span className="mono">{(config?.policy_hash || '').slice(0, 10)}</span>
+          </p>
         </div>
-        <div>
-          <h3 className="section-heading">核心 ETF 目标</h3>
-          <DataTable responsiveCards rows={etfs} rowKey={(row: any) => row.code} columns={[
-            { key: 'code', label: '代码' },
-            { key: 'name', label: '名称' },
-            { key: 'bucket', label: '桶' },
-            { key: 'target_weight', label: '目标权重', align: 'right', render: (row: any) => pct(row.target_weight, 2) },
-            { key: 'weight_in_bucket', label: '桶内权重', align: 'right', render: (row: any) => pct(row.weight_in_bucket, 1) },
-            { key: 'target_amount', label: '目标金额', align: 'right', render: (row: any) => fmt(row.target_amount, 0) },
-            { key: 'ref', label: '暴露', render: (row: any) => asText(row.ref) },
-          ]} />
+        <div className="head-actions">
+          <input className="input" type="date" value={asOf} onChange={(e) => setAsOf(e.target.value)} title="历史日期（可选）" />
+          <button className="btn" onClick={load}>刷新</button>
+          <button className="btn btn-primary" onClick={generate} disabled={busy}>{busy ? '生成中…' : '生成并落库'}</button>
         </div>
       </div>
-    </Panel>
 
-    <Panel
-      title="调仓建议单"
-      subtitle={`${orders.length} 笔订单 · 执行日 ${asText(rebalance.trade_date)}（${asText(rebalance.settlement)}，${TRADE_SOURCE[rebalance.trade_date_source] || asText(rebalance.trade_date_source)}）· 再平衡窗口内：${rebalance.in_rebalance_window ? '是' : '否'}`}
-    >
-      <div className="definition-list" style={{ marginTop: 0, marginBottom: 14 }}>
-        <div><span>再平衡窗口</span><b>{asText(windowInfo.window_start)} ~ {asText(windowInfo.window_end)}（锚点 {asText(windowInfo.nearest_anchor)}，距锚点 {asText(windowInfo.days_to_anchor)} 天）</b></div>
-        <div><span>现金变化 / 费用</span><b>{fmt(rebalance.cash_before, 2)} → {fmt(rebalance.cash_after, 2)} 元 · 费用 {fmt(rebalance.total_fees, 2)} 元</b></div>
-        <div><span>卖 / 买金额</span><b>{fmt(rebalance.sell_notional, 2)} / {fmt(rebalance.buy_notional, 2)} 元 · 允许买入：{rebalance.buys_allowed ? '是' : '否'}</b></div>
-        <div><span>手数 / 最小交易额</span><b>{asText(rebalance.lot_size)} 份 / {fmt(rebalance.min_trade_amount, 2)} 元</b></div>
-      </div>
-      {orders.length ? (
-        <DataTable responsiveCards rows={orders} rowKey={(row: any, index: number) => `${row.side}-${row.code}-${index}`} columns={[
-          { key: 'side', label: '方向', render: (row: any) => <Status tone={row.side === 'buy' ? 'good' : 'warn'}>{row.side === 'buy' ? '买入' : '卖出'}</Status> },
-          { key: 'code', label: '代码' },
-          { key: 'name', label: '名称' },
-          { key: 'bucket', label: '桶' },
-          { key: 'shares', label: '份额', align: 'right', render: (row: any) => fmt(row.shares, 0) },
-          { key: 'price', label: '价格', align: 'right', render: (row: any) => fmt(row.price, 4) },
-          { key: 'notional', label: '金额', align: 'right', render: (row: any) => fmt(row.notional, 2) },
-          { key: 'fee', label: '费用', align: 'right', render: (row: any) => fmt(row.fee, 2) },
-          { key: 'trade_date', label: '执行日 / 来源', render: (row: any) => `${asText(row.trade_date)} · ${TRADE_SOURCE[row.trade_date_source] || asText(row.trade_date_source)}` },
-          { key: 'reason', label: '原因', width: 300, render: (row: any) => asText(row.reason) },
-        ]} />
-      ) : (
-        <div className="notice warn">
-          <b>当前没有调仓单（0 笔）</b>
-          <div className="advice-list" style={{ marginTop: 8 }}>
-            {noOrderReasons.map((reason, index) => <div className="advice-item" key={index}><span>{String(index + 1).padStart(2, '0')}</span><p>{reason}</p></div>)}
+      {toast && <div className="info-box">{toast}</div>}
+      {err && data && <ErrorBox message={err} onRetry={load} />}
+      {data?.orders_blocked_reason && <div className="bad-box">订单阻断：{data.orders_blocked_reason}</div>}
+      {guardrail.status === 'unavailable' && (
+        <div className="warn-box">
+          组合净值/外部资金流历史不足：护栏暂不可用，按「仅限制新增买入」处理；不使用市场指数回撤替代组合净值回撤。{guardrail.reason || ''}
+        </div>
+      )}
+
+      <Card className="hero">
+        <div className="hero-grid">
+          <div className="hero-target">
+            <div className="eyebrow">CORE EQUITY TARGET</div>
+            <div className="big">{fmtPct(target)}</div>
+            <div className="sub">
+              决策目标 {fmtPct(data?.equity_target)} · 当前核心权益 {fmtPct(current)}
+              {current !== null && current !== undefined && target !== null && target !== undefined && (
+                <> · 偏离 {fmtPct(current - target)}</>
+              )}
+            </div>
+            <div className="row" style={{ marginTop: 10 }}>
+              <Badge tone={pageTone}>{statusText}</Badge>
+              <Badge>风险分数 {fmtNum(data?.risk_score, 3)}</Badge>
+              <Badge>信号覆盖 {fmtPct(data?.signal_coverage, 0)}</Badge>
+            </div>
+          </div>
+          <div className="stat">
+            <div className="stat-label">组合净值回撤</div>
+            <div className="stat-value">{fmtPct(data?.drawdown)}</div>
+            <div className="stat-sub">来源：{data?.drawdown_source || 'unavailable'} · 硬线 {fmtPct(budget?.soft_drawdown_limit ?? 0.25, 0)}</div>
+          </div>
+          <div className="stat">
+            <div className="stat-label">护栏状态</div>
+            <div className="stat-value" style={{ fontSize: 20 }}>{guardrail.name || guardrail.status || '—'}</div>
+            <div className="stat-sub">
+              {guardrail.status === 'triggered' ? `动作 ${guardrail.action || guardrail.executed_action || '—'}` : guardrail.status === 'unavailable' ? '仅限制新增买入' : '未触发'}
+            </div>
+          </div>
+          <div className="stat">
+            <div className="stat-label">建议单</div>
+            <div className="stat-value">{orders.length} 笔</div>
+            <div className="stat-sub">买 {orders.filter((o: any) => o.side === 'buy').length} · 卖 {orders.filter((o: any) => o.side === 'sell').length} · 跳过 {skipped.length}</div>
           </div>
         </div>
-      )}
-      {skipped.length > 0 && (
-        <div className="table-details">
-          <div className="panel-head"><div><h3 className="section-heading">跳过的订单（{skipped.length}）</h3><p>包含不足一手、低于最小交易额、现金不足、数据质量阻断或配置冲突等原因。</p></div></div>
-          <DataTable responsiveCards rows={skipped} rowKey={(row: any, index: number) => `${row.side}-${row.code}-${index}`} columns={[
-            { key: 'code', label: '代码' },
-            { key: 'side', label: '方向', render: (row: any) => row.side === 'buy' ? '买入' : row.side === 'sell' ? '卖出' : '全部' },
-            { key: 'reason', label: '原因', width: 520 },
-          ]} />
-        </div>
-      )}
-      {rebalance.orders_blocked_reason && orders.length > 0 && <div className="notice warn" style={{ marginTop: 14 }}>部分订单被阻断：{rebalance.orders_blocked_reason}</div>}
-    </Panel>
+      </Card>
 
-    <div className="grid two-col">
-      <Panel title="护栏与首次建仓" subtitle="组合回撤护栏、执行动作与全新账户首次建仓临时上限。">
-        <div className="definition-list" style={{ marginTop: 0 }}>
-          <div><span>护栏状态</span><b><Status tone={guardrailTone(guardrail.status)}>{guardrailStatusLabel}</Status> · {asText(guardrail.name)}</b></div>
-          <div><span>等级 / 动作</span><b>等级 {asText(guardrail.level, '0')} · 执行动作 {asText(guardrail.executed_action || guardrail.action)}（策略动作 {asText(guardrail.action)}）</b></div>
-          <div><span>阈值 / 上限</span><b>{guardrail.threshold === null || guardrail.threshold === undefined ? '—' : pct(guardrail.threshold, 1)} / {guardrail.cap === null || guardrail.cap === undefined ? '—' : pct(guardrail.cap, 1)}</b></div>
-          <div><span>允许新增买入 / 已应用</span><b>{guardrail.new_buys_allowed ? '是' : '否'} / {guardrail.applied ? '是' : '否'}{guardrail.forced_zero ? ' · 强制归零' : ''}</b></div>
-          <div><span>需要当前仓位</span><b>{guardrail.requires_current_equity ? '是（需显式当前权益仓位）' : '否'}</b></div>
-          <div><span>执行目标</span><b>{pct(guardrail.execution_target ?? control.execution_target ?? snapshot.execution_target, 1)}</b></div>
-          <div><span>护栏原因</span><b>{asText(guardrail.reason)}</b></div>
-          <div><span>控制说明</span><b>{asText(guardrail.control_reason || control.reason)}</b></div>
-          <div><span>再入场 / 滞回</span><b>{asText(reentry.status)} · {asText(reentry.reason)}</b></div>
+      <div className="grid grid-4">
+        <div className="stat">
+          <div className="stat-label">风险预算原始值</div>
+          <div className="stat-value">{fmtPct(budget.raw_budget)}</div>
+          <div className="stat-sub">0.8 × 风险分数 {fmtNum(budget.risk_score, 3)}</div>
         </div>
-        <div className="notice info" style={{ marginTop: 14 }}>
-          当前权益仓位由账户交易与现金推导（{snapshot.current_equity === null || snapshot.current_equity === undefined ? '不可推导' : pct(snapshot.current_equity, 1)}）。如需在命令行显式指定，请使用 <span className="mono">python -m compass decide --current-equity 0.30</span>；Web 只读模式不接受覆盖参数。
+        <div className="stat">
+          <div className="stat-label">压力容量</div>
+          <div className="stat-value">{fmtPct(budget.stress_capacity)}</div>
+          <div className="stat-sub">剩余回撤容量 {fmtPct(budget.remaining_drawdown_capacity)}</div>
         </div>
-        {guardrail.requires_current_equity && <div className="notice warn">hard_constraint_mode=gradual 需要当前仓位计算逐月降仓步长，但当前仓位不可推导：请在 CLI 传入 <span className="mono">--current-equity</span>。</div>}
-        <div className="definition-list">
-          <div><span>首次建仓规则</span><b>{snapshot.initial_buildup ? '是（全新账户）' : '否'}</b></div>
-          <div><span>首次建仓上限（cap）</span><b>{snapshot.initial_buildup_cap === null || snapshot.initial_buildup_cap === undefined ? `未触发（策略上限 ${pct(snapshot.initial_buildup_policy_cap, 0)}）` : pct(snapshot.initial_buildup_cap, 0)}</b></div>
-          <div><span>已生成买单（executed）</span><b>{snapshot.initial_buildup_executed ? '是' : '否'}</b></div>
-          <div><span>首次建仓说明</span><b>{asText(snapshot.initial_buildup_reason)}</b></div>
-          <div><span>跳过原因</span><b>{asText(snapshot.orders_skipped_reason)}</b></div>
+        <div className="stat">
+          <div className="stat-label">当前核心权益</div>
+          <div className="stat-value">{fmtPct(current)}</div>
+          <div className="stat-sub">{data?.current_equity_valuation === 'upper_bound' ? '上限估计' : '账本实时估值'}</div>
         </div>
-        <p className="muted" style={{ marginTop: 10 }}>首次建仓上限由 decision_policy.json 的 initial_buildup.cap 控制（当前策略上限 {pct(snapshot.initial_buildup_policy_cap ?? snapshot.initial_buildup_cap, 0)}）；账户有组合净值或持仓历史后恢复 0–80% 常规范围。</p>
-      </Panel>
+        <div className="stat">
+          <div className="stat-label">再入场状态</div>
+          <div className="stat-value" style={{ fontSize: 18 }}>{reentry.status || '—'}</div>
+          <div className="stat-sub">本月执行目标 {fmtPct(data?.execution_target)}</div>
+        </div>
+      </div>
 
-      <Panel title="数据质量与配置冲突" subtitle="analysis_ready 与 decision_ready 分开显示；阻断原因优先列 blockers。">
-        <div className="definition-list" style={{ marginTop: 0 }}>
-          <div><span>分析门禁 analysis_ready</span><b><Status tone={dq.analysis_ready === false ? 'bad' : dq.analysis_ready === true ? 'good' : 'neutral'}>{dq.analysis_ready === false ? '阻断' : dq.analysis_ready === true ? '可用' : '未提供'}</Status></b></div>
-          <div><span>决策门禁 decision_ready</span><b><Status tone={dq.decision_ready === false ? 'bad' : dq.decision_ready === true ? 'good' : 'neutral'}>{dq.decision_ready === false ? '阻断' : dq.decision_ready === true ? '可用' : '未提供'}</Status></b></div>
-          <div><span>阻断 / 警告数量</span><b>{dq.decision_blocker_count ?? qualityBlockers.length} / {dq.decision_warning_count ?? qualityWarnings.length}（总问题 {asText(dq.issue_count, '0')}）</b></div>
-          <div><span>检查失败 / allow_incomplete</span><b>{dq.check_failed ? '是' : '否'} / {dq.allow_incomplete ? '已传参' : '未传参'}{dq.allow_incomplete_applied ? '（已放行）' : ''}</b></div>
-          <div><span>策略版本 / 指纹</span><b><span className="mono">{asText(snapshot.policy_version)}</span> · <span className="mono">{fingerprint}</span></b></div>
-          <div><span>配置冲突</span><b>blocker {conflictBlockers.length} 项 / warning {conflictWarnings.length} 项{snapshot.config_conflicts_blocking ? '（存在阻断）' : ''}</b></div>
+      <Card title="四信号读数" subtitle="权重固定 30/20/25/25；缺失不插补，按覆盖率与置信度合成并向中性收缩">
+        <div className="grid grid-4">
+          {['odds', 'erp', 'trend', 'risk_state'].map((key) => {
+            const s = signals[key] || {}
+            const score = Number(s.score)
+            return (
+              <div key={key} className="stat signal-card">
+                <div className="signal-top">
+                  <span className="signal-name">{SIGNAL_LABELS[key]}</span>
+                  <Badge tone={statusTone(s.status === 'ok' ? 'ok' : s.status)}>{s.status || '—'}</Badge>
+                </div>
+                <div className="signal-score">{Number.isFinite(score) ? fmtNum(score, 3) : '—'}</div>
+                <Progress value={Number.isFinite(score) ? score : null} tone={score >= 0.5 ? 'accent' : 'warn'} />
+                <div className="signal-meta">
+                  <span>权重 {fmtPct(s.weight, 0)}</span>
+                  <span>覆盖 {fmtPct(s.coverage, 0)}</span>
+                  <span>数据龄 {s.data_age_days ?? '—'} 天</span>
+                </div>
+              </div>
+            )
+          })}
         </div>
-        <details className="table-details">
-          <summary>展开阻断原因 blockers（{qualityBlockers.length || qualityBlockingIssues.length}）</summary>
-          {(qualityBlockers.length || qualityBlockingIssues.length) ? (
-            <div className="advice-list">
-              {(qualityBlockers.length ? qualityBlockers : qualityBlockingIssues).map((item: any, index: number) => (
-                <div className="advice-item" key={`${item.code || 'blocker'}-${index}`}><span>{String(index + 1).padStart(2, '0')}</span><p>{asText(item.message)}</p></div>
+      </Card>
+
+      <div className="grid grid-main">
+        <Card title="核心资产配置" subtitle={`总资产 ${fmtMoney(alloc.total_assets)} · 现金 ${fmtMoney(alloc.cash)} · 可投资产 ${fmtMoney(alloc.investable_assets)}`}>
+          <div className="grid grid-4" style={{ marginBottom: 16 }}>
+            {Object.keys(BUCKET_LABELS).map((id) => {
+              const b = buckets[id] || {}
+              return (
+                <div key={id} className="stat">
+                  <div className="stat-label">{BUCKET_LABELS[id]}</div>
+                  <div className="stat-value">{fmtPct(b.target_weight)}</div>
+                  <div className="stat-sub">当前 {fmtPct(b.current_weight)} · 差额 {fmtMoney(b.delta_amount)}</div>
+                  <div style={{ marginTop: 8 }}><Progress value={b.current_weight} max={Math.max(0.3, b.target_weight || 0.3)} tone="accent" /></div>
+                </div>
+              )
+            })}
+          </div>
+          <div className="table-wrap">
+            <table className="table compact">
+              <thead>
+                <tr>
+                  <th>代码</th><th>核心 ETF</th><th>子仓</th><th className="num">目标权重</th><th className="num">目标金额</th>
+                  <th className="num">现有敞口</th><th className="num">差额</th><th>替代标的</th>
+                </tr>
+              </thead>
+              <tbody>
+                {etfs.map((e: any) => (
+                  <tr key={e.code}>
+                    <td className="mono">{e.code}</td>
+                    <td className="strong">{e.name}</td>
+                    <td>{BUCKET_LABELS[e.bucket] || e.bucket}</td>
+                    <td className="num">{fmtPct(e.target_weight)}</td>
+                    <td className="num">{fmtMoney(e.target_amount)}</td>
+                    <td className="num">{fmtMoney(e.current_exposure_value)}</td>
+                    <td className="num">{fmtMoney(e.exposure_delta_amount)}</td>
+                    <td className="mono small">{e.substitute_codes?.join(' / ') || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+
+        <Card title="目标权重结构" subtitle="以总资产为分母；权益 0–80%，现金与债券承接剩余">
+          <EChart option={donutOption} height={220} />
+          <div style={{ marginTop: 8 }}>
+            <KeyValue
+              items={[
+                { label: '核心权益目标', value: fmtPct(data?.equity_target) },
+                { label: '本月执行目标', value: fmtPct(data?.execution_target) },
+                { label: '权益上限', value: fmtPct(data?.budget?.base_multiplier ?? 0.8, 0) },
+                { label: '非核心持仓', value: fmtMoney(alloc.non_core_value) },
+                { label: '非核心约束', value: alloc.target_capped_by_investable ? '已限制目标' : '未触发' },
+              ]}
+            />
+          </div>
+        </Card>
+      </div>
+
+      <Card
+        title="核心层建议单"
+        subtitle={`仅核心层 ETF；持仓感知、先卖后买、100 份取整、T+1 执行。成交日 ${data?.rebalance?.trade_date || '—'}（${data?.rebalance?.trade_date_source || '—'}）`}
+        actions={
+          data?.latest_run?.id ? (
+            <span className="small muted">日志 #{data.latest_run.id} · {fmtTime(data.latest_run.generated_at)}</span>
+          ) : (
+            <span className="small muted">未落库（仅实时预览）</span>
+          )
+        }
+      >
+        {orders.length === 0 ? (
+          <div className="state-box state-empty">
+            <div className="empty-title">本期无核心调仓建议单</div>
+            <div className="empty-hint">
+              {data?.orders_skipped_reason || (data?.rebalance?.in_rebalance_window ? '目标与持仓在带宽内，维持现有配置。' : '当前不在季度再平衡窗口内，窗口外仅允许风险递减卖出。')}
+            </div>
+          </div>
+        ) : (
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>方向</th><th>代码</th><th>名称</th><th className="num">份额</th><th className="num">参考价</th>
+                  <th className="num">金额</th><th className="num">费用</th><th>执行</th><th>原因</th>
+                  {data?.latest_run?.id && <th>反馈</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {orders.map((o: any, idx: number) => (
+                  <tr key={`${o.code}-${o.side}-${idx}`}>
+                    <td><Badge tone={o.side === 'buy' ? 'good' : 'warn'}>{o.side === 'buy' ? '买入' : '卖出'}</Badge></td>
+                    <td className="mono">{o.code}</td>
+                    <td className="strong">{o.name}</td>
+                    <td className="num">{Number(o.shares).toLocaleString('zh-CN')}</td>
+                    <td className="num">{fmtNum(o.price, 4)}</td>
+                    <td className="num">{fmtMoney(o.notional)}</td>
+                    <td className="num">{fmtMoney(o.fee)}</td>
+                    <td>{fmtDate(o.trade_date)}</td>
+                    <td className="wrap small muted">{o.reason}</td>
+                    {data?.latest_run?.id && (
+                      <td>
+                        <div className="row" style={{ gap: 4 }}>
+                          <button className="btn btn-sm" onClick={() => feedback(o.code, 'executed')}>已执行</button>
+                          <button className="btn btn-sm" onClick={() => feedback(o.code, 'deferred')}>暂缓</button>
+                          <button className="btn btn-sm" onClick={() => feedback(o.code, 'skipped')}>跳过</button>
+                        </div>
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {skipped.length > 0 && (
+          <details style={{ marginTop: 12 }}>
+            <summary className="small muted" style={{ cursor: 'pointer' }}>跳过项 {skipped.length} 条</summary>
+            <div className="table-wrap" style={{ marginTop: 8 }}>
+              <table className="table compact">
+                <thead><tr><th>代码</th><th>方向</th><th>原因</th></tr></thead>
+                <tbody>
+                  {skipped.map((s: any, i: number) => (
+                    <tr key={i}><td className="mono">{s.code}</td><td>{s.side}</td><td>{s.reason}</td></tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </details>
+        )}
+      </Card>
+
+      <div className="grid grid-main">
+        <Card title="决策诊断与解释" subtitle="每条结论均可追溯到信号、预算、护栏与调仓约束">
+          <details open>
+            <summary className="small muted" style={{ cursor: 'pointer', marginBottom: 8 }}>原因链（{data?.reasons?.length || 0} 条）</summary>
+            <div className="stack" style={{ gap: 6 }}>
+              {(data?.reasons || []).map((r: string, i: number) => (
+                <div key={i} className="small" style={{ padding: '4px 0', borderBottom: '1px dashed #ece6d9' }}>{r}</div>
               ))}
             </div>
-          ) : <p className="muted">无阻断项。</p>}
-        </details>
-        <details className="table-details">
-          <summary>展开警告 warnings（{qualityWarnings.length}）</summary>
-          {qualityWarnings.length ? (
-            <div className="advice-list">
-              {qualityWarnings.map((item: any, index: number) => (
-                <div className="advice-item" key={`${item.code || 'warning'}-${index}`}><span>{String(index + 1).padStart(2, '0')}</span><p>{asText(item.message)}</p></div>
-              ))}
+          </details>
+          {data?.valuation_incomplete?.any && (
+            <div className="warn-box" style={{ marginTop: 12 }}>
+              估值不完整：核心缺价 {data.valuation_incomplete.core_missing_prices?.join('、') || '无'}；非核心缺价 {data.valuation_incomplete.non_core_missing_prices?.join('、') || '无'}
             </div>
-          ) : <p className="muted">无警告项。</p>}
-        </details>
-        <details className="table-details" open={conflictBlockers.length > 0}>
-          <summary>配置冲突 blocker（{conflictBlockers.length}）</summary>
-          {conflictBlockers.length ? (
-            <div className="advice-list">{conflictBlockers.map((item: any, index: number) => <div className="advice-item" key={index}><span>阻断</span><p>{asText(item.message)}</p></div>)}</div>
-          ) : <p className="muted">无 blocker 级配置冲突。</p>}
-        </details>
-        <details className="table-details">
-          <summary>配置冲突 warning（{conflictWarnings.length}）</summary>
-          {conflictWarnings.length ? (
-            <div className="advice-list">{conflictWarnings.map((item: any, index: number) => <div className="advice-item" key={index}><span>警告</span><p>{asText(item.message)}</p></div>)}</div>
-          ) : <p className="muted">无 warning 级配置冲突。</p>}
-        </details>
-        <JsonDetails data={{ data_quality: dq, config_conflicts: conflicts, valuation_incomplete: valuation }} title="查看质量与配置原始数据" />
-      </Panel>
+          )}
+        </Card>
+
+        <Card title="最近决策日志" subtitle="重新计算生成新快照，不改写历史记录">
+          {history.length === 0 ? (
+            <div className="small muted">尚无落库决策；点击「生成并落库」写入第一条快照。</div>
+          ) : (
+            <div className="table-wrap">
+              <table className="table compact">
+                <thead><tr><th>#</th><th>数据日</th><th>状态</th><th className="num">目标</th><th className="num">订单</th><th>生成时间</th></tr></thead>
+                <tbody>
+                  {history.map((h: any) => (
+                    <tr key={h.id}>
+                      <td className="mono">{h.id}</td>
+                      <td>{fmtDate(h.as_of)}</td>
+                      <td><Badge tone={statusTone(h.status)}>{h.status}</Badge></td>
+                      <td className="num">{fmtPct(h.equity_target)}</td>
+                      <td className="num">{h.orders_count}</td>
+                      <td className="small muted">{fmtTime(h.generated_at)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+      </div>
     </div>
-
-    <Panel title="决策依据与说明" subtitle={`共 ${(snapshot.reasons || []).length} 条可追溯原因；计算只读、不写库、不联网。`}>
-      {(snapshot.reasons || []).length ? (
-        <div className="advice-list">
-          {(snapshot.reasons || []).map((reason: string, index: number) => (
-            <div className="advice-item" key={index}><span>{String(index + 1).padStart(2, '0')}</span><p>{reason}</p></div>
-          ))}
-        </div>
-      ) : <Empty title="暂无决策说明" />}
-    </Panel>
-
-    <footer className="disclaimer">仅用于个人记录与研究，不构成投资建议；调仓建议单不执行交易、不下发券商。</footer>
-  </>
+  )
 }

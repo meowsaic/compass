@@ -1,18 +1,17 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
-export default defineConfig(({ mode }) => ({
+export default defineConfig({
   plugins: [react()],
-  base: mode === 'snapshot' ? './' : '/',
-  publicDir: mode === 'snapshot' ? 'snapshot-public' : 'public',
+  base: '/',
   server: {
     port: 5173,
     proxy: { '/api': 'http://127.0.0.1:8765' },
   },
   build: {
-    outDir: mode === 'snapshot' ? 'dist-snapshot' : 'dist',
+    outDir: 'dist',
     sourcemap: false,
-    chunkSizeWarningLimit: 1200,
+    chunkSizeWarningLimit: 1400,
     rollupOptions: {
       output: {
         manualChunks: {
@@ -22,4 +21,4 @@ export default defineConfig(({ mode }) => ({
       },
     },
   },
-}))
+})

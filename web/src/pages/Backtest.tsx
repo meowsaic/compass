@@ -1,147 +1,391 @@
-import { useMemo, useState } from 'react'
-import { api, fmt, pct, shortDate, SNAPSHOT } from '../api'
-import { DataTable, Empty, ErrorBox, LineChart, Loading, Metric, PageHeader, Panel, Status, usePolling, type ChartOption } from '../components'
+import { useEffect, useMemo, useState } from 'react'
+import { api, fmtDate, fmtMoney, fmtNum, fmtPct, fmtTime } from '../api'
+import { Badge, Card, EChart, EmptyState, ErrorBox, KeyValue, Loading, Stat } from '../components'
 
-function metricRows(metrics: Record<string, any> = {}) {
-  return Object.entries(metrics).map(([name, m]) => ({ name, ...m }))
-}
+const SEGMENTS = [
+  { id: 'full', label: '全样本' },
+  { id: 'design', label: '设计期' },
+  { id: 'validation', label: '验证期' },
+]
 
-export default function Backtest() {
-  const { data, error, loading, reload } = usePolling(() => api.get<any>('/api/backtest'), [])
-  const [running, setRunning] = useState(false)
-  const [message, setMessage] = useState('')
-  const bt = data?.backtest || {}
-  const info = data?.info
-  const currentHash = data?.config_hash
-  const engineNow = data?.engine_version || info?.engine_version
-  const staleConfig = Boolean(bt.config_hash && currentHash && bt.config_hash !== currentHash)
-  const staleEngine = Boolean(bt.engine_version && engineNow && bt.engine_version !== engineNow)
-  const choice = bt.choice
-  const full = bt.full_metrics?.[choice] || {}
-  const valid = bt.validation_metrics?.[choice] || {}
-  const design = bt.design_metrics?.[choice] || {}
-  const years = Object.entries(bt.yearly || {}).map(([year, value]) => ({ year, value: value as number })).sort((a, b) => b.year.localeCompare(a.year))
-  const weekly = bt.weekly || {}
-  const weeklyRows: any[] = weekly.returns || []
-  const weeklyChart = useMemo(() => {
-    let strategy = 1, bench = 1, hs300 = 1, peak = 1
-    return weeklyRows.map((r: any) => {
-      strategy *= 1 + Number(r['简版-季度'] ?? 0)
-      bench *= 1 + Number(r['60/40'] ?? 0)
-      hs300 *= 1 + Number(r['沪深300'] ?? 0)
-      peak = Math.max(peak, strategy)
-      return { date: r.date, strategy, bench, hs300, drawdown: (strategy / peak - 1) * 100 }
-    })
-  }, [weeklyRows])
-  const weeklyMetrics = weekly.metrics?.['简版-季度'] || {}
-  const weeklyMaxDrawdown = weeklyRows.length && Number.isFinite(weekly.max_drawdown) ? weekly.max_drawdown : null
-  const weeklyValidationMaxDrawdown = useMemo(() => {
-    const start = bt.validation_period?.[0]
-    if (!start) return null
-    const rows = weeklyRows.filter((r: any) => r.date >= start)
-    if (rows.length < 2) return null
-    let nav = 1, peak = 1, maxdd = 0
-    // 首个周收盘作为验证期基线，避免把验证期开始前的部分周收益算进来。
-    for (let i = 1; i < rows.length; i++) {
-      nav *= 1 + Number(rows[i]['简版-季度'] ?? 0)
-      peak = Math.max(peak, nav)
-      maxdd = Math.min(maxdd, nav / peak - 1)
-    }
-    return maxdd
-  }, [weeklyRows, bt.validation_period])
-  const weeklyNavOption: ChartOption = useMemo(() => ({
-    backgroundColor: 'transparent',
-    tooltip: { trigger: 'axis' },
-    legend: { data: ['策略', '60/40', '沪深300'], textStyle: { color: '#94a3b8' }, top: 0 },
-    grid: { left: 56, right: 24, top: 38, bottom: 40 },
-    xAxis: { type: 'category', data: weeklyChart.map(r => r.date), axisLine: { lineStyle: { color: '#334155' } }, axisLabel: { hideOverlap: true } },
-    yAxis: { type: 'value', name: '净值', scale: true, splitLine: { lineStyle: { color: '#1e293b' } } },
-    series: [
-      { name: '策略', type: 'line', data: weeklyChart.map(r => r.strategy), showSymbol: false, lineStyle: { width: 2, color: '#d6a85f' }, areaStyle: { opacity: 0.06, color: '#d6a85f' } },
-      { name: '60/40', type: 'line', data: weeklyChart.map(r => r.bench), showSymbol: false, lineStyle: { width: 1.6, color: '#5ea99b' } },
-      { name: '沪深300', type: 'line', data: weeklyChart.map(r => r.hs300), showSymbol: false, lineStyle: { width: 1.6, color: '#94a3b8' } },
-    ],
-  }), [weeklyChart])
-  const weeklyDrawdownOption: ChartOption = useMemo(() => ({
-    backgroundColor: 'transparent',
-    tooltip: { trigger: 'axis', valueFormatter: (v: any) => `${fmt(v, 2)}%` },
-    grid: { left: 56, right: 24, top: 24, bottom: 36 },
-    xAxis: { type: 'category', data: weeklyChart.map(r => r.date), axisLine: { lineStyle: { color: '#334155' } }, axisLabel: { hideOverlap: true } },
-    yAxis: { type: 'value', name: '回撤 %', max: 0, splitLine: { lineStyle: { color: '#1e293b' } } },
-    series: [{ name: '策略回撤', type: 'line', data: weeklyChart.map(r => r.drawdown), showSymbol: false, lineStyle: { width: 1.6, color: '#c8756d' }, areaStyle: { opacity: 0.12, color: '#c8756d' } }],
-  }), [weeklyChart])
+export default function BacktestPage() {
+  const [payload, setPayload] = useState<any>(null)
+  const [info, setInfo] = useState<any>(null)
+  const [history, setHistory] = useState<any[]>([])
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [taskMsg, setTaskMsg] = useState('')
+  const [loaded, setLoaded] = useState(false)
 
-  async function runBacktest() {
-    setRunning(true); setMessage('')
+  const load = async () => {
+    setErr('')
     try {
-      const task = await api.post<any>('/api/tasks/backtest')
-      for (let i = 0; i < 1800; i++) {
-        await new Promise(r => setTimeout(r, 1000))
-        const current = await api.get<any>(`/api/tasks/${task.id}`)
-        setMessage(current.message || '回测运行中')
-        if (current.status === 'completed') { reload(); return }
-        if (current.status === 'failed') throw new Error(current.error?.message || '回测失败')
-      }
-    } catch (e) { setMessage(e instanceof Error ? e.message : String(e)) } finally { setRunning(false) }
+      const data = await api('/api/backtest')
+      setPayload(data.backtest)
+      setInfo(data.info)
+      setHistory(data.history || [])
+      setLoaded(true)
+    } catch (e: any) {
+      setErr(e.message || '加载失败')
+      setLoaded(true)
+    }
   }
-  if (loading && !data) return <Loading />
-  if (error) return <ErrorBox error={error} onRetry={reload} />
-  if (!choice) return <><PageHeader eyebrow="BACKTEST / 回测" description="回测需要完整的本地长历史面板。" /><Empty title="缺少回测产物" detail={SNAPSHOT ? '当前快照未包含回测结果。' : undefined} action={!SNAPSHOT && <button className="button primary" disabled={running} onClick={runBacktest}>{running ? '运行中…' : '运行主回测'}</button>} />{message && <p>{message}</p>}</>
-  return <>
-    <PageHeader eyebrow="BACKTEST / 回测研究" description="净费后月度回测，季度调仓；附周频净值与回撤曲线。" actions={!SNAPSHOT && <button className="button primary" disabled={running} onClick={runBacktest}>{running ? '回测运行中…' : '重新运行主回测'}</button>} />
-    {SNAPSHOT && <div className="notice info">以下为已导出的历史回测产物，不能在静态快照中重新计算。</div>}
-    {message && <div className="notice info">{message}</div>}
-    <div className="notice warn">产物生成 {shortDate(bt.generated_at)} · 数据截至 {shortDate(bt.data_as_of)} · 配置 {bt.config_version} · 引擎 {bt.engine_version || info?.engine_version || '旧版本'}。</div>
-    {staleConfig && <div className="notice warn">当前策略配置已变化：回测指纹 {String(bt.config_hash).slice(0, 12)} ≠ 当前 {String(currentHash).slice(0, 12)}。</div>}
-    {staleEngine && <div className="notice warn">回测由旧引擎 {bt.engine_version} 生成，当前引擎 {engineNow}。</div>}
-    <div className="metric-grid">
-      <Metric label="全样本年化" value={pct(full.cagr, 2)} note={`${bt.start} → ${bt.end} · ${full.months || '—'} 个月`} />
-      <Metric label={weeklyMaxDrawdown == null ? '最大回撤' : '最大回撤（周频）'} value={pct(weeklyMaxDrawdown ?? full.max_drawdown, 2)} note={weeklyMaxDrawdown == null ? '月末净值口径（旧产物无周频）' : `周频净值口径 · 月频 ${pct(full.max_drawdown, 2)} 对照`} tone="bad" />
-      <Metric label="Sharpe" value={fmt(full.sharpe, 2)} note={`Calmar ${fmt(full.calmar, 2)}`} />
-      <Metric label="验证期年化" value={pct(valid.cagr, 2)} note={`${bt.validation_period?.[0] || '—'} 起`} />
-      <Metric label={weeklyValidationMaxDrawdown == null ? '验证期回撤' : '验证期回撤（周频）'} value={pct(weeklyValidationMaxDrawdown ?? valid.max_drawdown, 2)} note={weeklyValidationMaxDrawdown == null ? `Sharpe ${fmt(valid.sharpe, 2)} · 月频口径` : `Sharpe ${fmt(valid.sharpe, 2)} · 周频净值口径`} />
-    </div>
-    <Panel title="周频净值与回撤" subtitle={weeklyRows.length ? `${weekly.start} → ${weekly.end} · 周频年化 ${pct(weeklyMetrics.cagr, 2)} · 周频最大回撤 ${pct(weekly.max_drawdown, 2)} · ${weekly.note || ''}` : '当前回测产物没有周频曲线。'}>
-      {weeklyRows.length ? <>
-        <LineChart option={weeklyNavOption} ariaLabel="周频净值曲线" />
-        <div style={{ height: 10 }} />
-        <LineChart option={weeklyDrawdownOption} ariaLabel="周频回撤曲线" height={220} />
-        <details className="table-details"><summary>查看周频净值数值表（最近 60 期）</summary><DataTable rows={[...weeklyChart].reverse().slice(0, 60)} rowKey={(r: any) => r.date} columns={[
-          { key: 'date', label: '周频日期' },
-          { key: 'strategy', label: '策略净值', align: 'right', render: (r: any) => fmt(r.strategy, 4) },
-          { key: 'bench', label: '60/40', align: 'right', render: (r: any) => fmt(r.bench, 4) },
-          { key: 'hs300', label: '沪深300', align: 'right', render: (r: any) => fmt(r.hs300, 4) },
-          { key: 'drawdown', label: '策略回撤', align: 'right', render: (r: any) => pct(r.drawdown / 100, 2) },
-        ]} /></details>
-      </> : <div className="notice warn">旧产物没有周频数据。</div>}
-    </Panel>
-    <Panel title="分阶段与基准" subtitle="全部为同一净费后口径。">
-      <DataTable rows={[...metricRows(bt.full_metrics).map(x => ({ ...x, period: '全样本' })), ...metricRows(bt.design_metrics).map(x => ({ ...x, period: '设计期' })), ...metricRows(bt.validation_metrics).map(x => ({ ...x, period: '验证期' }))]} rowKey={r => `${r.period}-${r.name}`} maxHeight={480} columns={[
-        { key: 'period', label: '区间' }, { key: 'name', label: '组合/基准' },
-        { key: 'cagr', label: '年化', align: 'right', render: (r: any) => pct(r.cagr, 2) },
-        { key: 'max_drawdown', label: '最大回撤', align: 'right', render: (r: any) => pct(r.max_drawdown, 2) },
-        { key: 'vol', label: '波动', align: 'right', render: (r: any) => pct(r.vol, 2) },
-        { key: 'sharpe', label: 'Sharpe', align: 'right', render: (r: any) => fmt(r.sharpe, 2) },
-        { key: 'calmar', label: 'Calmar', align: 'right', render: (r: any) => fmt(r.calmar, 2) },
-      ]} />
-    </Panel>
-    <div className="grid two-one">
-      <Panel title="年度收益" subtitle="策略主序列的自然年度收益；不足完整年度时按实际月份。"><DataTable rows={years} rowKey={y => y.year} columns={[{ key: 'year', label: '年度' }, { key: 'value', label: '收益率', align: 'right', render: (y: any) => <span className={y.value >= 0 ? 'positive' : 'negative'}>{pct(y.value, 2, true)}</span> }]} /></Panel>
-      <Panel title="计算假设与覆盖">
-        <div className="definition-list">
-          <div><span>配置起点</span><b>{bt.params?.config_start || '—'}</b></div>
-          <div><span>有效起点</span><b>{bt.start || '—'}</b></div>
-          <div><span>交易成本</span><b>{bt.params?.cost_rate == null ? '未记录' : `${pct(bt.params.cost_rate, 2)} / 单边`}</b></div>
-          <div><span>PE 来源</span><b>{bt.params?.pe_source || '—'}</b></div>
-          <div><span>股息假设</span><b>{bt.params?.cs_dividend_yield || '—'}</b></div>
-          <div><span>申万月数</span><b>{bt.data_coverage?.sw_months || '—'}</b></div>
-          <div><span>缺失引用</span><b>{bt.data_coverage?.missing_refs?.join(', ') || '无'}</b></div>
-          <div><span>数据指纹</span><b className="mono">{bt.data_fingerprint ? String(bt.data_fingerprint).slice(0, 12) : '—'}</b></div>
+
+  useEffect(() => { load() }, [])
+
+  const run = async () => {
+    setBusy(true)
+    setTaskMsg('正在提交回测任务…')
+    try {
+      let current = await api('/api/tasks/backtest', { method: 'POST' })
+      for (let i = 0; i < 240; i += 1) {
+        if (['completed', 'partial', 'failed'].includes(current.status)) break
+        await new Promise((resolve) => setTimeout(resolve, 1500))
+        current = await api(`/api/tasks/${current.id}`)
+        const log = current.logs?.length ? current.logs[current.logs.length - 1]?.message : ''
+        setTaskMsg(log || current.message || current.status)
+      }
+      if (current.status === 'failed') {
+        setErr(current.error?.message || '回测失败')
+      } else {
+        setTaskMsg('回测完成')
+        await load()
+      }
+    } catch (e: any) {
+      setErr(e.message || '回测失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const navOption = useMemo(() => {
+    const s = payload?.series
+    if (!s) return {}
+    const fmt = (v: number) => Number(v).toFixed(3)
+    return {
+      grid: { left: 56, right: 26, top: 36, bottom: 40 },
+      tooltip: { trigger: 'axis', valueFormatter: (v: any) => Number(v).toFixed(3) },
+      legend: { top: 0, textStyle: { fontSize: 11, color: '#756f62' } },
+      xAxis: { type: 'category', data: s.dates, axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: string) => v.slice(0, 7) } },
+      yAxis: { type: 'value', scale: true, axisLabel: { fontSize: 10, color: '#756f62' }, splitLine: { lineStyle: { color: '#eee7da' } } },
+      series: [
+        { name: '核心策略', type: 'line', showSymbol: false, data: s.nav.map(fmt), lineStyle: { color: '#0e6a5c', width: 2.2 }, z: 3 },
+        { name: '沪深300', type: 'line', showSymbol: false, data: s.benchmarks?.csi300?.nav?.map(fmt), lineStyle: { color: '#b9652a', width: 1.4 }, z: 1 },
+        { name: '60/40', type: 'line', showSymbol: false, data: s.benchmarks?.sixty_forty?.nav?.map(fmt), lineStyle: { color: '#3d7ea6', width: 1.4 }, z: 2 },
+      ],
+    }
+  }, [payload])
+
+  const ddOption = useMemo(() => {
+    const s = payload?.series
+    if (!s) return {}
+    const limit = Number(payload?.constraints?.max_drawdown_limit || 0.25) * 100
+    return {
+      grid: { left: 52, right: 26, top: 24, bottom: 36 },
+      tooltip: { trigger: 'axis', valueFormatter: (v: any) => `${Number(v).toFixed(2)}%` },
+      xAxis: { type: 'category', data: s.dates, axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: string) => v.slice(0, 7) } },
+      yAxis: { type: 'value', max: 0, axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: any) => `${v}%` }, splitLine: { lineStyle: { color: '#eee7da' } } },
+      series: [
+        {
+          name: '策略回撤',
+          type: 'line',
+          showSymbol: false,
+          data: s.drawdown.map((v: number) => Number((-v * 100).toFixed(2))),
+          lineStyle: { color: '#b03a32', width: 1.6 },
+          areaStyle: { color: 'rgba(176,58,50,0.12)' },
+          markLine: {
+            silent: true,
+            symbol: 'none',
+            data: [{ yAxis: -limit, label: { formatter: `硬线 -${limit}%`, fontSize: 10, color: '#b03a32' }, lineStyle: { color: '#b03a32', type: 'dashed', width: 1.2 } }],
+          },
+        },
+      ],
+    }
+  }, [payload])
+
+  const equityOption = useMemo(() => {
+    const s = payload?.series
+    if (!s) return {}
+    return {
+      grid: { left: 52, right: 26, top: 20, bottom: 36 },
+      tooltip: { trigger: 'axis', valueFormatter: (v: any) => `${Number(v).toFixed(1)}%` },
+      xAxis: { type: 'category', data: s.dates, axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: string) => v.slice(0, 7) } },
+      yAxis: { type: 'value', min: 0, max: 100, axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: any) => `${v}%` }, splitLine: { lineStyle: { color: '#eee7da' } } },
+      series: [
+        {
+          name: '核心权益仓位',
+          type: 'line',
+          showSymbol: false,
+          data: s.equity_weight.map((v: number) => Number((v * 100).toFixed(2))),
+          lineStyle: { color: '#0e6a5c', width: 1.6 },
+          areaStyle: { color: 'rgba(14,106,92,0.12)' },
+          markLine: {
+            silent: true,
+            symbol: 'none',
+            data: [{ yAxis: 80, label: { formatter: '上限 80%', fontSize: 10, color: '#756f62' }, lineStyle: { color: '#cec4b1', type: 'dashed' } }],
+          },
+        },
+      ],
+    }
+  }, [payload])
+
+  if (!loaded) return <Loading text="正在加载核心回测…" />
+  if (err && !payload) {
+    return (
+      <div className="stack">
+        <ErrorBox message={err} onRetry={load} />
+      </div>
+    )
+  }
+  if (!payload) {
+    return (
+      <div className="stack">
+        <div className="page-head">
+          <div>
+            <div className="eyebrow">CORE BACKTEST</div>
+            <h1>核心回测</h1>
+            <p className="sub">仅核心层场内 ETF + 现金；与实盘共用信号、预算、护栏与调仓领域函数；月末信号、T+1 执行、费用与手数完整模拟。</p>
+          </div>
         </div>
-        <details className="json-details"><summary>查看完整参数与数据覆盖</summary><pre>{JSON.stringify({ params: bt.params, data_coverage: bt.data_coverage, fees: bt.fees }, null, 2)}</pre></details>
-      </Panel>
+        {err && <ErrorBox message={err} />}
+        {taskMsg && <div className="info-box">{taskMsg}</div>}
+        <Card>
+          <EmptyState
+            title="尚无核心回测结果"
+            hint="点击运行将生成全样本 / 设计期 / 验证期指标，并与沪深300、60/40 对比；结果写入回测日志。"
+            action={<button className="btn btn-primary" onClick={run} disabled={busy}>{busy ? '回测运行中…' : '运行核心回测'}</button>}
+          />
+        </Card>
+      </div>
+    )
+  }
+
+  const m = payload.metrics || {}
+  const benchmarks = payload.benchmarks || {}
+  const stats = payload.stats || {}
+  const constraints = payload.constraints || {}
+  const full = m.full || {}
+  const validation = m.validation || {}
+
+  return (
+    <div className="stack">
+      <div className="page-head">
+        <div>
+          <div className="eyebrow">CORE BACKTEST</div>
+          <h1>核心回测</h1>
+          <p className="sub">
+            区间 {fmtDate(payload.start)} ~ {fmtDate(payload.end)} · 生成于 {fmtTime(payload.generated_at)} · 策略指纹 <span className="mono">{String(payload.policy_fingerprint || '').slice(0, 10)}</span>
+          </p>
+        </div>
+        <div className="head-actions">
+          {taskMsg && <span className="small muted">{taskMsg}</span>}
+          <button className="btn" onClick={load}>刷新</button>
+          <button className="btn btn-primary" onClick={run} disabled={busy}>{busy ? '回测运行中…' : '重新运行'}</button>
+        </div>
+      </div>
+      {err && <ErrorBox message={err} onRetry={load} />}
+
+      <Card className="hero">
+        <div className="hero-grid">
+          <div className="hero-target">
+            <div className="eyebrow">GATE CHECK · 回撤硬线 {fmtPct(constraints.max_drawdown_limit, 0)}</div>
+            <div className="big">{constraints.gate_passed ? '通过' : '未通过'}</div>
+            <div className="sub">
+              策略为生门检查：全样本与验证期最大回撤均需 ≤ {fmtPct(constraints.max_drawdown_limit, 0)}，且无约束违规。
+            </div>
+            <div className="row" style={{ marginTop: 10 }}>
+              <Badge tone={constraints.gate_passed ? 'good' : 'bad'}>{constraints.gate_passed ? '可进入默认入口' : '需调整参数'}</Badge>
+              <Badge>实际最大回撤 {fmtPct(constraints.max_drawdown_realized)}</Badge>
+            </div>
+          </div>
+          <div className="stat">
+            <div className="stat-label">全样本年化</div>
+            <div className="stat-value">{fmtPct(full.cagr)}</div>
+            <div className="stat-sub">最大回撤 {fmtPct(full.max_drawdown)} · Sharpe {fmtNum(full.sharpe)}</div>
+          </div>
+          <div className="stat">
+            <div className="stat-label">验证期年化</div>
+            <div className="stat-value">{fmtPct(validation.cagr)}</div>
+            <div className="stat-sub">最大回撤 {fmtPct(validation.max_drawdown)} · 平均权益 {fmtPct(validation.avg_equity_weight)}</div>
+          </div>
+          <div className="stat">
+            <div className="stat-label">对照基准（全样本）</div>
+            <div className="stat-value" style={{ fontSize: 19 }}>
+              沪深300 {fmtPct(benchmarks.csi300?.metrics?.full?.cagr)}
+            </div>
+            <div className="stat-sub">60/40 {fmtPct(benchmarks.sixty_forty?.metrics?.full?.cagr)} · 策略平均权益 {fmtPct(full.avg_equity_weight)}</div>
+          </div>
+        </div>
+      </Card>
+
+      {!constraints.gate_passed && (
+        <div className="bad-box">生门未通过：{(constraints.gate_failures || []).join('；') || '存在约束违规'}</div>
+      )}
+
+      <div className="grid grid-4">
+        <Stat label="成交笔数" value={stats.trades ?? '—'} sub={`未执行订单 ${stats.pending_unexecuted_orders ?? 0} · 跳过 ${stats.skipped_orders ?? 0}`} />
+        <Stat label="累计费用" value={fmtMoney(stats.total_fees)} sub={`年化换手 ${fmtNum(stats.annual_turnover, 2)}x`} />
+        <Stat label="护栏触发月份" value={stats.guardrail_active_months ?? 0} sub={`20%+ 硬约束月份 ${stats.breached_months ?? 0}`} tone={stats.guardrail_active_months > 0 ? 'warn' : undefined} />
+        <Stat label="再入场次数" value={stats.reentry_count ?? 0} sub="满足滞回、分数与最小间隔后每月 ≤ +10pp" />
+      </div>
+
+      <div className="grid grid-2">
+        <Card title="净值对比" subtitle="核心策略 vs 沪深300价格指数 vs 60/40（沪深300/现金，按月再平衡、无费用）" className="chart-card">
+          <EChart option={navOption} height={300} />
+        </Card>
+        <Card title="策略回撤路径" subtitle={`逐日组合净值回撤（资金流调整 TWR）；硬线 -${Math.round((constraints.max_drawdown_limit || 0.25) * 100)}%`} className="chart-card">
+          <EChart option={ddOption} height={300} />
+        </Card>
+      </div>
+
+      <div className="grid grid-main">
+        <Card title="核心权益仓位路径" subtitle="月末信号决定目标、T+1 执行；0–80% 约束由执行层逐笔校验" className="chart-card">
+          <EChart option={equityOption} height={260} />
+        </Card>
+        <Card title="分段指标对比" subtitle="全样本 / 设计期 / 验证期；验证期不参与调参">
+          <div className="table-wrap">
+            <table className="table compact">
+              <thead>
+                <tr><th>组合</th><th>区间</th><th className="num">CAGR</th><th className="num">波动</th><th className="num">Sharpe</th><th className="num">最大回撤</th><th className="num">Calmar</th></tr>
+              </thead>
+              <tbody>
+                {SEGMENTS.map((seg) => {
+                  const sm = m[seg.id] || {}
+                  return (
+                    <tr key={`s-${seg.id}`}>
+                      <td className="strong">核心策略</td><td>{seg.label}</td>
+                      <td className="num">{fmtPct(sm.cagr)}</td><td className="num">{fmtPct(sm.vol)}</td>
+                      <td className="num">{fmtNum(sm.sharpe)}</td><td className="num">{fmtPct(sm.max_drawdown)}</td><td className="num">{fmtNum(sm.calmar)}</td>
+                    </tr>
+                  )
+                })}
+                {['csi300', 'sixty_forty'].map((key) => {
+                  const b = benchmarks[key] || {}
+                  return SEGMENTS.map((seg, idx) => {
+                    const bm = b.metrics?.[seg.id] || {}
+                    return (
+                      <tr key={`${key}-${seg.id}`}>
+                        {idx === 0 && <td rowSpan={3} className="strong">{b.name}</td>}
+                        <td>{seg.label}</td>
+                        <td className="num">{fmtPct(bm.cagr)}</td><td className="num">{fmtPct(bm.vol)}</td>
+                        <td className="num">{fmtNum(bm.sharpe)}</td><td className="num">{fmtPct(bm.max_drawdown)}</td><td className="num">{fmtNum(bm.calmar)}</td>
+                      </tr>
+                    )
+                  })
+                })}
+              </tbody>
+            </table>
+          </div>
+          <div className="small muted" style={{ marginTop: 8 }}>
+            策略平均权益：全样本 {fmtPct(full.avg_equity_weight)} · 验证期 {fmtPct(validation.avg_equity_weight)}；0% 仓位月份占比 {fmtPct(full.pct_months_zero_equity, 0)}，满仓 80% 月份占比 {fmtPct(full.pct_months_cap_equity, 0)}。
+          </div>
+        </Card>
+      </div>
+
+      <div className="grid grid-2">
+        <Card title="策略年度收益" subtitle="按自然年复利；仅展示已完整经历年度或截至最新">
+          <div className="table-wrap">
+            <table className="table compact">
+              <thead><tr><th>年度</th><th className="num">策略收益</th></tr></thead>
+              <tbody>
+                {Object.entries(full.yearly_returns || {}).map(([year, ret]: [string, any]) => (
+                  <tr key={year}><td>{year}</td><td className={`num ${ret >= 0 ? 'tone-good' : 'tone-bad'}`}>{fmtPct(ret)}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+        <Card title="假设与约束检查" subtitle="结果依赖以下口径；敏感性测试见策略探索报告">
+          <div className="stack" style={{ gap: 10 }}>
+            <div className={constraints.violations?.length ? 'bad-box' : 'info-box'}>
+              约束违规：{constraints.violations?.length ? JSON.stringify(constraints.violations) : '无（无负现金、无卖超、权益仓位处于 0–80%）'}
+            </div>
+            <KeyValue
+              items={[
+                { label: '价格代理', value: payload.assumptions?.price_proxy?.slice(0, 46) + '…' },
+                { label: '费率假设', value: `年化代理费 ${fmtPct(payload.assumptions?.proxy_fee_annual)} + 成交费率 ${fmtPct(payload.assumptions?.fee_rate, 2)} / 成本倍数 ${payload.assumptions?.cost_multiplier ?? 1}` },
+                { label: '执行与结算', value: '月末收盘生成 → 下一交易日收盘执行（T+1）' },
+                { label: '现金收益', value: fmtPct(payload.assumptions?.cash_yield) },
+                { label: '护栏来源', value: payload.assumptions?.drawdown_source },
+                { label: '初始资金', value: fmtMoney(payload.initial_capital) },
+              ]}
+            />
+            <details>
+              <summary className="small muted" style={{ cursor: 'pointer' }}>数据口径说明（{payload.data_notes?.length || 0} 条）</summary>
+              <ul className="small muted" style={{ margin: '8px 0 0', paddingLeft: 18 }}>
+                {(payload.data_notes || []).map((n: string, i: number) => <li key={i}>{n}</li>)}
+              </ul>
+            </details>
+          </div>
+        </Card>
+      </div>
+
+      <Card title="月末决策轨迹（最近 14 期）" subtitle="每期记录风险分数、回撤、护栏、目标与执行目标；点击可查看完整 JSON 产物">
+        <div className="table-wrap">
+          <table className="table compact">
+            <thead>
+              <tr><th>决策日</th><th className="num">风险分数</th><th className="num">组合回撤</th><th>护栏</th><th className="num">预算目标</th><th className="num">执行目标</th><th className="num">当前权益</th><th className="num">订单</th><th>再入场</th></tr>
+            </thead>
+            <tbody>
+              {(payload.decisions || []).slice(-14).reverse().map((d: any) => (
+                <tr key={d.date}>
+                  <td>{fmtDate(d.date)}</td>
+                  <td className="num">{fmtNum(d.risk_score, 3)}</td>
+                  <td className="num">{fmtPct(d.drawdown)}</td>
+                  <td><Badge tone={d.guardrail_level > 0 ? 'bad' : d.guardrail_status === 'unavailable' ? 'warn' : 'good'}>{d.guardrail_status === 'ok' && !d.guardrail_level ? '正常' : d.guardrail_level ? `L${d.guardrail_level}` : d.guardrail_status}</Badge></td>
+                  <td className="num">{fmtPct(d.budget_target)}</td>
+                  <td className="num strong">{fmtPct(d.execution_target)}</td>
+                  <td className="num">{fmtPct(d.current_equity)}</td>
+                  <td className="num">{d.orders_count}</td>
+                  <td className="small">{d.reentry_status}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      <Card title="成交记录（最近 20 笔）" subtitle={`共 ${payload.trades?.length || 0} 笔；费用计入净值，卖出回款 T+1 可用`}>
+        {(payload.trades || []).length ? (
+          <div className="table-wrap">
+            <table className="table compact">
+              <thead><tr><th>日期</th><th>方向</th><th>代码</th><th className="num">份额</th><th className="num">价格</th><th className="num">金额</th><th className="num">费用</th><th>原因</th></tr></thead>
+              <tbody>
+                {payload.trades.slice(-20).reverse().map((t: any, i: number) => (
+                  <tr key={i}>
+                    <td>{fmtDate(t.date)}</td>
+                    <td><Badge tone={t.side === 'buy' ? 'good' : 'warn'}>{t.side === 'buy' ? '买入' : '卖出'}</Badge></td>
+                    <td className="mono">{t.code}</td>
+                    <td className="num">{Number(t.shares).toLocaleString('zh-CN')}</td>
+                    <td className="num">{fmtNum(t.price, 4)}</td>
+                    <td className="num">{fmtMoney(t.notional)}</td>
+                    <td className="num">{fmtMoney(t.fee)}</td>
+                    <td className="small muted">{t.reason}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : <div className="small muted">区间内没有成交。</div>}
+      </Card>
+
+      {history.length > 0 && (
+        <Card title="回测日志" subtitle="每次运行写入 backtest_runs，不改写历史">
+          <div className="table-wrap">
+            <table className="table compact">
+              <thead><tr><th>#</th><th>生成时间</th><th>数据截止</th><th>策略指纹</th></tr></thead>
+              <tbody>
+                {history.map((h: any) => (
+                  <tr key={h.id}>
+                    <td className="mono">{h.id}</td><td>{fmtTime(h.generated_at)}</td><td>{fmtDate(h.data_as_of)}</td>
+                    <td className="mono small">{String(h.policy_hash || '').slice(0, 12)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
     </div>
-    <Panel title="调仓频率与换手" subtitle="换手为双边绝对权重变化合计的均值。"><DataTable rows={Object.entries(bt.frequency || {}).map(([name, value]) => ({ name, ...(value as any) }))} rowKey={r => r.name} columns={[{ key: 'name', label: '频率' }, { key: 'cagr', label: '年化', align: 'right', render: (r: any) => pct(r.cagr, 2) }, { key: 'max_drawdown', label: '回撤', align: 'right', render: (r: any) => pct(r.max_drawdown, 2) }, { key: 'sharpe', label: 'Sharpe', align: 'right', render: (r: any) => fmt(r.sharpe, 2) }, { key: 'annual_turnover', label: '年换手', align: 'right', render: (r: any) => pct(r.annual_turnover, 1) }]} /></Panel>
-    <Panel title="运行历史" subtitle="每次计算保留配置指纹、数据截止和产物版本。"><DataTable rows={data?.history || []} rowKey={h => h.id} columns={[{ key: 'id', label: '#' }, { key: 'generated_at', label: '生成时间' }, { key: 'data_as_of', label: '数据截至' }, { key: 'config_version', label: '配置' }, { key: 'config_hash', label: '指纹', render: (h: any) => <span className="mono">{String(h.config_hash || '—').slice(0, 12)}</span> }, { key: 'engine_version', label: '引擎' }]} /></Panel>
-  </>
+  )
 }

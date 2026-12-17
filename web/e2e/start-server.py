@@ -20,7 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PORT = int(os.environ.get("COMPASS_E2E_PORT", "8766"))
 FORMAL_DB = Path(os.environ.get("COMPASS_E2E_DB") or ROOT / "data" / "compass.db").resolve()
-CONFIG = Path(os.environ.get("COMPASS_E2E_CONFIG") or ROOT / "config.json").resolve()
+CONFIGS = Path(os.environ.get("COMPASS_E2E_CONFIGS") or ROOT / "configs").resolve()
 
 
 def _copy_database(src: Path, dst: Path) -> None:
@@ -62,16 +62,16 @@ def main() -> int:
         print(f"[e2e] {reason}", file=sys.stderr, flush=True)
         _serve_stub(reason)
         return 0
-    if not CONFIG.exists():
-        print(f"[e2e] 缺少配置 {CONFIG}，无法启动 E2E 服务", file=sys.stderr, flush=True)
+    if not CONFIGS.is_dir():
+        print(f"[e2e] 缺少配置目录 {CONFIGS}，无法启动 E2E 服务", file=sys.stderr, flush=True)
         return 1
 
     work = Path(tempfile.mkdtemp(prefix="compass-e2e-"))
     atexit.register(shutil.rmtree, work, True)
     db_copy = work / "compass.db"
-    config_copy = work / "config.json"
+    config_copy = work / "configs"
     _copy_database(FORMAL_DB, db_copy)
-    shutil.copy2(CONFIG, config_copy)
+    shutil.copytree(CONFIGS, config_copy)
 
     cmd = [
         sys.executable,

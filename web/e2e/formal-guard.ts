@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -7,15 +7,20 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '../..')
 const formalDb = resolve(root, 'data/compass.db')
+const configsDir = resolve(root, 'configs')
 
-/** 正式文件：E2E 期间必须逐字节不变；WAL/SHM 若存在也必须一并守卫。 */
+/** 正式文件：E2E 期间必须逐字节不变；configs 六域与 WAL/SHM 一并守卫。 */
 export function formalFiles(): string[] {
-  const files = [resolve(root, 'config.json'), formalDb]
+  const files: string[] = [formalDb]
+  if (existsSync(configsDir)) {
+    for (const name of readdirSync(configsDir).filter((item) => item.endsWith('.json')).sort()) {
+      files.push(join(configsDir, name))
+    }
+  }
   for (const suffix of ['-wal', '-shm']) {
     const file = `${formalDb}${suffix}`
     if (existsSync(file)) files.push(file)
   }
-  // 全新克隆可能还没有 data/compass.db；不存在就不参与哈希，出现新文件仍会被发现。
   return files.filter(existsSync)
 }
 

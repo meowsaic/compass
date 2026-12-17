@@ -1,0 +1,417 @@
+import { useEffect, useMemo, useState } from 'react'
+import { api, fmtDate, fmtNum, fmtPct, fmtPctRaw, fmtSigned, fmtTime, fmtYi, stanceTone, statusTone } from '../api'
+import { Badge, Card, EChart, ErrorBox, KeyValue, Loading, Progress, Stat, Tabs } from '../components'
+
+const COMP_LABELS: Record<string, string> = {
+  valuation: '估值',
+  trend: '趋势',
+  relative_strength: '相对强弱',
+  flow: '资金流',
+}
+
+const GROUP_LABELS: Record<string, string> = {
+  dividend_value: '红利低波 / 价值',
+  industry: '行业',
+  theme: '主题',
+}
+
+const RANGE_OPTIONS = [
+  { value: '1y', label: '近 1 年' },
+  { value: '3y', label: '近 3 年' },
+  { value: '5y', label: '近 5 年' },
+  { value: 'all', label: '全部' },
+]
+
+const GRAN_OPTIONS = [
+  { value: 'day', label: '日' },
+  { value: 'week', label: '周' },
+  { value: 'month', label: '月' },
+]
+
+function FallbackCheck({ item }: { item: any }) {
+  const components = item.components || {}
+  return (
+    <div className="adv-comp">
+      {['valuation', 'trend', 'relative_strength', 'flow'].map((key) => {
+        const c = components[key] || {}
+        return (
+          <div key={key}>
+            <div className="comp-label">{COMP_LABELS[key]}</div>
+            <div className="row" style={{ gap: 6 }}>
+              <span className="mono strong">{fmtNum(c.score, 3)}</span>
+              <Badge tone={statusTone(c.status === 'missing' ? 'unavailable' : c.status)}>{c.status === 'missing' ? '缺失' : (c.status || '—')}</Badge>
+            </div>
+            <Progress value={statusTone(c.status) === 'muted' ? null : c.score} tone={c.coverage >= 0.75 ? 'accent' : 'warn'} />
+            <div className="small muted" style={{ fontSize: 10.5 }}>覆盖 {fmtPct(c.coverage, 0)} · {fmtDate(c.data_date)}</div>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+function AdvisoryPanel() {
+  const [data, setData] = useState<any>(null)
+  const [err, setErr] = useState('')
+  const [group, setGroup] = useState('all')
+  const [stance, setStance] = useState('all')
+
+  useEffect(() => {
+    api('/api/advisory').then(setData).catch((e) => setErr(e.message || '加载失败'))
+  }, [])
+
+  if (err) return <ErrorBox message={err} />
+  if (!data) return <Loading text="正在计算建议层…" />
+
+  const items = (data.items || []).filter((it: any) => {
+    const g = it.exposure?.group || ''
+    if (group !== 'all' && g !== group) return false
+    if (stance !== 'all' && it.stance !== stance) return false
+    return true
+  })
+  const summary = data.summary || {}
+  const groups = Object.keys(summary.by_group || {})
+
+  return (
+    <div className="stack">
+      <div className="note-box">
+        建议层只给研究建议：<strong>不给目标权重、不进入核心回测、不生成核心订单</strong>。行业 / 主题与红利低波价值风格的波动、集中度和风格暴露高于核心宽基，额外风险由个人判断承担。
+      </div>
+      <div className="grid grid-5 grid-4">
+        <Stat label="覆盖条目" value={summary.total ?? '—'} sub={`观察名单 ${summary.watch_only ?? 0}`} />
+        <Stat label="关注" value={summary.attention ?? 0} tone="good" sub="分数 ≥ 0.60 且覆盖达标" />
+        <Stat label="观察" value={summary.observe ?? 0} sub="等待信号一致" />
+        <Stat label="暂不关注" value={summary.not_now ?? 0} tone="bad" sub="分数偏低" />
+        <Stat label="数据不足" value={summary.insufficient ?? 0} sub="覆盖不足或基准缺失" />
+      </div>
+
+      <div className="row between">
+        <div className="row">
+          <button className={`btn btn-sm ${group === 'all' ? 'btn-primary' : ''}`} onClick={() => setGroup('all')}>全部组</button>
+          {groups.map((g) => (
+            <button key={g} className={`btn btn-sm ${group === g ? 'btn-primary' : ''}`} onClick={() => setGroup(g)}>
+              {summary.by_group?.[g]?.name || GROUP_LABELS[g] || g} ({summary.by_group?.[g]?.total ?? 0})
+            </button>
+          ))}
+        </div>
+        <div className="row">
+          {['all', '关注', '观察', '暂不关注', '数据不足'].map((s) => (
+            <button key={s} className={`btn btn-sm ${stance === s ? 'btn-primary' : ''}`} onClick={() => setStance(s)}>{s === 'all' ? '全部态度' : s}</button>
+          ))}
+        </div>
+      </div>
+
+      <div className="adv-grid">
+        {items.map((item: any) => {
+          const exposure = item.exposure || {}
+          const vehicle = item.vehicle || {}
+          const primary = vehicle.primary
+          return (
+            <article key={exposure.id} className="adv-card">
+              <div className="adv-head">
+                <div>
+                  <div className="small muted">{GROUP_LABELS[exposure.group] || exposure.group} · {exposure.kind}</div>
+                  <h3 className="adv-name">{exposure.name}</h3>
+                </div>
+                <Badge tone={stanceTone(item.stance)}>{item.stance}</Badge>
+              </div>
+              <div className="row between">
+                <div>
+                  <span className="signal-score">{fmtNum(item.score, 3)}</span>
+                  <span className="small muted"> 综合分</span>
+                </div>
+                <div className="small muted">覆盖 {fmtPct(item.coverage, 0)} · {fmtDate(item.data_date)}</div>
+              </div>
+              <Progress value={item.score} tone={item.stance === '关注' ? 'good' : item.stance === '暂不关注' ? 'bad' : 'warn'} />
+              <FallbackCheck item={item} />
+              <div className="adv-reason">
+                {primary ? (
+                  <div className="row">
+                    <Badge tone="accent">主选 ETF</Badge>
+                    <span className="mono strong">{primary.code}</span>
+                    <span>{primary.name}</span>
+                    <span className="small muted">费率 {primary.fee_total_pct != null ? `${primary.fee_total_pct}%` : '—'} · AUM {primary.aum_yi != null ? `${primary.aum_yi} 亿` : '—'}</span>
+                  </div>
+                ) : (
+                  <div className="row"><Badge tone="muted">无合格主选 ETF</Badge><span className="small muted">候选 {vehicle.candidate_count ?? 0} · 拒绝 {vehicle.rejected_count ?? 0}</span></div>
+                )}
+              </div>
+              {item.reasons?.length > 0 && (
+                <ul className="adv-reason" style={{ margin: 0, paddingLeft: 16 }}>
+                  {item.reasons.slice(0, 3).map((r: string, i: number) => <li key={i}>{r}</li>)}
+                </ul>
+              )}
+              {item.risks?.length > 0 && (
+                <div className="adv-risk">风险：{item.risks.slice(0, 2).join('；')}</div>
+              )}
+              {item.diagnostic_only && <div className="warn-box small">历史 as_of 使用当前 ETF 快照（universe_pit=false），车辆选择仅作诊断。</div>}
+            </article>
+          )
+        })}
+      </div>
+      {items.length === 0 && <div className="state-box state-empty"><div className="empty-title">当前筛选下没有建议条目</div></div>}
+      {data.warnings?.length > 0 && (
+        <details>
+          <summary className="small muted" style={{ cursor: 'pointer' }}>系统提示 {data.warnings.length} 条</summary>
+          <div className="stack" style={{ gap: 4, marginTop: 8 }}>
+            {data.warnings.slice(0, 12).map((w: string, i: number) => <div key={i} className="small muted">• {w}</div>)}
+          </div>
+        </details>
+      )}
+    </div>
+  )
+}
+
+function FlowsPanel() {
+  const [range, setRange] = useState('3y')
+  const [granularity, setGranularity] = useState('week')
+  const [data, setData] = useState<any>(null)
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [taskMsg, setTaskMsg] = useState('')
+
+  const load = async (r = range, g = granularity) => {
+    setErr('')
+    try {
+      setData(await api(`/api/flows?range=${r}&granularity=${g}`))
+    } catch (e: any) {
+      setErr(e.message || '加载失败')
+    }
+  }
+
+  useEffect(() => { load(range, granularity) }, [range, granularity])
+
+  const refresh = async () => {
+    setBusy(true)
+    setTaskMsg('正在提交资金面刷新任务…')
+    try {
+      const task = await api('/api/tasks/flows', { method: 'POST' })
+      let current = task
+      for (let i = 0; i < 90; i += 1) {
+        if (current.status === 'completed' || current.status === 'partial' || current.status === 'failed') break
+        await new Promise((resolve) => setTimeout(resolve, 1200))
+        current = await api(`/api/tasks/${current.id}`)
+        setTaskMsg(current.message || current.status)
+      }
+      if (current.status === 'failed') setErr(current.error?.message || '刷新失败')
+      else setTaskMsg(`刷新${current.status === 'partial' ? '部分完成' : '完成'}`)
+      await load(range, granularity)
+    } catch (e: any) {
+      setErr(e.message || '刷新失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const marginOption = useMemo(() => {
+    const rows = data?.margin?.trend || []
+    return {
+      grid: { left: 56, right: 54, top: 26, bottom: 34 },
+      tooltip: { trigger: 'axis' },
+      legend: { top: 0, textStyle: { fontSize: 11, color: '#756f62' } },
+      xAxis: { type: 'category', data: rows.map((r: any) => fmtDate(r.date)), axisLabel: { fontSize: 10, color: '#756f62' } },
+      yAxis: [
+        { type: 'value', name: '余额(亿)', axisLabel: { fontSize: 10, color: '#756f62' }, splitLine: { lineStyle: { color: '#eee7da' } } },
+        { type: 'value', name: '担保比例(%)', axisLabel: { fontSize: 10, color: '#756f62' }, splitLine: { show: false } },
+      ],
+      series: [
+        { name: '两融余额', type: 'line', showSymbol: false, smooth: true, data: rows.map((r: any) => r.margin_balance), lineStyle: { color: '#0e6a5c', width: 2 }, areaStyle: { color: 'rgba(14,106,92,0.08)' } },
+        { name: '维持担保比例', type: 'line', yAxisIndex: 1, showSymbol: false, smooth: true, data: rows.map((r: any) => r.avg_guarantee_ratio), lineStyle: { color: '#b9652a', width: 1.6 } },
+      ],
+    }
+  }, [data])
+
+  const positionOption = useMemo(() => {
+    const rows = data?.fund_position?.trend || []
+    return {
+      grid: { left: 46, right: 20, top: 24, bottom: 34 },
+      tooltip: { trigger: 'axis' },
+      xAxis: { type: 'category', data: rows.map((r: any) => String(r.period).slice(0, 7)), axisLabel: { fontSize: 10, color: '#756f62' } },
+      yAxis: { type: 'value', name: '股票仓位(%)', min: 60, max: 92, axisLabel: { fontSize: 10, color: '#756f62' }, splitLine: { lineStyle: { color: '#eee7da' } } },
+      series: [
+        { name: '主动权益股票仓位', type: 'line', data: rows.map((r: any) => r.stock_pct), smooth: true, showSymbol: false, lineStyle: { color: '#0e6a5c', width: 2 }, areaStyle: { color: 'rgba(14,106,92,0.09)' } },
+      ],
+    }
+  }, [data])
+
+  if (err && !data) return <ErrorBox message={err} onRetry={() => load()} />
+  if (!data) return <Loading text="正在加载资金面…" />
+
+  const margin = data.margin || {}
+  const ml = margin.latest || {}
+  const nt = data.national_team || {}
+  const fp = data.fund_position || {}
+  const fpl = fp.latest || {}
+
+  return (
+    <div className="stack">
+      <div className="row between">
+        <div className="row">
+          <select className="input" value={range} onChange={(e) => setRange(e.target.value)}>
+            {RANGE_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+          </select>
+          <select className="input" value={granularity} onChange={(e) => setGranularity(e.target.value)}>
+            {GRAN_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+          </select>
+        </div>
+        <div className="row">
+          {taskMsg && <span className="small muted">{taskMsg}</span>}
+          <button className="btn" onClick={refresh} disabled={busy}>{busy ? '刷新中…' : '后台刷新资金面'}</button>
+        </div>
+      </div>
+      {err && <ErrorBox message={err} onRetry={() => load()} />}
+
+      <div className="grid grid-4">
+        <Stat label="两融余额" value={fmtYi(ml.margin_balance)} sub={`历史分位 ${fmtNum(margin.pct_all?.margin_balance, 0)}% · ${fmtDate(margin.as_of)}`} />
+        <Stat label="维持担保比例" value={ml.avg_guarantee_ratio != null ? `${fmtNum(ml.avg_guarantee_ratio, 1)}%` : '—'} sub={`历史分位 ${fmtNum(margin.pct_all?.avg_guarantee_ratio, 0)}%`} />
+        <Stat label="两融交易占比" value={ml.trade_amt_ratio != null ? `${fmtNum(ml.trade_amt_ratio, 2)}%` : '—'} sub={`历史分位 ${fmtNum(margin.pct_all?.trade_amt_ratio, 0)}%`} />
+        <Stat label="主动权益股票仓位" value={fpl.stock_pct != null ? `${fmtNum(fpl.stock_pct, 2)}%` : '—'} sub={`${fmtDate(fpl.period)} · 环比 ${fmtSigned(fpl.delta_pp, 2)}pp · 分位 ${fmtNum(fpl.pct_rank, 0)}%`} />
+      </div>
+
+      <div className="grid grid-2">
+        <Card title="两融趋势" subtitle="余额（亿）与维持担保比例（%）；仅作市场风险偏好参考，不进入核心信号">
+          {(margin.trend || []).length ? <EChart option={marginOption} height={260} /> : <div className="small muted">暂无可绘数据</div>}
+        </Card>
+        <Card title="主动权益基金股票仓位" subtitle={`最新报告期 ${fmtDate(fpl.period)} · 可用日 ${fmtDate(fpl.available_date)} · 覆盖 ${fpl.fund_count ?? '—'} 只 / ${fmtNum(fpl.coverage_pct, 0)}%`}>
+          {(fp.trend || []).length ? <EChart option={positionOption} height={260} /> : <div className="small muted">暂无趋势数据</div>}
+          <div className="row" style={{ marginTop: 8 }}>
+            {(fpl.by_type || []).map((t: any) => (
+              <span key={t.type} className="tag">{t.label}: {fmtNum(t.stock_pct, 1)}% ({fmtSigned(t.delta_pp, 1)}pp)</span>
+            ))}
+          </div>
+        </Card>
+      </div>
+
+      <Card title="宽基 ETF 份额流（国家队专题池）" subtitle={`份额×收盘价代理，非确认持仓；数据截至 ${fmtDate(nt.as_of?.view || nt.as_of?.shares)}`}>
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>指数组</th><th>类型</th><th className="num">份额(亿)</th><th className="num">估算市值(亿)</th>
+                <th className="num">5日净申购</th><th className="num">20日净申购</th><th className="num">60日净申购</th>
+                <th className="num">份额变化</th><th className="num">ETF 数</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(nt.groups || []).map((g: any) => (
+                <tr key={g.group}>
+                  <td className="strong">{g.group}</td>
+                  <td><Badge tone={g.kind === 'broad' ? 'accent' : 'copper'}>{g.kind === 'broad' ? '宽基' : g.kind || '其他'}</Badge></td>
+                  <td className="num">{fmtNum(g.shares_yi, 1)}</td>
+                  <td className="num">{fmtNum(g.value_yi, 1)}</td>
+                  <td className="num">{fmtSigned(g.net_5d_yi, 1)}</td>
+                  <td className="num">{fmtSigned(g.net_20d_yi, 1)}</td>
+                  <td className="num">{fmtSigned(g.net_60d_yi, 1)}</td>
+                  <td className="num">{g.chg_pct != null ? `${fmtSigned(g.chg_pct, 1)}%` : '—'}</td>
+                  <td className="num">{g.etf_count ?? '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="small muted" style={{ marginTop: 8 }}>
+          份额来自交易所日频披露；净申购 = 份额变化 × 收盘价（近似，不剔除其他资金）。该视图仅作参考，不改变核心权益预算。
+        </div>
+      </Card>
+    </div>
+  )
+}
+
+function FundIndustryPanel() {
+  const [data, setData] = useState<any>(null)
+  const [err, setErr] = useState('')
+
+  useEffect(() => {
+    api('/api/industry-position').then(setData).catch((e) => setErr(e.message || '加载失败'))
+  }, [])
+
+  const barOption = useMemo(() => {
+    const rows = (data?.latest?.rows || []).slice(0, 14)
+    return {
+      grid: { left: 86, right: 36, top: 12, bottom: 28 },
+      tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+      xAxis: { type: 'value', axisLabel: { fontSize: 10, color: '#756f62' }, splitLine: { lineStyle: { color: '#eee7da' } } },
+      yAxis: { type: 'category', inverse: true, data: rows.map((r: any) => r.name), axisLabel: { fontSize: 11, color: '#2f3a48' } },
+      series: [
+        {
+          name: '配置占比',
+          type: 'bar',
+          data: rows.map((r: any) => r.weight_pct),
+          barWidth: 11,
+          itemStyle: { color: '#0e6a5c', borderRadius: [0, 4, 4, 0] },
+          label: { show: true, position: 'right', fontSize: 10, color: '#756f62', formatter: (p: any) => `${Number(p.value).toFixed(1)}%` },
+        },
+      ],
+    }
+  }, [data])
+
+  if (err) return <ErrorBox message={err} />
+  if (!data) return <Loading text="正在加载主动基金行业配置…" />
+  const latest = data.latest || {}
+  const rows = latest.rows || []
+
+  return (
+    <div className="stack">
+      <div className="info-box">
+        主动权益基金（偏股混合 / 灵活配置 / 普通股票）行业配置：半年报/年报为全量口径，季报前十大为近似口径并标注；仅作机构行为背景展示，不进入核心配置。
+      </div>
+      <div className="grid grid-4">
+        <Stat label="最新报告期" value={fmtDate(latest.period)} sub={`可用日 ${fmtDate(latest.available_date)} · 距今 ${latest.age_days ?? '—'} 天`} />
+        <Stat label="覆盖基金" value={latest.fund_count ?? '—'} sub={`规模 ${fmtNum(latest.nav_yi, 0)} 亿`} />
+        <Stat label="口径" value={latest.scope === 'full' ? '半年报全量' : latest.scope === 'top10' ? '季报前十大' : (latest.scope || '—')} sub={`覆盖率 ${fmtNum(latest.coverage_pct, 1)}%`} />
+        <Stat label="样本期数" value={data.stored_periods ?? '—'} sub={`聚合来自主库 fund_industry_agg；长历史明细已冷归档`} />
+      </div>
+      <div className="grid grid-main">
+        <Card title="机构配置最高行业 Top 14" subtitle={`${fmtDate(latest.period)} · 占主动权益基金净值比`}>
+          {rows.length ? <EChart option={barOption} height={360} /> : <div className="small muted">{data.empty_reason || '暂无数据'}</div>}
+        </Card>
+        <Card title="行业配置明细" subtitle="含相对基准超配、历史分位与拥挤度">
+          <div className="table-wrap">
+            <table className="table compact">
+              <thead><tr><th>行业</th><th className="num">配置%</th><th className="num">环比pp</th><th className="num">分位%</th><th className="num">相对基准pp</th></tr></thead>
+              <tbody>
+                {rows.slice(0, 16).map((r: any) => (
+                  <tr key={r.code}>
+                    <td className="strong">{r.name}</td>
+                    <td className="num">{fmtNum(r.weight_pct, 2)}</td>
+                    <td className="num">{fmtSigned(r.delta_pp, 2)}</td>
+                    <td className="num">{fmtNum(r.pct_rank, 0)}</td>
+                    <td className="num">{fmtSigned(r.over_pp, 2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      </div>
+      {data.note && <div className="small muted">{data.note}</div>}
+    </div>
+  )
+}
+
+export default function ResearchPage() {
+  const [tab, setTab] = useState('advisory')
+  return (
+    <div className="stack">
+      <div className="page-head">
+        <div>
+          <div className="eyebrow">RESEARCH & FLOWS</div>
+          <h1>研究与资金面</h1>
+          <p className="sub">建议层、资金面与主动基金研究只做展示与参考，不改变核心权重、不生成核心订单、不进入核心回测。</p>
+        </div>
+      </div>
+      <Tabs
+        tabs={[
+          { id: 'advisory', label: '行业 / 风格建议层' },
+          { id: 'flows', label: '资金面：两融 · ETF · 基金仓位' },
+          { id: 'industry', label: '主动基金行业配置' },
+        ]}
+        active={tab}
+        onChange={setTab}
+      />
+      {tab === 'advisory' && <AdvisoryPanel />}
+      {tab === 'flows' && <FlowsPanel />}
+      {tab === 'industry' && <FundIndustryPanel />}
+    </div>
+  )
+}
