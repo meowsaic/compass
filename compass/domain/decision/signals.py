@@ -16,6 +16,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from compass.domain import pit
+
 logger = logging.getLogger(__name__)
 
 
@@ -30,61 +32,31 @@ def _clean_obs(
     lag_days: int = 0,
     scale: float = 1.0,
 ) -> pd.DataFrame:
-    """把原始观测整理为 date/value/available_date，并按 PIT 截断。"""
-    columns = ["date", "value", "available_date"]
-    if frame is None or frame.empty:
-        return pd.DataFrame(columns=columns)
-    work = frame.copy()
-    if "value" not in work.columns:
-        # 兼容传入单列序列：取除 date/available_date/release_date 外的第一列
-        candidates = [
-            col for col in work.columns if col not in {"date", "value", "available_date", "release_date"}
-        ]
-        if not candidates:
-            return pd.DataFrame(columns=columns)
-        work = work.rename(columns={candidates[0]: "value"})
-    if "date" not in work.columns:
-        work = work.reset_index().rename(columns={work.index.name or "index": "date"})
-    dates = pd.to_datetime(work["date"], errors="coerce")
-    avail = pd.Series([pd.NaT] * len(work), index=work.index)
-    for col in ("available_date", "release_date"):
-        if col in work.columns:
-            parsed = pd.to_datetime(work[col], errors="coerce")
-            avail = avail.fillna(parsed)
-    avail = avail.fillna(dates) + pd.Timedelta(days=int(lag_days))
-    values = pd.to_numeric(work["value"], errors="coerce")
-    out = pd.DataFrame({"date": dates, "value": values, "available_date": avail})
-    extra_columns = [col for col in ("ref", "field") if col in work.columns]
-    for col in extra_columns:
-        out[col] = work[col]
-    out = out.replace([np.inf, -np.inf], np.nan).dropna(subset=["date", "available_date", "value"])
-    if not math.isclose(scale, 1.0):
-        out["value"] = out["value"] * float(scale)
-    if as_of is not None:
-        cutoff = pd.Timestamp(as_of).normalize()
-        out = out[(out["date"] <= cutoff) & (out["available_date"] <= cutoff)]
-    if out.empty:
-        return pd.DataFrame(columns=columns + extra_columns)
-    # 业务键去重：同一报告期/指标按最新可用日保留，不按 value 大小排序，
-    # 且同一天可用的不同报告期/指标不会被误删。同业务键同可用日冲突值
-    # 按输入顺序确定性保留最后一条并记录警告。
-    business_key = ["date", *extra_columns]
-    out = out.sort_values(["available_date", "date"], kind="mergesort")
-    conflict_mask = out.duplicated(subset=[*business_key, "available_date"], keep=False)
-    if bool(conflict_mask.any()):
-        conflict_groups = 0
-        for _key, group in out.loc[conflict_mask].groupby(
-            [*business_key, "available_date"], dropna=False
-        ):
-            if group["value"].nunique(dropna=False) > 1:
-                conflict_groups += 1
-        if conflict_groups:
-            logger.warning(
-                "观测存在同业务键同可用日的冲突值，已按输入顺序保留最后一条（%d 组）",
-                conflict_groups,
-            )
-    out = out.drop_duplicates(subset=business_key, keep="last")
-    return out[columns + extra_columns].reset_index(drop=True)
+    """把原始观测整理为 date/value/available_date，并按 PIT 截断。
+
+    业务键去重：同一报告期/指标按最新可用日保留，不按 value 大小排序，
+    且同一天可用的不同报告期/指标不会被误删。同业务键同可用日冲突值
+    按输入顺序确定性保留最后一条并记录警告。
+    """
+    return pit.normalize_observations(
+        frame,
+        as_of=as_of,
+        lag_days=lag_days,
+        scale=scale,
+        available_priority=("available_date", "release_date"),
+        normalize_day=False,
+        drop_nonfinite=True,
+        auto_value_column=True,
+        allow_index_date=True,
+        extra_columns=("ref", "field"),
+        dedup_key=("date", "ref", "field"),
+        dedup="last",
+        conflict_policy="keep_last",
+        log_conflicts=True,
+        conflict_logger=logger,
+        sort_by=("available_date", "date"),
+        sort_kind="mergesort",
+    )
 
 
 def _decision_calendar(
@@ -111,25 +83,7 @@ def _align_pit_fresh(
     max_age_days: int | None,
 ) -> tuple[pd.Series, pd.Series]:
     """PIT 对齐，并标出每个日历点是否匹配到一条新观测（非前向填充）。"""
-    if len(calendar) == 0:
-        return pd.Series(dtype=float), pd.Series(dtype=bool)
-    out = pd.Series(np.nan, index=calendar, dtype=float)
-    fresh = pd.Series(False, index=calendar, dtype=bool)
-    if obs is None or obs.empty:
-        return out, fresh
-    right = obs[["available_date", "date", "value"]].sort_values(["available_date", "date"])
-    left = pd.DataFrame({"t": calendar})
-    merged = pd.merge_asof(left, right, left_on="t", right_on="available_date", direction="backward")
-    age = (merged["t"] - merged["available_date"]).dt.days
-    valid = merged["available_date"].notna() & (merged["date"] <= merged["t"])
-    if max_age_days is not None:
-        valid &= age <= int(max_age_days)
-    values = merged["value"].where(valid)
-    out.iloc[:] = pd.to_numeric(values, errors="coerce").to_numpy(dtype=float)
-    previous = merged["available_date"].shift(1)
-    fresh_mask = valid & merged["available_date"].notna() & (merged["available_date"] != previous)
-    fresh.iloc[:] = fresh_mask.fillna(False).to_numpy(dtype=bool)
-    return out, fresh
+    return pit.align_pit_fresh(obs, calendar, max_age_days=max_age_days)
 
 
 def _align_pit(
@@ -139,8 +93,7 @@ def _align_pit(
     max_age_days: int | None,
 ) -> pd.Series:
     """把观测按可用日落到日历：t 只用 available_date <= t 且未超龄的最后一条。"""
-    values, _ = _align_pit_fresh(obs, calendar, max_age_days=max_age_days)
-    return values
+    return pit.align_pit(obs, calendar, max_age_days=max_age_days)
 
 
 def _latest_observation(obs: pd.DataFrame, as_of: pd.Timestamp) -> dict[str, Any] | None:

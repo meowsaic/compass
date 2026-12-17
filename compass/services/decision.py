@@ -1,7 +1,6 @@
 """决策层编排：从本地库读取公开观测，计算核心权益仓位快照（只读、不写库）。"""
 from __future__ import annotations
 
-import bisect
 import json
 import re
 from datetime import datetime
@@ -10,7 +9,7 @@ from typing import Any
 
 import pandas as pd
 
-from compass.domain import ledger
+from compass.domain import ledger, pit
 from compass.domain.decision import (
     apply_position_controls,
     build_core_rebalance,
@@ -37,53 +36,25 @@ def _load_field(store: Store, dataset: str, ref: str, field: str) -> pd.DataFram
     long = store.market.load_series(dataset, ref=ref, fields=[field], with_release=True)
     if long is None or long.empty:
         return pd.DataFrame(columns=["date", "value", "available_date"])
-    out = long[["date", "value", "available_date"]].copy()
-    out["date"] = pd.to_datetime(out["date"], errors="coerce")
-    out["available_date"] = pd.to_datetime(out["available_date"], errors="coerce")
-    out["value"] = pd.to_numeric(out["value"], errors="coerce")
-    return out.dropna(subset=["date", "value"]).reset_index(drop=True)
+    return pit.normalize_observations(
+        long[["date", "value", "available_date"]],
+        available_priority=("available_date",),
+        normalize_day=False,
+        drop_nonfinite=False,
+        dedup="none",
+        dedup_key=None,
+        sort_by=(),
+        filter_as_of=False,
+    )
 
 
 # 最小中国 A 股节假日表（覆盖近年春节/国庆等跨月末假期）；库内交易日历优先。
-_CN_MARKET_HOLIDAY_RANGES = (
-    ("2024-01-01", "2024-01-01"),
-    ("2024-02-09", "2024-02-17"),
-    ("2024-04-04", "2024-04-06"),
-    ("2024-05-01", "2024-05-05"),
-    ("2024-06-08", "2024-06-10"),
-    ("2024-09-15", "2024-09-17"),
-    ("2024-10-01", "2024-10-07"),
-    ("2025-01-01", "2025-01-01"),
-    ("2025-01-28", "2025-02-04"),
-    ("2025-04-04", "2025-04-06"),
-    ("2025-05-01", "2025-05-05"),
-    ("2025-05-31", "2025-06-02"),
-    ("2025-10-01", "2025-10-08"),
-    ("2026-01-01", "2026-01-03"),
-    ("2026-02-15", "2026-02-23"),
-    ("2026-04-04", "2026-04-06"),
-    ("2026-05-01", "2026-05-05"),
-    ("2026-06-19", "2026-06-21"),
-    ("2026-09-25", "2026-09-27"),
-    ("2026-10-01", "2026-10-07"),
-)
-
-
-def _expand_holiday_ranges(ranges: tuple[tuple[str, str], ...]) -> frozenset[pd.Timestamp]:
-    days: set[pd.Timestamp] = set()
-    for start, end in ranges:
-        days.update(pd.Timestamp(day).normalize() for day in pd.date_range(start, end, freq="D"))
-    return frozenset(days)
-
-
-_CN_MARKET_HOLIDAYS = _expand_holiday_ranges(_CN_MARKET_HOLIDAY_RANGES)
+_CN_MARKET_HOLIDAY_RANGES = pit.CN_MARKET_HOLIDAY_RANGES
+_CN_MARKET_HOLIDAYS = pit.CN_MARKET_HOLIDAYS
 
 
 def _last_trading_day_fallback(month_end: pd.Timestamp) -> pd.Timestamp:
-    cursor = pd.Timestamp(month_end).normalize()
-    while cursor.weekday() >= 5 or cursor in _CN_MARKET_HOLIDAYS:
-        cursor -= pd.Timedelta(days=1)
-    return cursor
+    return pit.last_trading_day_fallback(month_end, _CN_MARKET_HOLIDAYS)
 
 
 def _month_has_ended(
@@ -92,24 +63,13 @@ def _month_has_ended(
     calendar_dates: list[pd.Timestamp],
 ) -> bool:
     """判断某月是否已走完；稀疏事件数据不要求月末当天有观测。"""
-    month_end = pd.Timestamp(month_end).normalize()
-    ref = pd.Timestamp(reference).normalize()
-    month_start = month_end.replace(day=1)
-    next_month = month_start + pd.DateOffset(months=1)
-    left = bisect.bisect_left(calendar_dates, month_start)
-    right = bisect.bisect_left(calendar_dates, next_month)
-    if right > left:
-        if calendar_dates[right - 1] > ref:
-            return False
-        future_index = bisect.bisect_right(calendar_dates, ref)
-        if future_index < len(calendar_dates):
-            # 下一个交易日已落到下个月，说明本月最后交易日已经过去（如春节前最后交易日）
-            return calendar_dates[future_index] > month_end
-        if ref >= month_end:
-            return True
-        # 日历只到 ref 为止：用节假日/工作日规则判断本月是否已走完
-        return ref >= _last_trading_day_fallback(month_end)
-    return ref >= _last_trading_day_fallback(month_end)
+    return pit.month_completed(
+        month_end,
+        reference,
+        calendar_dates,
+        strategy="last_trading_day",
+        holidays=_CN_MARKET_HOLIDAYS,
+    )
 
 
 def _aggregate_daily_to_monthly(
@@ -120,54 +80,24 @@ def _aggregate_daily_to_monthly(
     trading_dates: list[Any] | tuple[Any, ...] | pd.DatetimeIndex | None = None,
 ) -> pd.DataFrame:
     """日频聚合到月频：PIT 截断、保留该月最大可用日、未完成月标记 provisional 并默认排除。"""
-    columns = ["date", "value", "available_date", "provisional"]
-    if frame is None or frame.empty:
-        return pd.DataFrame(columns=columns)
-    work = frame.copy()
-    if "value" not in work.columns:
-        return pd.DataFrame(columns=columns)
-    work["date"] = pd.to_datetime(work["date"], errors="coerce")
-    work["value"] = pd.to_numeric(work["value"], errors="coerce")
-    available = pd.Series(pd.NaT, index=work.index)
-    for col in ("available_date", "release_date"):
-        if col in work.columns:
-            parsed = pd.to_datetime(work[col], errors="coerce")
-            available = available.fillna(parsed)
-    available = available.fillna(work["date"])
-    work["available_date"] = available
-    work = work.dropna(subset=["date", "value"])
-    if work.empty:
-        return pd.DataFrame(columns=columns)
-    reference = (
-        pd.Timestamp(as_of).normalize()
-        if as_of is not None
-        else pd.Timestamp(work["date"].max()).normalize()
+    return pit.aggregate_to_monthly(
+        frame,
+        agg="sum",
+        as_of=as_of,
+        drop_provisional=drop_provisional,
+        trading_dates=trading_dates,
+        month_strategy="last_trading_day",
+        pit_filter="date_and_available",
+        available_priority=("available_date", "release_date"),
+        normalize_day=False,
+        drop_nonfinite=False,
+        require_value_column=True,
+        dedup="none",
+        dedup_key=None,
+        sort_by=(),
+        include_provisional=True,
+        holidays=_CN_MARKET_HOLIDAYS,
     )
-    # 聚合前 PIT 截断：不能输出未来月；as_of 给定时同时要求观测已可用
-    work = work[work["date"] <= reference]
-    if as_of is not None:
-        work = work[work["available_date"] <= reference]
-    if work.empty:
-        return pd.DataFrame(columns=columns)
-
-    calendar: list[pd.Timestamp] = []
-    if trading_dates is not None and len(trading_dates):
-        parsed = pd.DatetimeIndex(pd.to_datetime(trading_dates, errors="coerce")).normalize()
-        calendar = sorted(set(parsed[parsed.notna()]))
-
-    work["month"] = work["date"].dt.to_period("M").dt.to_timestamp("M")
-    grouped = work.groupby("month", as_index=False).agg(
-        value=("value", "sum"),
-        available_date=("available_date", "max"),
-    )
-    grouped = grouped.rename(columns={"month": "date"})
-    provisional_flags: list[bool] = []
-    for row in grouped.itertuples(index=False):
-        provisional_flags.append(not _month_has_ended(row.date, reference, calendar))
-    grouped["provisional"] = provisional_flags
-    if drop_provisional:
-        grouped = grouped[~grouped["provisional"]]
-    return grouped[columns].reset_index(drop=True)
 
 
 def _month_count(frame: pd.DataFrame) -> int:

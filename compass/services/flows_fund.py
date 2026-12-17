@@ -7,7 +7,7 @@ from typing import Any
 import pandas as pd
 
 from compass.config import Config
-from compass.domain.fund_reports import disclosure_deadline
+from compass.domain.pit import fund_report_available_date
 from compass.services.frame_cache import cached_frame
 from compass.storage.repositories import Store
 
@@ -51,7 +51,7 @@ FUND_POSITION_NOTE = (
 
 def _available_on(period: Any) -> pd.Timestamp:
     """报告期 -> 数据完整可用日（法定披露截止日）。"""
-    return pd.Timestamp(disclosure_deadline(pd.Timestamp(period).date()))
+    return fund_report_available_date(period)
 
 
 def _disclosed_periods(frame: pd.DataFrame, as_of: pd.Timestamp) -> list[Any]:

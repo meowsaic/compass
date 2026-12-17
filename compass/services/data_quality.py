@@ -8,6 +8,7 @@ from typing import Any
 import pandas as pd
 
 from compass.config import Config, policy_fingerprint
+from compass.domain import pit
 from compass.registry import (
     CATEGORY_ORDER,
     DATASETS,
@@ -425,15 +426,19 @@ def _load_input_frame(
     if frame is None or frame.empty:
         result = pd.DataFrame(columns=["date", "value", "available_date"])
     else:
-        result = frame.copy()
-        result["date"] = pd.to_datetime(result["date"], errors="coerce")
-        if "available_date" in result.columns:
-            result["available_date"] = pd.to_datetime(result["available_date"], errors="coerce")
-        else:
-            result["available_date"] = result["date"]
-        result["available_date"] = result["available_date"].fillna(result["date"])
-        result["value"] = pd.to_numeric(result["value"], errors="coerce")
-        result = result.dropna(subset=["date", "value"]).sort_values(["date", "available_date"])
+        result = pit.normalize_observations(
+            frame,
+            as_of=None,
+            available_priority=("available_date",),
+            normalize_day=False,
+            drop_nonfinite=False,
+            extra_columns=("dataset", "ref", "field"),
+            dedup="none",
+            dedup_key=None,
+            sort_by=("date", "available_date"),
+            sort_kind="quicksort",
+            filter_as_of=False,
+        )
     cache[key] = result
     return result
 
@@ -448,9 +453,19 @@ def _input_metrics(frame: pd.DataFrame, current: datetime) -> dict[str, Any]:
             "latest_raw_date": None, "is_current_period": False, "future_date": False,
         }
     dates = pd.to_datetime(frame["date"], errors="coerce")
-    available = pd.to_datetime(frame["available_date"], errors="coerce").fillna(dates)
     raw_latest = dates.max()
-    valid = frame[(dates <= cutoff) & (available <= cutoff)]
+    valid = pit.normalize_observations(
+        frame,
+        as_of=current,
+        available_priority=("available_date",),
+        normalize_day=False,
+        drop_nonfinite=False,
+        extra_columns=(),
+        dedup="none",
+        dedup_key=None,
+        sort_by=(),
+        filter_as_of=True,
+    )
     if valid.empty:
         return {
             "rows": 0, "months": 0, "latest_value": None,
@@ -532,17 +547,22 @@ def _assess_decision_inputs(
         """逐日明细 -> 仅完整自然月的月频序列（排除当前未完成月）。"""
         if frame is None or frame.empty:
             return pd.DataFrame(columns=["date", "value", "available_date"])
-        work = frame.copy()
-        work["period"] = pd.to_datetime(work["date"], errors="coerce").dt.to_period("M")
-        work = work[work["period"] < pd.Timestamp(current).to_period("M")]
-        if work.empty:
-            return pd.DataFrame(columns=["date", "value", "available_date"])
-        grouped = work.groupby("period", as_index=False).agg(
-            value=("value", "sum"),
-            available_date=("available_date", "max"),
+        result = pit.aggregate_to_monthly(
+            frame,
+            agg="sum",
+            as_of=pd.Timestamp(current),
+            drop_provisional=True,
+            month_strategy="exclude_current_period",
+            pit_filter="date_only",
+            available_priority=("available_date",),
+            normalize_day=False,
+            drop_nonfinite=False,
+            dedup="none",
+            dedup_key=None,
+            sort_by=(),
+            include_provisional=False,
         )
-        grouped["date"] = grouped["period"].dt.to_timestamp("M")
-        return grouped[["date", "value", "available_date"]]
+        return result[["date", "value", "available_date"]]
 
     # 1) 赔率六项（policy.odds.indicators）
     odds_cfg = policy.get("odds") or {}

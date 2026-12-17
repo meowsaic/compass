@@ -3445,3 +3445,20 @@ def test_fingerprint_explicit_display_paths_not_semantic_fields() -> None:
     semantic = copy.deepcopy(policy)
     semantic["rebalance"]["name"] = "未来新增语义字段"
     assert decision_policy_fingerprint(semantic) != base
+
+
+def test_clean_obs_lag_and_pit_boundary_after_shared_pit_refactor() -> None:
+    from compass.domain.decision.signals import _clean_obs
+
+    frame = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-01-31", "2024-02-29"]),
+            "value": [1.0, 2.0],
+            "available_date": pd.to_datetime([pd.NaT, pd.Timestamp("2024-03-05")]),
+            "release_date": pd.to_datetime(["2024-02-05", "2024-03-01"]),
+        }
+    )
+    # 1 月 available 回退 release_date=2/5，再叠加 lag 1 天 = 2/6；2 月可用日 3/5+1=3/6 > as_of
+    out = _clean_obs(frame, as_of="2024-03-04", lag_days=1)
+    assert list(out["date"]) == [pd.Timestamp("2024-01-31")]
+    assert out["available_date"].iloc[0] == pd.Timestamp("2024-02-06")

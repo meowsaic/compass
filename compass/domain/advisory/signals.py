@@ -14,6 +14,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from compass.domain import pit
+
 COMPONENT_ORDER = ("valuation", "trend", "relative_strength", "flow")
 COMPONENT_NAMES = {
     "valuation": "估值",
@@ -114,90 +116,27 @@ def prepare_observation(
     field: str | None = None,
 ) -> pd.DataFrame:
     """整理为 date/value/available_date 并按 PIT 截断；缺失不填充。"""
-    columns = ["date", "value", "available_date"]
-    if frame is None or frame.empty:
-        return pd.DataFrame(columns=columns)
-    work = frame
-    if field and "field" in work.columns:
-        work = work[work["field"].astype(str) == str(field)]
-        if work.empty:
-            return pd.DataFrame(columns=columns)
-    if "value" not in work.columns:
-        if field and field in work.columns:
-            work = work.rename(columns={field: "value"})
-        elif "shares" in work.columns:
-            work = work.rename(columns={"shares": "value"})
-        else:
-            return pd.DataFrame(columns=columns)
-    if "date" not in work.columns:
-        return pd.DataFrame(columns=columns)
-    dates = pd.to_datetime(work["date"], errors="coerce")
-    values = pd.to_numeric(work["value"], errors="coerce").astype("float64")
-    available = pd.Series(pd.NaT, index=work.index)
-    for col in ("available_date", "release_date"):
-        if col in work.columns:
-            available = available.fillna(pd.to_datetime(work[col], errors="coerce"))
-    available = available.fillna(dates)
-    out = pd.DataFrame(
-        {
-            "date": dates.dt.normalize(),
-            "value": values,
-            "available_date": available.dt.normalize(),
-        }
+    return pit.normalize_observations(
+        frame,
+        as_of=as_of,
+        field=field,
+        available_priority=("available_date", "release_date"),
+        lag_days=0,
+        normalize_day=True,
+        drop_nonfinite=True,
+        value_dtype="float64",
+        extra_columns=(),
+        dedup_key=("date",),
+        dedup="last",
+        conflict_policy="keep_last",
+        sort_by=("date", "available_date"),
+        sort_kind="mergesort",
     )
-    finite = np.isfinite(out["value"].to_numpy())
-    valid = out["date"].notna().to_numpy() & out["available_date"].notna().to_numpy() & finite
-    out = out.loc[valid]
-    cutoff = pd.Timestamp(as_of).normalize()
-    out = out[(out["date"] <= cutoff) & (out["available_date"] <= cutoff)]
-    if out.empty:
-        return pd.DataFrame(columns=columns)
-    out = out.sort_values(["date", "available_date"], kind="mergesort")
-    out = out.drop_duplicates(subset=["date"], keep="last")
-    return out[columns].reset_index(drop=True)
 
 
-_CALENDAR_CACHE: dict[int, tuple[object, list[pd.Timestamp]]] = {}
-
-
-def _normalize_trading_dates(
-    trading_dates: list[pd.Timestamp] | tuple[pd.Timestamp, ...] | pd.DatetimeIndex | None,
-) -> list[pd.Timestamp] | None:
-    if trading_dates is None:
-        return None
-    cache_key = id(trading_dates)
-    cached = _CALENDAR_CACHE.get(cache_key)
-    if cached is not None and cached[0] is trading_dates:
-        return cached[1]
-    values = list(trading_dates)
-    if not values:
-        result: list[pd.Timestamp] = []
-    else:
-        parsed = pd.DatetimeIndex(pd.to_datetime(values, errors="coerce")).normalize()
-        result = sorted(set(parsed[parsed.notna()]))
-    if len(_CALENDAR_CACHE) >= 8:
-        _CALENDAR_CACHE.clear()
-    _CALENDAR_CACHE[cache_key] = (trading_dates, result)
-    return result
-
-
-def _month_completed_in_calendar(
-    end: pd.Timestamp,
-    cutoff: pd.Timestamp,
-    calendar: list[pd.Timestamp],
-) -> bool:
-    if not calendar:
-        return False
-    month_start = end.replace(day=1)
-    next_month = month_start + pd.DateOffset(months=1)
-    left = bisect.bisect_left(calendar, month_start)
-    right = bisect.bisect_left(calendar, next_month)
-    if right > left and calendar[right - 1] > cutoff:
-        return False
-    future_index = bisect.bisect_right(calendar, cutoff)
-    if future_index < len(calendar):
-        return calendar[future_index] > end
-    return False
+_CALENDAR_CACHE = pit._CALENDAR_CACHE
+_normalize_trading_dates = pit.normalize_trading_dates
+_month_completed_in_calendar = pit._month_completed_in_calendar
 
 
 def month_completed(
@@ -206,14 +145,7 @@ def month_completed(
     trading_dates: list[pd.Timestamp] | tuple[pd.Timestamp, ...] | pd.DatetimeIndex | None = None,
 ) -> bool:
     """判断某月是否已经走完；日历优先，缺失时回退到自然月末。"""
-    end = pd.Timestamp(month_end).normalize()
-    cutoff = pd.Timestamp(as_of).normalize()
-    if cutoff >= end:
-        return True
-    if trading_dates is not None:
-        calendar = _normalize_trading_dates(trading_dates)
-        return _month_completed_in_calendar(end, cutoff, calendar or [])
-    return False
+    return pit.month_completed(month_end, as_of, trading_dates, strategy="sparse_calendar")
 
 
 def monthly_series(
@@ -225,27 +157,34 @@ def monthly_series(
 ) -> pd.DataFrame:
     """把日/月观测整理成已走完月份的月度序列（每月取最后一条观测）。"""
     columns = ["month", "date", "available_date", "value"]
-    obs = prepare_observation(frame, as_of=as_of, field=field)
-    if obs.empty:
+    ts = pd.Timestamp(as_of).normalize()
+    aggregated = pit.aggregate_to_monthly(
+        frame,
+        agg="last",
+        as_of=ts,
+        drop_provisional=True,
+        trading_dates=trading_dates,
+        month_strategy="sparse_calendar",
+        pit_filter="date_and_available",
+        field=field,
+        available_priority=("available_date", "release_date"),
+        lag_days=0,
+        normalize_day=True,
+        drop_nonfinite=True,
+        value_dtype="float64",
+        dedup_key=("date",),
+        dedup="last",
+        conflict_policy="keep_last",
+        sort_by=("date", "available_date"),
+        sort_kind="mergesort",
+        month_date="observation",
+        include_provisional=False,
+    )
+    if aggregated.empty:
         return pd.DataFrame(columns=columns)
-    work = obs
-    work["month_period"] = work["date"].dt.to_period("M")
-    work = work.sort_values(["date", "available_date"], kind="mergesort")
-    monthly = work.drop_duplicates(subset=["month_period"], keep="last").copy()
-    cutoff = pd.Timestamp(as_of).normalize()
-    calendar = _normalize_trading_dates(trading_dates)
-    keep: list[int] = []
-    for idx, period in zip(monthly.index, monthly["month_period"], strict=False):
-        month_end = pd.Timestamp(period.end_time).normalize()
-        if cutoff >= month_end or (
-            calendar is not None and _month_completed_in_calendar(month_end, cutoff, calendar)
-        ):
-            keep.append(idx)
-    monthly = monthly.loc[keep].copy()
-    if monthly.empty:
-        return pd.DataFrame(columns=columns)
-    monthly["month"] = monthly["month_period"].dt.to_timestamp("M")
-    return monthly[columns].reset_index(drop=True)
+    out = aggregated.copy()
+    out["month"] = out["date"].dt.to_period("M").dt.to_timestamp("M")
+    return out[columns].reset_index(drop=True)
 
 
 def expanding_percentile(
@@ -693,12 +632,21 @@ def score_flow(
             flags=["flow_missing"],
             details=base_details,
         )
-    dates = pd.to_datetime(work["date"], errors="coerce").dt.normalize()
-    values = pd.to_numeric(work["value"], errors="coerce")
-    available = dates + pd.Timedelta(days=lag_days)
-    obs = pd.DataFrame({"date": dates, "value": values, "available_date": available})
-    obs = obs.replace([np.inf, -np.inf], np.nan).dropna(subset=["date", "value", "available_date"])
-    obs = obs[(obs["date"] <= ts) & (obs["available_date"] <= ts)]
+    obs = pit.normalize_observations(
+        work,
+        as_of=ts,
+        field=None,
+        available_priority=(),
+        lag_days=lag_days,
+        normalize_day=True,
+        drop_nonfinite=True,
+        extra_columns=(),
+        dedup_key=("date",),
+        dedup="last",
+        conflict_policy="keep_last",
+        sort_by=("date", "available_date"),
+        sort_kind="mergesort",
+    )
     if obs.empty:
         return _component(
             "flow",
@@ -707,8 +655,6 @@ def score_flow(
             flags=["flow_missing"],
             details=base_details,
         )
-    obs = obs.sort_values(["date", "available_date"], kind="mergesort")
-    obs = obs.drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
     latest = obs.iloc[-1]
     latest_date = pd.Timestamp(latest["date"]).normalize()
     available_date = pd.Timestamp(latest["available_date"]).normalize()
