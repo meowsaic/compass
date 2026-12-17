@@ -213,7 +213,7 @@ export default function BacktestPage() {
             <div className="stat-value" style={{ fontSize: 19 }}>
               沪深300 {fmtPct(benchmarks.csi300?.metrics?.full?.cagr)}
             </div>
-            <div className="stat-sub">60/40 {fmtPct(benchmarks.sixty_forty?.metrics?.full?.cagr)} · 策略平均权益 {fmtPct(full.avg_equity_weight)}</div>
+            <div className="stat-sub">60/40（40% 现金按 0 收益）{fmtPct(benchmarks.sixty_forty?.metrics?.full?.cagr)} · 策略平均权益 {fmtPct(full.avg_equity_weight)}</div>
           </div>
         </div>
       </Card>
@@ -230,7 +230,7 @@ export default function BacktestPage() {
       </div>
 
       <div className="grid grid-2">
-        <Card title="净值对比" subtitle="核心策略 vs 沪深300价格指数 vs 60/40（沪深300/现金，按月再平衡、无费用）" className="chart-card">
+        <Card title="净值对比" subtitle="核心策略 vs 沪深300价格指数（不含股息） vs 60/40（60% 沪深300 + 40% 现金 0 收益，按月再平衡、无费用）" className="chart-card">
           <EChart option={navOption} height={300} />
         </Card>
         <Card title="策略回撤路径" subtitle={`逐日组合净值回撤（资金流调整 TWR）；硬线 -${Math.round((constraints.max_drawdown_limit || 0.25) * 100)}%`} className="chart-card">
