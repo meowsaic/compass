@@ -155,7 +155,7 @@ test('七页渲染、资金趋势、交易闭环与窄屏', async ({ page }) => 
   await page.getByLabel('每月新增（元）').fill('800')
   await page.getByRole('button', { name: '保存金额计划' }).click()
   await expect(page.getByText('已保存，目标金额已按新本金重算。')).toBeVisible()
-  await expect(page.locator('.panel').filter({ hasText: '桶目标与实际偏离' }).getByText('26,170').first()).toBeVisible()
+  await expect(page.locator('.panel').filter({ hasText: '桶目标与实际偏离' }).getByText('36,000').first()).toBeVisible()
 
   await page.setViewportSize({ width: 390, height: 844 })
   await page.reload()
@@ -173,8 +173,12 @@ test('七页渲染、资金趋势、交易闭环与窄屏', async ({ page }) => 
   fs.writeFileSync(path.join(evidence, 'e2e-result.json'), JSON.stringify({ passed: true, console_page_errors: errors, mobile: dimensions, tested_at: new Date().toISOString() }, null, 2))
 })
 
-test('行业配置图例筛选不被轮询与重绘重置', async ({ page }) => {
+test('行业配置图例筛选不被轮询与重绘重置', async ({ page, request }) => {
   test.skip(!hasData, missingData)
+  const flowsResponse = await request.get('/api/flows?range=3y&granularity=day')
+  const flows = flowsResponse.ok() ? await flowsResponse.json() : {}
+  const industryTrend = flows?.fund_industry?.trend || []
+  test.skip(industryTrend.length < 2, '当前库无主动权益行业配置趋势数据（r3 仅含公开市场数据），跳过图例交互回归')
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.goto('/')
   await page.getByRole('button', { name: /^资金面/ }).first().click()

@@ -34,7 +34,8 @@ export default defineConfig({
     command: `${python} e2e/start-server.py`,
     url: 'http://127.0.0.1:8766/api/health',
     reuseExistingServer: false,
-    timeout: 30_000,
+    // 本机环境完整导入 pandas 与 Web 服务实测约 60–90 秒，30 秒会误判启动失败。
+    timeout: 240_000,
     env: {
       ...process.env,
       COMPASS_E2E_PORT: '8766',
