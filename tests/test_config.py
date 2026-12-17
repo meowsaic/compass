@@ -32,6 +32,21 @@ def test_load_config_splits_domains_and_enriches_registry(cfg):
     assert cfg.decision_policy["core_equity"]["max_drawdown"] == 0.25
     thresholds = [g["threshold"] for g in cfg.decision_policy["budget"]["guardrails"]]
     assert thresholds == [0.15, 0.22, 0.25]
+    # 已确认采纳的探索推荐参数
+    assert cfg.decision_policy["core"]["overseas_broad"]["target_weight"] == 0.10
+    assert cfg.decision_policy["core"]["gold_commodity"]["target_weight"] == 0.05
+    assert cfg.decision_policy["reentry"] == {
+        "max_drawdown": 0.25,
+        "min_risk_score": 0.45,
+        "min_gap": 0.02,
+        "max_increase_per_month": 0.25,
+    }
+    assert cfg.advisory_policy["weights"] == {
+        "valuation": 0.50,
+        "trend": 0.25,
+        "relative_strength": 0.25,
+        "flow": 0.0,
+    }
     # 合并后的数据集名称
     assert cfg.decision_policy["erp"]["pe_dataset"] == "cs_index"
     assert cfg.decision_policy["erp"]["y10_dataset"] == "treasury"

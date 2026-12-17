@@ -1,6 +1,6 @@
 {
   "version": "1.0.0",
-  "description": "建议层 MVP 参数：只给研究建议，不生成订单、不占核心权重、不进核心回测；仅覆盖显式白名单内的 A 股场内权益 ETF。",
+  "description": "建议层参数（v1.1）：只给研究建议，不生成订单、不占核心权重、不进核心回测；权重采用探索评估候选 估值50/趋势25/相对强弱25/资金流0（待资金流覆盖稳定后恢复）。",
   "scope": {
     "layer": "advisory",
     "produces_orders": false,
@@ -23,10 +23,10 @@
     }
   ],
   "weights": {
-    "valuation": 0.35,
+    "valuation": 0.5,
     "trend": 0.25,
     "relative_strength": 0.25,
-    "flow": 0.15
+    "flow": 0.0
   },
   "grades": {
     "attention": {

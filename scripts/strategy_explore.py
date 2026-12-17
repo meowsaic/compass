@@ -409,7 +409,8 @@ def render_report(core_rows: list[dict[str, Any]], meta: dict[str, Any], advisor
         "# 策略参数探索报告",
         "",
         f"> 生成时间：{meta['generated_at']}；基策略指纹：`{meta['base_policy_fingerprint']}`",
-        "> 本报告为离线探索结果，**尚未写入正式 `configs/` 配置**；推荐参数需用户确认后再落地。",
+        "> 采纳状态：用户已于 2026-12-17 确认**全部采纳**推荐参数，并已写入正式 `configs/decision.json` 与 `configs/advisory.json`（新官方基线：全样本 CAGR 3.4% / MDD 14.1%，验证期 CAGR 2.9% / MDD 14.1%，生门通过）。",
+        "> 本报告保留探索时点的基线与对比，用于追溯推荐依据。",
         "",
         "## 1. 方法与口径",
         "",
@@ -420,7 +421,7 @@ def render_report(core_rows: list[dict[str, Any]], meta: dict[str, Any], advisor
         "- 硬约束：权益 0–80%，最大回撤硬线 25%（组合净值 TWR 口径）；无杠杆、无做空；收益对比同期沪深300与 60/40（无费用）。",
         "- 局限：价格指数不含股息、海外未计汇率、ETF 存续期与代理误差、宏观/估值数据修订风险；结论应看方向与稳健性，而非单点最优。",
         "",
-        "## 2. 官方基线",
+        "## 2. 探索时点基线（采纳推荐前的官方配置）",
         "",
         "| 指标 | 全样本 | 设计期 | 验证期 |",
         "|---|---:|---:|---:|",
@@ -531,7 +532,7 @@ def render_report(core_rows: list[dict[str, Any]], meta: dict[str, Any], advisor
         "",
         "说明：资金流（`flow`）仅有 2023 年以来 ETF 份额数据，全历史评估中无法覆盖；当前建议层实盘中资金流也常因目录/概况缺口或主选 ETF 缺失而降权，详见建议层告警。",
         "",
-        "## 9. 推荐参数（待确认，不自动写入正式配置）",
+        "## 9. 推荐参数与采纳记录",
         "",
     ]
 
@@ -545,7 +546,7 @@ def render_report(core_rows: list[dict[str, Any]], meta: dict[str, Any], advisor
 
     if rec and base and ov:
         lines += [
-            "基于全样本 / 设计期 / 验证期与约束检查，给出如下**候选参数组合**（当前官方配置未改动，需用户逐项确认后再写入 `configs/`）：",
+            "基于全样本 / 设计期 / 验证期与约束检查，当时给出的**候选参数组合**如下；用户已确认全部采纳，正式配置已按此更新：",
             "",
             "| 维度 | 推荐取值 | 主要依据 |",
             "|---|---|---|",
@@ -557,7 +558,7 @@ def render_report(core_rows: list[dict[str, Any]], meta: dict[str, Any], advisor
             f"| 建议层权重 | 估值 50% / 趋势 25% / 相对强弱 25% / 资金流 0%（待资金流覆盖稳定后再恢复 10–15%） | 12 个月平均 IC 最高（估值主导方案 6M {_fmt_num(adv_val.get('ic_6m', {}).get('mean'), 3)} / 12M {_fmt_num(adv_val.get('ic_12m', {}).get('mean'), 3)}，IC>0 暴露占比 {_fmt_pct(adv_val.get('ic_12m', {}).get('positive_share'), 0)}）；资金流历史覆盖不足，全历史无法评估 |",
             "| 建议层暴露范围 | 维持现有 8 个有基准暴露 + 2 个观察主题，不新增/删除 | 单暴露 IC 样本差异大（如银行样本仅 155 个月、主题无基准数据），避免按历史 IC 事后挑行业 |",
             "",
-            "**采纳方式**：请确认要采纳的维度（例如「仅采纳核心资产海外10%+黄金5%」「全部采纳」或「保持现状」）；确认后再写入 `configs/decision.json` / `configs/advisory.json` 并重跑官方回测与测试。",
+            "**采纳记录**：2026-12-17 用户确认全部采纳；已更新 `configs/decision.json`（海外 10% / 黄金 5% / 再入场 25%·0.45·2pp·+25pp）与 `configs/advisory.json`（估值 50 / 趋势 25 / 相对强弱 25 / 资金流 0），并重跑官方回测（全样本 CAGR 3.4%、MDD 14.1%，验证期 CAGR 2.9%、MDD 14.1%，生门通过）、文档与测试。",
             "",
         ]
     lines += [

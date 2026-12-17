@@ -56,7 +56,15 @@ def test_reentry_hysteresis_and_step_limit(policy):
         0.60, 0.20, portfolio_drawdown=0.05, risk_score=0.70, guardrail=guard, policy=policy
     )
     assert up["reentry"]["applied"] is True
-    assert up["target"] == pytest.approx(0.30)  # 每月最多 +10pp
+    assert up["target"] == pytest.approx(0.45)  # 当前策略每月最多 +25pp
+    # 显式验证通用步长约束：改回每月 +10pp 时只加 10pp
+    ten_pp = copy.deepcopy(policy)
+    ten_pp["reentry"]["max_increase_per_month"] = 0.10
+    up_ten = apply_position_controls(
+        0.60, 0.20, portfolio_drawdown=0.05, risk_score=0.70,
+        guardrail=evaluate_guardrail(0.05, ten_pp), policy=ten_pp,
+    )
+    assert up_ten["target"] == pytest.approx(0.30)
     low_risk = apply_position_controls(
         0.60, 0.20, portfolio_drawdown=0.05, risk_score=0.40, guardrail=guard, policy=policy
     )
@@ -80,13 +88,24 @@ def test_allocate_core_weights_bounds_and_residual(policy):
     alloc = allocate_core_weights(0.55, policy)
     weights = {k: v["target_weight"] for k, v in alloc["buckets"].items()}
     assert weights["a_share_broad"] + weights["overseas_broad"] + weights["gold_commodity"] + weights["defensive"] == pytest.approx(1.0)
-    assert weights["overseas_broad"] == 0.0 and weights["gold_commodity"] == 0.0  # 默认可选关闭
-    assert weights["defensive"] == pytest.approx(0.45)
+    assert weights["overseas_broad"] == pytest.approx(0.10)  # 当前正式配置目标 10%
+    assert weights["gold_commodity"] == pytest.approx(0.05)  # 当前正式配置目标 5%
+    assert weights["a_share_broad"] == pytest.approx(0.45)
+    assert weights["defensive"] == pytest.approx(0.40)
     etf_total = sum(e["target_weight"] for e in alloc["etfs"])
-    assert etf_total == pytest.approx(0.55)
+    assert etf_total == pytest.approx(0.60)  # 权益 55% + 黄金 5%
     assert all(e["target_weight"] > 0 for e in alloc["etfs"] if e["bucket"] == "a_share_broad")
+    # 关闭可选子仓时退化为原来的 0–80% 权益 + 防御剩余
+    closed = copy.deepcopy(policy)
+    closed["core"]["overseas_broad"]["target_weight"] = 0.0
+    closed["core"]["gold_commodity"]["target_weight"] = 0.0
+    alloc_closed = allocate_core_weights(0.55, closed)
+    assert alloc_closed["buckets"]["defensive"]["target_weight"] == pytest.approx(0.45)
     zero = allocate_core_weights(0.0, policy)
-    assert zero["buckets"]["defensive"]["target_weight"] == pytest.approx(1.0)
+    assert zero["buckets"]["a_share_broad"]["target_weight"] == 0.0
+    assert zero["buckets"]["overseas_broad"]["target_weight"] == 0.0
+    assert zero["buckets"]["gold_commodity"]["target_weight"] == pytest.approx(0.05)
+    assert zero["buckets"]["defensive"]["target_weight"] == pytest.approx(0.95)
     cap = allocate_core_weights(1.2, policy)
     assert cap["equity_target"] == pytest.approx(0.8)
 
@@ -129,10 +148,11 @@ def test_build_core_rebalance_outside_window_and_non_core_untouched(policy):
 def test_build_core_rebalance_substitute_kept_when_within_target(policy):
     dates = pd.bdate_range("2026-07-01", "2026-12-31")
     prices = {"510300": 4.0, "563360": 1.0, "510500": 6.0, "512100": 2.5, "510310": 4.0}
-    # 510310 是 510300 的同指数替代；总资产 10 万、目标权益 50%，000300 暴露目标 12,500
-    holdings = [{"code": "510310", "market": "sh", "name": "沪深300ETF易方达", "shares": 3125, "price": 4.0, "value": 12500.0}]
+    # 510310 是 510300 的同指数替代；总资产 10 万、执行目标 50%，海外 10% 后 A 股宽基 40%，
+    # 000300 暴露目标 = 10% × 10 万 = 10,000，替代持仓恰好 10,000 不强制换仓
+    holdings = [{"code": "510310", "market": "sh", "name": "沪深300ETF易方达", "shares": 2500, "price": 4.0, "value": 10000.0}]
     result = build_core_rebalance(
-        0.5, policy, "2026-09-30", holdings=holdings, cash=87500.0, prices=prices,
+        0.5, policy, "2026-09-30", holdings=holdings, cash=90000.0, prices=prices,
         exposure_map={}, allow_buys=True, trading_dates=dates,
     )
     orders = result["orders"]
