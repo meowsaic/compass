@@ -190,6 +190,18 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
     def decision_history(limit: int = 12):
         return API_ROUTES["/api/decision/history"](_route_context(), limit=limit)
 
+    @app.get("/api/decision/signal-history")
+    def decision_signal_history(months: int = 24, as_of: str | None = None):
+        bad = _parse_as_of(as_of)
+        if bad is not None:
+            return bad
+        if months < 3 or months > 60:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"code": "invalid_input", "message": "months 必须在 3–60 之间"}},
+            )
+        return API_ROUTES["/api/decision/signal-history"](_route_context(), months=months, as_of=as_of)
+
     @app.get("/api/decision/feedback")
     def decision_feedback(run_id: int | None = None, limit: int = 100):
         return {"feedback": context.store.decisions.feedback(run_id=run_id, limit=limit)}

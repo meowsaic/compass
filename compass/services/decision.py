@@ -1357,3 +1357,138 @@ def cached_decision_snapshot(
         build,
         extra=(config_key, datetime.now().date().isoformat()),
     )
+
+
+_SIGNAL_HISTORY_KEYS = ("odds", "erp", "trend", "risk_state")
+_SIGNAL_HISTORY_LABELS = {
+    "odds": "赔率位置",
+    "erp": "ERP 估值锚",
+    "trend": "趋势确认",
+    "risk_state": "风险状态",
+    "risk_score": "合成风险分数",
+}
+
+
+def _month_end_dates(store: Store, months: int, as_of: pd.Timestamp | None) -> list[pd.Timestamp]:
+    calendar = pd.DatetimeIndex(_load_trading_dates(store))
+    if len(calendar) == 0:
+        raise ValueError("数据库没有交易日历（cs_index 无数据），无法计算信号历史")
+    end = pd.Timestamp(as_of).normalize() if as_of is not None else pd.Timestamp(calendar[-1]).normalize()
+    days = calendar[calendar <= end]
+    if len(days) == 0:
+        raise ValueError(f"as_of {end.date()} 之前没有交易日数据")
+    periods = pd.Series(days).dt.to_period("M")
+    dates: list[pd.Timestamp] = []
+    for period in periods.unique():
+        part = days[periods.to_numpy() == period]
+        if len(part):
+            dates.append(pd.Timestamp(part[-1]))
+    return dates[-max(1, int(months)):]
+
+
+def build_signal_history(
+    store: Store,
+    *,
+    months: int = 24,
+    as_of: str | datetime | pd.Timestamp | None = None,
+    policy: dict[str, Any] | str | Path | None = None,
+) -> dict[str, Any]:
+    """月末四信号 + 合成风险分数的历史读数（与实盘/回测共用同一信号函数，PIT 截断）。
+
+    只读计算，不写决策日志；用于决策页展示信号随时间的分位变化。
+    """
+    from compass.engine.decision_backtest import build_signal_bank
+
+    policy_obj = load_decision_policy(policy)
+    ts_end = None
+    if as_of is not None:
+        parsed = pd.Timestamp(as_of)
+        if pd.isna(parsed):
+            raise ValueError(f"as_of 不是可解析日期：{as_of}")
+        ts_end = parsed.normalize()
+    dates = _month_end_dates(store, int(months), ts_end)
+    if not dates:
+        return {"as_of": None, "months": int(months), "dates": [], "series": []}
+    bank = build_signal_bank(store, policy_obj, dates)
+    weights = policy_obj.get("signal_weights") or {}
+    points: dict[str, list[dict[str, Any]]] = {key: [] for key in (*_SIGNAL_HISTORY_KEYS, "risk_score")}
+    for day in dates:
+        date_text = str(day.date())
+        raw = bank.get(date_text) or {}
+        signals = {
+            key: {**raw.get(key, {}), "key": key, "weight": float(weights.get(key, 0.0))}
+            for key in _SIGNAL_HISTORY_KEYS
+        }
+        combined = combine_risk_score(signals, policy_obj)
+        for key in _SIGNAL_HISTORY_KEYS:
+            item = signals.get(key) or {}
+            conf = item.get("confidence")
+            points[key].append(
+                {
+                    "date": date_text,
+                    "score": round(float(item["score"]), 6) if isinstance(item.get("score"), (int, float)) else None,
+                    "coverage": round(float(item.get("coverage") or 0.0), 4),
+                    "status": str(item.get("status") or "unavailable"),
+                    "confidence": (
+                        round(float(conf.get("score")), 4)
+                        if isinstance(conf, dict) and isinstance(conf.get("score"), (int, float))
+                        else (round(float(conf), 4) if isinstance(conf, (int, float)) else None)
+                    ),
+                }
+            )
+        comb_conf = combined.get("confidence")
+        points["risk_score"].append(
+            {
+                "date": date_text,
+                "score": round(float(combined["score"]), 6) if isinstance(combined.get("score"), (int, float)) else None,
+                "coverage": round(float(combined.get("coverage") or 0.0), 4),
+                "status": "ok" if combined.get("score") is not None else "unavailable",
+                "confidence": (
+                    round(float(comb_conf.get("score")), 4)
+                    if isinstance(comb_conf, dict) and isinstance(comb_conf.get("score"), (int, float))
+                    else None
+                ),
+            }
+        )
+    series = [
+        {
+            "key": key,
+            "label": _SIGNAL_HISTORY_LABELS[key],
+            "weight": (1.0 if key == "risk_score" else float(weights.get(key, 0.0))),
+            "points": points[key],
+        }
+        for key in (*_SIGNAL_HISTORY_KEYS, "risk_score")
+    ]
+    return {
+        "as_of": str(dates[-1].date()),
+        "months": len(dates),
+        "dates": [str(day.date()) for day in dates],
+        "series": series,
+        "note": "月末最后交易日读数；信号与实盘/回测共用同一函数，按 available_date PIT 截断；缺失值留空不插补。",
+    }
+
+
+def cached_signal_history(
+    store: Store,
+    *,
+    months: int = 24,
+    as_of: str | datetime | pd.Timestamp | None = None,
+) -> dict[str, Any]:
+    """带缓存的信号历史；缓存键包含数据状态、策略指纹、月数与 as_of。"""
+    clamped = max(3, min(60, int(months)))
+    policy_obj = load_decision_policy()
+    policy_key = decision_policy_fingerprint(policy_obj)
+    try:
+        as_of_key = str(pd.Timestamp(as_of).normalize().date()) if as_of is not None else ""
+    except Exception:  # noqa: BLE001 - 非法日期留给 build_signal_history 抛出原错误
+        as_of_key = str(as_of)
+
+    def build() -> dict[str, Any]:
+        return build_signal_history(store, months=clamped, as_of=as_of, policy=policy_obj)
+
+    return frame_cache.cached_frame(
+        ("decision_signal_history", "v1", clamped, as_of_key),
+        store,
+        build,
+        extra=(policy_key,),
+    )

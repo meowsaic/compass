@@ -575,10 +575,16 @@ function FlowsPanel() {
 function FundIndustryPanel() {
   const [data, setData] = useState<any>(null)
   const [err, setErr] = useState('')
+  const [indWindow, setIndWindow] = useState(0)
 
   useEffect(() => {
     api('/api/industry-position').then(setData).catch((e) => setErr(e.message || '加载失败'))
   }, [])
+
+  const indTrend = useMemo(() => {
+    const trend = data?.trend || []
+    return indWindow > 0 ? trend.slice(-indWindow) : trend
+  }, [data, indWindow])
 
   const barOption = useMemo(() => {
     const rows = (data?.latest?.rows || []).slice(0, 14)
@@ -600,10 +606,84 @@ function FundIndustryPanel() {
     }
   }, [data])
 
+  const indOption = useMemo(() => {
+    const rows = data?.latest?.rows || []
+    const top = rows.slice(0, 8)
+    const topCodes = new Set(top.map((r: any) => r.code))
+    const palette = ['#0e6a5c', '#b9652a', '#3d7ea6', '#8b5fbf', '#c49a3a', '#4e9a9a', '#b03a32', '#6e7f8f']
+    const series: any[] = top.map((row: any, i: number) => ({
+      name: row.name || row.code,
+      type: 'line',
+      showSymbol: true,
+      symbolSize: 5,
+      connectNulls: false,
+      data: indTrend.map((t: any) => t.series?.[row.code] ?? null),
+      lineStyle: { width: 2, color: palette[i % palette.length] },
+      itemStyle: { color: palette[i % palette.length] },
+      endLabel: { show: true, color: palette[i % palette.length], fontSize: 10, formatter: '{a}' },
+    }))
+    const rest = rows.filter((r: any) => !topCodes.has(r.code))
+    if (rest.length) {
+      series.push({
+        name: `其他（${rest.length} 个行业）`,
+        type: 'line',
+        showSymbol: false,
+        connectNulls: false,
+        data: indTrend.map((t: any) =>
+          rest.reduce((sum: number, r: any) => {
+            const v = t.series?.[r.code]
+            return sum + (v == null ? 0 : Number(v))
+          }, 0),
+        ),
+        lineStyle: { width: 1.5, type: 'dashed', color: '#8f897c' },
+        itemStyle: { color: '#8f897c' },
+      })
+    }
+    // 样本期（2014–2024 滚动头部样本）与全量期（2025 起全部主动权益）不是同一批基金：
+    // 在切换处画分界线并标注，避免把“样本切换”读成机构配置水平跳变。
+    const firstFull = indTrend.find((t: any) => t.scope === 'full')
+    const hasSample = indTrend.some((t: any) => t.scope === 'sample')
+    if (series.length && hasSample && firstFull) {
+      series[0].markLine = {
+        symbol: 'none',
+        silent: true,
+        lineStyle: { color: '#8f897c', type: 'dashed', width: 1 },
+        label: { formatter: '全量口径', color: '#756f62', fontSize: 10, position: 'insideEndTop' },
+        data: [{ xAxis: firstFull.period }],
+      }
+    }
+    return {
+      grid: { left: 56, right: 96, top: 48, bottom: 32 },
+      tooltip: {
+        trigger: 'axis',
+        valueFormatter: (v: any) => (v == null ? '—' : `${Number(v).toFixed(2)}%`),
+      },
+      legend: { top: 0, type: 'scroll', textStyle: { fontSize: 11, color: '#756f62' } },
+      xAxis: {
+        type: 'category',
+        data: indTrend.map((t: any) => t.period),
+        boundaryGap: false,
+        axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: string) => v.slice(2, 7) },
+      },
+      yAxis: {
+        type: 'value',
+        name: '占净值比 %',
+        scale: false,
+        nameTextStyle: { fontSize: 10, color: '#756f62' },
+        axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: number) => `${v}%` },
+        splitLine: { lineStyle: { color: '#eee7da' } },
+      },
+      series,
+    }
+  }, [indTrend, data])
+
   if (err) return <ErrorBox message={err} />
   if (!data) return <Loading text="正在加载主动基金行业配置…" />
   const latest = data.latest || {}
   const rows = latest.rows || []
+  const bench = data.benchmark || {}
+  const scopeLabel = latest.scope === 'full' ? '半年报全量' : latest.scope === 'top10' ? '季报前十大' : (latest.scope || '—')
+  const crowdTone = (v: any) => (v == null ? 'muted' : Number(v) >= 2 ? 'bad' : Number(v) >= 1.2 ? 'warn' : 'good')
 
   return (
     <div className="stack">
@@ -613,32 +693,140 @@ function FundIndustryPanel() {
       <div className="grid grid-4">
         <Stat label="最新报告期" value={fmtDate(latest.period)} sub={`可用日 ${fmtDate(latest.available_date)} · 距今 ${latest.age_days ?? '—'} 天`} />
         <Stat label="覆盖基金" value={latest.fund_count ?? '—'} sub={`规模 ${fmtNum(latest.nav_yi, 0)} 亿`} />
-        <Stat label="口径" value={latest.scope === 'full' ? '半年报全量' : latest.scope === 'top10' ? '季报前十大' : (latest.scope || '—')} sub={`覆盖率 ${fmtNum(latest.coverage_pct, 1)}%`} />
-        <Stat label="样本期数" value={data.stored_periods ?? '—'} sub={`聚合来自主库 fund_industry_agg；长历史明细已冷归档`} />
+        <Stat label="口径" value={scopeLabel} sub={`覆盖率 ${fmtNum(latest.coverage_pct, 1)}%`} />
+        <Stat
+          label="样本期数"
+          value={data.stored_periods ?? '—'}
+          sub={`全量 ${data.stored_periods ?? '—'} 期 · 长历史滚动样本 ${data.stored_sample_periods ?? data.history_scope?.periods ?? 0} 期（2014–2024 聚合）`}
+        />
       </div>
+
+      {indTrend.length > 1 && (
+        <Card
+          title="各行业配置趋势"
+          subtitle={`${indTrend[0].period} ~ ${indTrend[indTrend.length - 1].period} · 最新前 8 大行业 + 其他；样本期为滚动头部样本，2025 起为半年报全量口径`}
+          actions={
+            <div className="row">
+              {([
+                [0, '全部期数'],
+                [12, '近 12 期'],
+                [6, '近 6 期'],
+              ] as const).map(([value, label]) => (
+                <button key={value} className={`btn btn-sm ${indWindow === value ? 'btn-primary' : ''}`} onClick={() => setIndWindow(value)}>{label}</button>
+              ))}
+            </div>
+          }
+        >
+          <div className="stack" style={{ gap: 10 }}>
+            {data.history_scope?.note && (
+              <div className="warn-box">
+                2014–2024 为长历史滚动样本（每期按当期净资产取头部基金，{data.history_scope.periods} 期；跨期比较看占比与覆盖率，不用金额直接相减）：{data.history_scope.note}
+              </div>
+            )}
+            <EChart option={indOption} height={350} />
+            <div className="small muted">
+              口径说明：占比为各期资产加权（样本期为样本内加权）；灰色虚线为“其他”行业合计；虚线分界线左侧为样本口径、右侧为全量口径，两者不可直接当成同一水平跳变。
+            </div>
+            <details>
+              <summary className="small muted" style={{ cursor: 'pointer' }}>查看各期占比与持仓金额（近 {indTrend.length} 期）</summary>
+              <div className="table-wrap" style={{ marginTop: 8, maxHeight: 420, overflow: 'auto' }}>
+                <table className="table compact">
+                  <thead>
+                    <tr>
+                      <th>行业</th>
+                      {indTrend.map((t: any) => (
+                        <th key={t.period} className="num">
+                          {String(t.period).slice(2, 7)}
+                          <div className="small muted" style={{ fontWeight: 400 }}>
+                            {t.scope === 'sample' ? '样本' : '全量'}{t.coverage_pct != null ? ` ${fmtNum(t.coverage_pct, 0)}%` : ''}
+                          </div>
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((r: any) => (
+                      <tr key={r.code}>
+                        <td className="strong">{r.name}</td>
+                        {indTrend.map((t: any) => (
+                          <td key={t.period} className="num">
+                            {fmtNum(t.series?.[r.code], 2)}
+                            <div className="small muted">{t.values?.[r.code] != null ? `${fmtNum(t.values[r.code], 0)}亿` : '—'}</div>
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          </div>
+        </Card>
+      )}
+
       <div className="grid grid-main">
         <Card title="机构配置最高行业 Top 14" subtitle={`${fmtDate(latest.period)} · 占主动权益基金净值比`}>
           {rows.length ? <EChart option={barOption} height={360} /> : <div className="small muted">{data.empty_reason || '暂无数据'}</div>}
         </Card>
-        <Card title="行业配置明细" subtitle="含相对基准超配、历史分位与拥挤度">
-          <div className="table-wrap">
+        <Card title="拥挤度与超配概览" subtitle="拥挤度 = 配置占比（A 股口径归一）÷ 中证全指行业市值权重；1x 为持平，越高越拥挤">
+          <div className="table-wrap" style={{ maxHeight: 360, overflowY: 'auto' }}>
             <table className="table compact">
-              <thead><tr><th>行业</th><th className="num">配置%</th><th className="num">环比pp</th><th className="num">分位%</th><th className="num">相对基准pp</th></tr></thead>
+              <thead>
+                <tr>
+                  <th>行业</th><th className="num">配置%</th><th className="num">基准%</th><th className="num">超配pp</th>
+                  <th className="num">拥挤度</th><th className="num">历史分位</th>
+                </tr>
+              </thead>
               <tbody>
-                {rows.slice(0, 16).map((r: any) => (
+                {rows.map((r: any) => (
                   <tr key={r.code}>
                     <td className="strong">{r.name}</td>
                     <td className="num">{fmtNum(r.weight_pct, 2)}</td>
-                    <td className="num">{fmtSigned(r.delta_pp, 2)}</td>
-                    <td className="num">{fmtNum(r.pct_rank, 0)}</td>
-                    <td className="num">{fmtSigned(r.over_pp, 2)}</td>
+                    <td className="num">{r.benchmark_pct == null ? '—' : fmtNum(r.benchmark_pct, 2)}</td>
+                    <td className="num">{r.over_pp == null ? '—' : fmtSigned(r.over_pp, 2)}</td>
+                    <td className="num">{r.crowding == null ? '—' : <Badge tone={crowdTone(r.crowding)}>{fmtNum(r.crowding, 2)}x</Badge>}</td>
+                    <td className="num">{r.pct_rank == null ? '—' : `${fmtNum(r.pct_rank, 0)}%`}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+          <div className="small muted" style={{ marginTop: 8 }}>
+            {bench.as_of
+              ? `基准：中证全指 ${fmtDate(bench.as_of)} 申万一级市值权重（覆盖 ${bench.covered_industries ?? '—'} 个行业，A 股口径合计 ${fmtNum(bench.a_share_total_pct, 1)}%）。${bench.note || ''}`
+              : '尚未抓取行业基准权重：拥挤度需要「配置占比 ÷ 中证全指市值权重」，可刷新资金面补齐。'}
+          </div>
         </Card>
       </div>
+
+      <Card title="行业配置明细" subtitle={`${fmtDate(latest.period)} · 全部 ${rows.length} 个行业；按配置占比降序`}>
+        <div className="table-wrap">
+          <table className="table compact">
+            <thead>
+              <tr>
+                <th>行业</th><th className="num">配置%</th><th className="num">基准%</th><th className="num">超配pp</th>
+                <th className="num">拥挤度</th><th className="num">历史分位</th><th className="num">环比pp</th>
+                <th className="num">持仓金额(亿)</th><th className="num">持仓基金数</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r: any) => (
+                <tr key={r.code}>
+                  <td className="strong">{r.name}</td>
+                  <td className="num">{fmtNum(r.weight_pct, 2)}</td>
+                  <td className="num">{r.benchmark_pct == null ? '—' : fmtNum(r.benchmark_pct, 2)}</td>
+                  <td className="num">{r.over_pp == null ? '—' : fmtSigned(r.over_pp, 2)}</td>
+                  <td className="num">{r.crowding == null ? '—' : <span title="配置占比 ÷ 中证全指行业市值权重"><Badge tone={crowdTone(r.crowding)}>{fmtNum(r.crowding, 2)}x</Badge></span>}</td>
+                  <td className="num">{r.pct_rank == null ? '—' : `${fmtNum(r.pct_rank, 0)}%`}</td>
+                  <td className="num">{r.delta_pp == null ? '—' : fmtSigned(r.delta_pp, 2)}</td>
+                  <td className="num">{fmtNum(r.value_yi, 0)}</td>
+                  <td className="num">{r.fund_count ?? '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Card>
       {data.note && <div className="small muted">{data.note}</div>}
     </div>
   )

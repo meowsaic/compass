@@ -23,6 +23,13 @@ const BUCKET_LABELS: Record<string, string> = {
   defensive: '防御现金/债券',
 }
 
+const TREND_COMPONENT_LABELS: Record<string, string> = {
+  close_gt_ma20: '收盘 > MA20',
+  close_gt_ma60: '收盘 > MA60',
+  close_gt_ma200: '收盘 > MA200',
+  ma60_gt_ma200: 'MA60 > MA200',
+}
+
 export default function DecisionPage() {
   const [data, setData] = useState<any>(null)
   const [history, setHistory] = useState<any[]>([])
@@ -31,8 +38,26 @@ export default function DecisionPage() {
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
   const [toast, setToast] = useState('')
+  const [sigMonths, setSigMonths] = useState(24)
+  const [sigHistory, setSigHistory] = useState<any>(null)
+  const [sigLoading, setSigLoading] = useState(false)
+  const [sigErr, setSigErr] = useState('')
 
-  const load = async () => {
+  const loadSignalHistory = async (months: number, asOfValue: string) => {
+    setSigLoading(true)
+    setSigErr('')
+    try {
+      const params = new URLSearchParams({ months: String(months) })
+      if (asOfValue) params.set('as_of', asOfValue)
+      setSigHistory(await api(`/api/decision/signal-history?${params.toString()}`))
+    } catch (e: any) {
+      setSigErr(e.message || '信号历史加载失败')
+    } finally {
+      setSigLoading(false)
+    }
+  }
+
+  const load = async (reloadSignal = false) => {
     setErr('')
     try {
       const q = asOf ? `?as_of=${encodeURIComponent(asOf)}` : ''
@@ -44,6 +69,9 @@ export default function DecisionPage() {
       setData(snap)
       setHistory(hist.snapshots || [])
       setConfig(cfg)
+      if (reloadSignal || sigHistory) {
+        await loadSignalHistory(sigMonths, asOf)
+      }
     } catch (e: any) {
       setErr(e.message || '加载失败')
     }
@@ -54,13 +82,18 @@ export default function DecisionPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  useEffect(() => {
+    loadSignalHistory(sigMonths, asOf)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sigMonths])
+
   const generate = async () => {
     setBusy(true)
     setToast('')
     try {
       await api('/api/decision/generate', { method: 'POST', body: { as_of: asOf || null } })
       setToast('已生成并写入决策日志')
-      await load()
+      await load(true)
     } catch (e: any) {
       setErr(e.message || '生成失败')
     } finally {
@@ -91,6 +124,8 @@ export default function DecisionPage() {
   const reentry = data?.reentry || {}
   const budget = data?.budget || {}
   const signals = data?.signals || {}
+  const rb = data?.rebalance || {}
+  const rbWindow = rb.window || {}
 
   const donutOption = useMemo(() => {
     const items = Object.entries(buckets).map(([id, b]: [string, any]) => ({
@@ -114,6 +149,75 @@ export default function DecisionPage() {
     }
   }, [data])
 
+  const signalHistoryOption = useMemo(() => {
+    const colors: Record<string, string> = {
+      odds: '#0e6a5c',
+      erp: '#b9652a',
+      trend: '#3d7ea6',
+      risk_state: '#8b5fbf',
+      risk_score: '#1a2330',
+    }
+    const series = (sigHistory?.series || []).map((item: any) => {
+      const isCombined = item.key === 'risk_score'
+      const color = colors[item.key] || '#6e7f8f'
+      return {
+        name: isCombined ? `${item.label}` : `${item.label}（${Math.round(Number(item.weight || 0) * 100)}%）`,
+        type: 'line',
+        showSymbol: false,
+        connectNulls: false,
+        data: (item.points || []).map((pt: any) => (pt.score == null ? null : Number(Number(pt.score).toFixed(4)))),
+        lineStyle: isCombined
+          ? { width: 2.6, color, type: 'solid' }
+          : { width: 1.8, color, type: item.key === 'trend' ? 'dashed' : 'solid' },
+        itemStyle: { color },
+        z: isCombined ? 5 : 2,
+      }
+    })
+    return {
+      grid: { left: 48, right: 24, top: 44, bottom: 34 },
+      tooltip: {
+        trigger: 'axis',
+        valueFormatter: (v: any) => (v == null ? '—' : Number(v).toFixed(3)),
+      },
+      legend: { top: 0, type: 'scroll', textStyle: { fontSize: 11, color: '#756f62' } },
+      xAxis: {
+        type: 'category',
+        data: sigHistory?.dates || [],
+        boundaryGap: false,
+        axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: string) => v.slice(0, 7) },
+      },
+      yAxis: {
+        type: 'value',
+        min: 0,
+        max: 1,
+        name: '得分 [0,1]',
+        nameTextStyle: { fontSize: 10, color: '#756f62' },
+        axisLabel: { fontSize: 10, color: '#756f62' },
+        splitLine: { lineStyle: { color: '#eee7da' } },
+      },
+      series: series.length
+        ? series.map((s: any, idx: number) =>
+            idx === series.length - 1
+              ? {
+                  ...s,
+                  markLine: {
+                    silent: true,
+                    symbol: 'none',
+                    data: [
+                      {
+                        yAxis: 0.5,
+                        label: { formatter: '中性 0.5', fontSize: 10, color: '#8f897c', position: 'insideEndTop' },
+                        lineStyle: { color: '#c9c1b2', type: 'dashed', width: 1 },
+                      },
+                    ],
+                  },
+                }
+              : s,
+          )
+        : [],
+    }
+  }, [sigHistory])
+
   if (!data && !err) return <Loading text="正在加载核心决策…" />
   if (err && !data) return <ErrorBox message={err} onRetry={load} />
 
@@ -136,7 +240,7 @@ export default function DecisionPage() {
         </div>
         <div className="head-actions">
           <input className="input" type="date" value={asOf} onChange={(e) => setAsOf(e.target.value)} title="历史日期（可选）" />
-          <button className="btn" onClick={load}>刷新</button>
+          <button className="btn" onClick={() => load(true)}>刷新</button>
           <button className="btn btn-primary" onClick={generate} disabled={busy}>{busy ? '生成中…' : '生成并落库'}</button>
         </div>
       </div>
@@ -170,7 +274,7 @@ export default function DecisionPage() {
           <div className="stat">
             <div className="stat-label">组合净值回撤</div>
             <div className="stat-value">{fmtPct(data?.drawdown)}</div>
-            <div className="stat-sub">来源：{data?.drawdown_source || 'unavailable'} · 硬线 {fmtPct(budget?.soft_drawdown_limit ?? 0.25, 0)}</div>
+            <div className="stat-sub">来源：{data?.drawdown_source || 'unavailable'} · 硬线 {fmtPct(config?.decision_policy?.core_equity?.max_drawdown ?? 0.25, 0)}</div>
           </div>
           <div className="stat">
             <div className="stat-label">护栏状态</div>
@@ -232,6 +336,35 @@ export default function DecisionPage() {
             )
           })}
         </div>
+      </Card>
+
+      <Card
+        title="四信号历史趋势"
+        subtitle={`月末读数 · 近 ${sigHistory?.months ?? sigMonths} 个月 · 与实盘/回测共用同一 PIT 信号函数，缺失值留空不插补${sigHistory?.as_of ? ` · 截至 ${fmtDate(sigHistory.as_of)}` : ''}`}
+        actions={
+          <div className="row">
+            {[12, 24, 36, 60].map((m) => (
+              <button key={m} className={`btn btn-sm ${sigMonths === m ? 'btn-primary' : ''}`} onClick={() => setSigMonths(m)} disabled={sigLoading}>
+                {m} 个月
+              </button>
+            ))}
+          </div>
+        }
+      >
+        {sigLoading && !sigHistory ? (
+          <Loading text="正在计算四信号历史序列（首次约需数秒，之后走缓存）…" />
+        ) : sigErr ? (
+          <ErrorBox message={sigErr} onRetry={() => loadSignalHistory(sigMonths, asOf)} />
+        ) : sigHistory?.dates?.length ? (
+          <div className="stack" style={{ gap: 10 }}>
+            <EChart option={signalHistoryOption} height={320} />
+            <div className="small muted">
+              {sigHistory.note} 实线为各信号得分（虚线为趋势信号，浅色虚线为中性 0.5），深色粗线为按当前权重合成的风险分数；信号卡权重与当前正式配置一致。
+            </div>
+          </div>
+        ) : (
+          <div className="small muted">暂无历史信号数据。</div>
+        )}
       </Card>
 
       <div className="grid grid-main">
@@ -302,6 +435,32 @@ export default function DecisionPage() {
           )
         }
       >
+        <div className="grid grid-4" style={{ marginBottom: 16 }}>
+          <div className="stat">
+            <div className="stat-label">再平衡窗口</div>
+            <div className="stat-value">{rb.in_rebalance_window ? '窗口内' : '窗口外'}</div>
+            <div className="stat-sub">
+              {rb.in_rebalance_window && rbWindow.window_start
+                ? `${fmtDate(rbWindow.window_start)} ~ ${fmtDate(rbWindow.window_end)}`
+                : '窗口外仅允许风险递减卖出'}
+            </div>
+          </div>
+          <div className="stat">
+            <div className="stat-label">执行日 / 结算</div>
+            <div className="stat-value">{fmtDate(rb.trade_date)}</div>
+            <div className="stat-sub">{rb.trade_date_source || '—'} · {rb.settlement || 'T+1'} · 手数 {rb.lot_size ?? '—'} 份</div>
+          </div>
+          <div className="stat">
+            <div className="stat-label">卖出 / 买入金额</div>
+            <div className="stat-value" style={{ fontSize: 18 }}>{fmtMoney(rb.sell_notional)} / {fmtMoney(rb.buy_notional)}</div>
+            <div className="stat-sub">预计费用 {fmtMoney(rb.total_fees)} · {rb.orders_count ?? orders.length} 笔</div>
+          </div>
+          <div className="stat">
+            <div className="stat-label">交易后现金</div>
+            <div className="stat-value">{fmtMoney(rb.cash_after)}</div>
+            <div className="stat-sub">交易前 {fmtMoney(rb.cash_before)} · 允许买入 {rb.buys_allowed ? '是' : '否'}</div>
+          </div>
+        </div>
         {orders.length === 0 ? (
           <div className="state-box state-empty">
             <div className="empty-title">本期无核心调仓建议单</div>
@@ -361,6 +520,85 @@ export default function DecisionPage() {
             </div>
           </details>
         )}
+      </Card>
+
+      <Card title="信号原始读数明细" subtitle="每个信号的输入值、分位/条件、数据日期与状态；缺失不插补，便于核对分数来源">
+        <div className="grid grid-4">
+          <div>
+            <div className="section-title">赔率 6 项</div>
+            <table className="table compact">
+              <thead><tr><th>指标</th><th className="num">当前值</th><th className="num">分位分</th><th>状态</th></tr></thead>
+              <tbody>
+                {(signals.odds?.indicators || []).map((ind: any) => (
+                  <tr key={ind.key}>
+                    <td>
+                      {ind.name}
+                      <div className="small muted">{ind.dataset}/{ind.field} · {fmtDate(ind.data_date)}</div>
+                    </td>
+                    <td className="num">{ind.value == null ? '—' : `${fmtNum(ind.value, 2)}${ind.unit || ''}`}</td>
+                    <td className="num">{fmtNum(ind.score, 3)}</td>
+                    <td><Badge tone={statusTone(ind.status === 'ok' ? 'ok' : ind.status)}>{ind.status}</Badge></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <div className="small muted" style={{ marginTop: 6 }}>
+              覆盖率 {fmtPct(signals.odds?.coverage, 0)} · 可用 {signals.odds?.available_count ?? '—'}/{signals.odds?.total_count ?? '—'} · 历史 {signals.odds?.usable_periods ?? '—'} 月
+            </div>
+          </div>
+          <div>
+            <div className="section-title">ERP 估值锚</div>
+            <KeyValue
+              items={[
+                { label: 'ERP', value: `${fmtNum(signals.erp?.value, 2)}%` },
+                { label: '沪深300 PE', value: fmtNum(signals.erp?.pe, 2) },
+                { label: '10Y 国债', value: `${fmtNum(signals.erp?.y10, 3)}%` },
+                { label: 'PE 来源', value: signals.erp?.pe_source === 'fallback' ? '乐咕静态 PE 兜底' : (signals.erp?.pe_source || '—') },
+                { label: '可用月数 / 最少', value: `${signals.erp?.usable_periods ?? '—'} / ${signals.erp?.min_periods ?? '—'}` },
+                { label: '数据日期 / 龄', value: `${fmtDate(signals.erp?.data_date)} · ${signals.erp?.age_days ?? '—'} 天` },
+              ]}
+            />
+            <div className="small muted" style={{ marginTop: 6 }}>{(signals.erp?.reasons || []).join('；')}</div>
+          </div>
+          <div>
+            <div className="section-title">趋势四条件</div>
+            <KeyValue
+              items={[
+                { label: '指数', value: signals.trend?.index_ref || '—' },
+                { label: '最新收盘', value: fmtNum(signals.trend?.latest_close, 2) },
+              ]}
+            />
+            <div className="stack" style={{ gap: 4, marginTop: 6 }}>
+              {(signals.trend?.components || []).map((comp: any, idx: number) => (
+                <div key={idx} className="row between small">
+                  <span>{TREND_COMPONENT_LABELS[comp.name] || comp.name}</span>
+                  <span className="row" style={{ gap: 6 }}>
+                    <span className="muted">
+                      {comp.kind === 'ma_gt_ma'
+                        ? `MA${comp.fast} ${fmtNum(comp.fast_ma, 1)} / MA${comp.slow} ${fmtNum(comp.slow_ma, 1)}`
+                        : `MA${comp.window} ${fmtNum(comp.ma, 1)}`}
+                    </span>
+                    <Badge tone={comp.condition ? 'good' : 'muted'}>{comp.condition ? '成立' : '不成立'}</Badge>
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+          <div>
+            <div className="section-title">风险状态</div>
+            <KeyValue
+              items={[
+                { label: '市场回撤（252日）', value: fmtPct(signals.risk_state?.market_drawdown) },
+                { label: '回撤得分', value: fmtNum(signals.risk_state?.market_drawdown_score, 3) },
+                { label: '20日波动率（年化）', value: `${fmtNum(signals.risk_state?.volatility, 2)}%` },
+                { label: '波动得分', value: fmtNum(signals.risk_state?.volatility_score, 3) },
+                { label: '权重', value: `回撤 ${fmtPct(signals.risk_state?.weights?.drawdown, 0)} / 波动 ${fmtPct(signals.risk_state?.weights?.volatility, 0)}` },
+                { label: '数据日期 / 龄', value: `${fmtDate(signals.risk_state?.data_date)} · ${signals.risk_state?.age_days ?? '—'} 天` },
+              ]}
+            />
+            <div className="small muted" style={{ marginTop: 6 }}>{(signals.risk_state?.reasons || []).join('；')}</div>
+          </div>
+        </div>
       </Card>
 
       <div className="grid grid-main">

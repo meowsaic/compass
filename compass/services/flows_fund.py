@@ -420,6 +420,7 @@ def _industry_trend(
         else {}
     )
     rows: list[dict[str, Any]] = []
+    covered_dates: set[Any] = set()
     for frame, scope in ((full, "full"), (sample, "sample")):
         if frame.empty:
             continue
@@ -438,6 +439,69 @@ def _industry_trend(
                 round(float(agg["nav_yi"]) / total * 100, 1) if total and agg["nav_yi"] else None
             )
             rows.append(agg)
+            covered_dates.add(period)
+
+    # 长历史明细样本已冷归档（主库不再保存 fund_holdings_sample 明细），
+    # 但按行业×报告期聚合的 fund_industry_agg 永久保留；当明细样本缺失时，
+    # 用聚合层 sample 口径补全 2014-2024 的各行业配置趋势，不读取冷归档文件。
+    if not any(r["scope"] == "sample" for r in rows):
+        history = _industry_history(store)
+        if not history.empty:
+            agg_sample = history[history["scope"] == "sample"].copy()
+            if not agg_sample.empty:
+                for period in sorted(agg_sample["date"].unique()):
+                    ts = pd.Timestamp(period)
+                    if ts in full_dates or ts in covered_dates:
+                        continue
+                    if _available_on(ts) > as_of:
+                        continue
+                    sub = agg_sample[agg_sample["date"] == ts]
+                    if sub.empty:
+                        continue
+                    weight_sum = float(pd.to_numeric(sub["weight_pct"], errors="coerce").dropna().sum())
+                    nav_values = pd.to_numeric(sub["nav_yi"], errors="coerce").dropna()
+                    total_nav = float(nav_values.iloc[0]) if len(nav_values) else 0.0
+                    agg_rows: list[dict[str, Any]] = []
+                    for _, item in sub.iterrows():
+                        code = str(item["code"])
+                        weight = pd.to_numeric(item.get("weight_pct"), errors="coerce")
+                        if pd.isna(weight):
+                            continue
+                        agg_rows.append(
+                            {
+                                "code": code,
+                                "name": SW_INDUSTRY_NAMES.get(code, code),
+                                "weight_pct": round(float(weight), 2),
+                                "value_yi": round(float(pd.to_numeric(item.get("value_yi"), errors="coerce") or 0.0), 2),
+                                "fund_count": int(pd.to_numeric(item.get("fund_count"), errors="coerce") or 0),
+                                "normalized_pct": (
+                                    round(float(weight) / weight_sum * 100, 2) if weight_sum > 0 else None
+                                ),
+                            }
+                        )
+                    if not agg_rows:
+                        continue
+                    agg_rows.sort(key=lambda r: r["weight_pct"], reverse=True)
+                    total_market = market_nav.get(ts)
+                    rows.append(
+                        {
+                            "period": str(ts.date()),
+                            "rows": agg_rows,
+                            "nav_yi": round(total_nav, 2),
+                            # 聚合层只存各行业持仓基金数，不存当期限样本总只数；
+                            # 保留 None，前端显示为“—”，不编造样本基金数。
+                            "fund_count": None,
+                            "anomaly_count": 0,
+                            "missing_nav": 0,
+                            "_ts": ts,
+                            "scope": "sample",
+                            "coverage_pct": (
+                                round(total_nav / total_market * 100, 1)
+                                if total_market and total_nav
+                                else None
+                            ),
+                        }
+                    )
     rows.sort(key=lambda r: r["_ts"])
     return rows
 
@@ -621,7 +685,7 @@ def fund_industry_view(store: Store, config: Config, *, as_of: Any = None) -> di
             "periods": len(sample_rows),
             "start": sample_rows[0]["period"],
             "end": latest_sample["period"],
-            "fund_count": int(latest_sample["fund_count"]),
+            "fund_count": int(latest_sample["fund_count"]) if latest_sample.get("fund_count") else None,
             "coverage_pct": latest_sample.get("coverage_pct"),
             "nav_yi": latest_sample["nav_yi"],
             "note": (

@@ -97,6 +97,19 @@ def test_live_decision_and_advisory_snapshots(live_store, cfg):
     assert advisory["summary"]["total"] == len(advisory["items"])
 
 
+def test_fund_industry_view_restores_sample_trend_and_crowding(live_store, cfg):
+    from compass.services.flows import fund_industry_view
+
+    view = fund_industry_view(live_store, cfg)
+    trend = view.get("trend") or []
+    assert len(trend) > 3  # 长历史明细已冷归档，但聚合层 sample 口径应补全趋势
+    assert any(item.get("scope") == "sample" for item in trend)
+    assert view.get("history_scope", {}).get("periods", 0) > 0
+    latest_rows = (view.get("latest") or {}).get("rows") or []
+    assert latest_rows
+    assert {"crowding", "benchmark_pct", "over_pp", "pct_rank", "delta_pp", "value_yi"} <= set(latest_rows[0])
+
+
 def test_api_live_readonly_endpoints(live_store, cfg):
     context = AppContext.open(initialize=False)
     client = TestClient(create_app(context))
@@ -108,6 +121,14 @@ def test_api_live_readonly_endpoints(live_store, cfg):
     assert "fingerprints" in config_resp.json()
     history = client.get("/api/decision/history?limit=5")
     assert history.status_code == 200 and "snapshots" in history.json()
+    sig_history = client.get("/api/decision/signal-history?months=3")
+    assert sig_history.status_code == 200
+    sig_payload = sig_history.json()
+    assert {s["key"] for s in sig_payload["series"]} == {"odds", "erp", "trend", "risk_state", "risk_score"}
+    assert len(sig_payload["dates"]) == 3
+    assert all(len(s["points"]) == 3 for s in sig_payload["series"])
+    bad_months = client.get("/api/decision/signal-history?months=2")
+    assert bad_months.status_code == 400
     backtest = client.get("/api/backtest")
     assert backtest.status_code == 200 and "history" in backtest.json()
     summary = client.get("/api/data/summary")

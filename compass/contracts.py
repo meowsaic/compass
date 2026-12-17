@@ -11,7 +11,7 @@ from compass.config import Config
 from compass.registry import COLD_ARCHIVE_SPECS, api_dataset_definitions
 from compass.services.advisory import cached_advisory_snapshot
 from compass.services.data_service import DataService
-from compass.services.decision import cached_decision_snapshot
+from compass.services.decision import cached_decision_snapshot, cached_signal_history
 from compass.services.flows import fund_industry_view
 from compass.services.holdings import build_holdings_view
 from compass.services.queries import Queries
@@ -106,6 +106,10 @@ def decision_history_payload(ctx: RouteContext, *, limit: int = 12) -> dict[str,
     return {"snapshots": ctx.store.decisions.history(limit=max(1, min(60, int(limit))))}
 
 
+def signal_history_payload(ctx: RouteContext, *, months: int = 24, as_of: str | None = None) -> dict[str, Any]:
+    return cached_signal_history(ctx.store, months=months, as_of=as_of)
+
+
 def advisory_payload(ctx: RouteContext, *, as_of: str | None = None) -> dict[str, Any]:
     return cached_advisory_snapshot(ctx.store, as_of=as_of, config=ctx.config.raw)
 
@@ -173,6 +177,7 @@ API_ROUTES: dict[str, Callable[..., Any]] = {
     "/api/config": config_payload,
     "/api/decision": decision_payload,
     "/api/decision/history": decision_history_payload,
+    "/api/decision/signal-history": signal_history_payload,
     "/api/advisory": advisory_payload,
     "/api/flows": flows_payload,
     "/api/industry-position": industry_position_payload,

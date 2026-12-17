@@ -15,8 +15,10 @@ test.describe('个人投资罗盘 v7 五页面', () => {
     await page.goto('/#/decision')
     await expect(page.getByText('CORE EQUITY TARGET')).toBeVisible({ timeout: 30_000 })
     await expect(page.getByText('四信号读数')).toBeVisible()
+    await expect(page.getByRole('heading', { name: '四信号历史趋势' })).toBeVisible({ timeout: 30_000 })
     await expect(page.getByText('核心资产配置')).toBeVisible()
     await expect(page.getByText('核心层建议单')).toBeVisible()
+    await expect(page.getByRole('heading', { name: '信号原始读数明细' })).toBeVisible()
   })
 
   test('研究页三类视图可切换且声明建议层边界', async ({ page }) => {
@@ -29,6 +31,9 @@ test.describe('个人投资罗盘 v7 五页面', () => {
     await expect(page.getByText('宽基 ETF 份额流（国家队专题池）')).toBeVisible({ timeout: 30_000 })
     await page.getByRole('button', { name: /主动基金行业配置/ }).click()
     await expect(page.getByText('机构配置最高行业 Top 14')).toBeVisible({ timeout: 30_000 })
+    await expect(page.getByRole('heading', { name: '各行业配置趋势' })).toBeVisible({ timeout: 30_000 })
+    await expect(page.getByRole('heading', { name: '拥挤度与超配概览' })).toBeVisible()
+    await expect(page.getByText('拥挤度 = 配置占比（A 股口径归一）÷ 中证全指行业市值权重')).toBeVisible()
   })
 
   test('持仓页展示账本与录入表单', async ({ page }) => {
