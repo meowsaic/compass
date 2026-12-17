@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from compass.config import Config
-from compass.domain.fund_reports import disclosure_deadline
+from compass.domain.pit import fund_report_available_date
 from compass.services.flows_fund import fund_industry_view, fund_position_view  # noqa: F401
 from compass.services.frame_cache import cached_frame as _cached_frame
 from compass.sources.national_team import (
@@ -609,7 +609,7 @@ def national_team_view(
             elif release_max is not None:
                 available = release_max
             else:
-                available = pd.Timestamp(disclosure_deadline(pd.Timestamp(day).date()))
+                available = fund_report_available_date(day)
             report_meta[(code_key, period_key)] = {
                 "publish_date": publish,
                 "available_date": available,
@@ -625,7 +625,7 @@ def national_team_view(
             if pd.isna(available):
                 # 元数据 release_date 为 NULL：按法定披露截止日上界保守判定可用，
                 # 绝不能把 available_date=date 的兼容值当成报告期当日可用。
-                available = pd.Timestamp(disclosure_deadline(report_date.date()))
+                available = fund_report_available_date(report_date)
                 basis = "statutory_deadline"
             else:
                 available = pd.Timestamp(available).normalize()
@@ -641,7 +641,7 @@ def national_team_view(
         return {
             "report_date": report_date,
             "publish_date": None,
-            "available_date": pd.Timestamp(disclosure_deadline(report_date.date())),
+            "available_date": fund_report_available_date(report_date),
             "availability_basis": "statutory_deadline",
             "metadata_conflict": False,
         }

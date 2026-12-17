@@ -567,3 +567,22 @@ def test_sw_monthly_audit_checks_month_continuity_and_fields(store: Store) -> No
     )
     assert field_issue["field"] == "dy"
     assert field_issue["severity"] == "error"
+
+
+def test_input_metrics_excludes_future_available_after_shared_pit_refactor() -> None:
+    from compass.services.data_quality import _input_metrics
+
+    frame = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2026-11-30", "2026-12-05"]),
+            "value": [1.0, 2.0],
+            "available_date": pd.to_datetime(["2026-12-01", "2026-12-20"]),
+        }
+    )
+    metrics = _input_metrics(frame, NOW)
+    assert metrics["rows"] == 1
+    assert metrics["months"] == 1
+    assert metrics["latest_value"] == pytest.approx(1.0)
+    assert metrics["latest_date"] == pd.Timestamp("2026-11-30")
+    assert metrics["latest_available"] == pd.Timestamp("2026-12-01")
+    assert metrics["age_days"] == 8

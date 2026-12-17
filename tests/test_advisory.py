@@ -713,3 +713,19 @@ def test_api_advisory_ok_invalid_as_of_and_empty_store(tmp_path) -> None:
         assert all(item["stance"] == "数据不足" for item in body["items"])
         assert all(item["coverage"] == 0.0 for item in body["items"])
         assert _forbidden_paths(body) == []
+
+
+def test_prepare_observation_release_date_priority_after_shared_pit_refactor() -> None:
+    from compass.domain.advisory import prepare_observation
+
+    frame = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-01-31", "2024-02-29"]),
+            "value": [1.0, 2.0],
+            "available_date": pd.to_datetime([pd.NaT, pd.Timestamp("2024-03-05")]),
+            "release_date": pd.to_datetime(["2024-02-05", "2024-03-01"]),
+        }
+    )
+    obs = prepare_observation(frame, as_of=pd.Timestamp("2024-03-04"))
+    assert list(obs["date"]) == [pd.Timestamp("2024-01-31")]
+    assert obs["available_date"].iloc[0] == pd.Timestamp("2024-02-05")
