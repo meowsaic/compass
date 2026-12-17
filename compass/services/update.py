@@ -85,6 +85,7 @@ def build_raw(store: Store, config: Config) -> dict[str, Any]:
     quotes = {k: q.to_dict() for k, q in store.portfolio.quotes().items()}
     return {
         "sw_monthly": sw_monthly,
+        "sw_monthly_field_names": store.market.series_field_names("sw_monthly"),
         "sw_daily": sw_daily,
         "cs_hist": cs_hist,
         "cs_dy": cs_dy,

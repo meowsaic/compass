@@ -788,12 +788,23 @@ def cmd_data(args: argparse.Namespace) -> None:
                 )
         return
     if action == "repair-sw":
-        from compass.services.data_repair import repair_sw_from_daily, sw_missing_months
+        from compass.services.data_repair import (
+            repair_sw_from_daily,
+            repair_sw_imp_proxy,
+            sw_missing_months,
+        )
         config = _config(args)
         config_codes = {m["ref"].split(":", 1)[1] for b in config.buckets for m in b.get("members", []) if str(m.get("ref", "")).startswith("sw:")}
         # 审计覆盖库内全部申万行业（31 个），而不是只修配置启用的子集。
         present_codes = set(store.market.latest_dates("sw_monthly"))
         codes = sorted(config_codes | present_codes)
+        cleaned = None
+        if getattr(args, "clean_imp", False):
+            cleaned = repair_sw_imp_proxy(store, log=log)
+            if not getattr(args, "fill", False):
+                result = {"clean_imp": cleaned}
+                _print_json(result) if _json_output(args) else print(json.dumps(result, ensure_ascii=False, indent=2))
+                return
         issues = sw_missing_months(store, codes)
         if getattr(args, "fill", False):
             written = repair_sw_from_daily(store, issues, log=log)
@@ -801,7 +812,28 @@ def cmd_data(args: argparse.Namespace) -> None:
             result = {"before": len(issues), "written_rows": written, "remaining": remaining}
         else:
             result = {"issues": issues, "hint": "加 --fill 从申万官方日度月内最后有效值补入缺失字段，不覆盖已有值"}
+        if cleaned is not None:
+            result["clean_imp"] = cleaned
         _print_json(result) if _json_output(args) else print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    if action == "clean-csindex":
+        from compass.services.data_repair import clean_csindex_pseudo_rows
+
+        result = clean_csindex_pseudo_rows(
+            store,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            log=log,
+        )
+        if _json_output(args):
+            _print_json(result)
+        else:
+            for name, info in result["datasets"].items():
+                verb = "将删除" if result["dry_run"] else "已删除"
+                print(
+                    f"{name}: {verb} {info['deleted_rows']} 行观测"
+                    f"（{info['candidate_dates']} 个标的-日期，"
+                    f"{info['first_date'] or '—'} ~ {info['last_date'] or '—'}）"
+                )
         return
     if action == "repair-meta":
         result = db_module.rebuild_series_meta(store.path)
@@ -1027,6 +1059,18 @@ def build_parser() -> argparse.ArgumentParser:
     q.set_defaults(func=cmd_data)
     q = dsub.add_parser("repair-sw", help="审计/补全申万历史缺失估值字段")
     q.add_argument("--fill", action="store_true")
+    q.add_argument(
+        "--clean-imp",
+        action="store_true",
+        help="清理 801950 在 2014-02~2016-12 的 Imp_ 国防军工代理行并修正 series_meta",
+    )
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_data)
+    q = dsub.add_parser(
+        "clean-csindex",
+        help="按确定性规则清理 cs_index/cs_index_long 非交易日伪行（保留 2005-01-01 基期行）",
+    )
+    q.add_argument("--dry-run", action="store_true")
     q.add_argument("--json", action="store_true")
     q.set_defaults(func=cmd_data)
     q = dsub.add_parser("repair-meta", help="重建可派生的 series_meta 统计")

@@ -10,10 +10,12 @@ from compass.config import Config
 from compass.domain.universes import cs_codes_from_config
 from compass.logging import log
 from compass.sources.csindex import (
+    CS_LONG_BASE_DATE,
     CSINDEX_HEADERS,
     CSINDEX_HOST_INTERVAL,
     REQUIRED_FIELDS,
     _extract_pe,
+    pseudo_row_mask,
 )
 from compass.sources.http import http_get
 from compass.sources.kline import fetch_daily as fetch_kline_daily
@@ -210,6 +212,10 @@ def refresh_cs_long(store: Store, code: str) -> int:
         df = _cs_long(code, start=start)
     else:
         df = _cs_long(code)
+    pseudo = pseudo_row_mask(df, protect_dates={CS_LONG_BASE_DATE})
+    if bool(pseudo.any()):
+        log(f"[中证长史] {code} 过滤 {int(pseudo.sum())} 行非交易日伪行")
+        df = df.loc[~pseudo].copy()
     store.market.register_dataset(CS_LONG_DATASET, "中证指数长历史", "input", provider="中证指数")
     return store.market.upsert_series(CS_LONG_DATASET, code, df, ["close", "pe", "amount"], name=code)
 

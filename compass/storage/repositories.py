@@ -320,6 +320,130 @@ class MarketStore:
             ).fetchall()
         return {str(r["ref"]): str(r["name"] or "") for r in rows}
 
+    def series_meta_map(self, dataset: str) -> dict[str, dict[str, dict[str, Any]]]:
+        """按 ref/field 返回 series_meta 元数据（名称、覆盖区间与行数）。"""
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
+            rows = conn.execute(
+                "SELECT ref,field,name,unit,first_date,last_date,row_count "
+                "FROM series_meta WHERE dataset=? ORDER BY ref,field",
+                (dataset,),
+            ).fetchall()
+        out: dict[str, dict[str, dict[str, Any]]] = {}
+        for row in rows:
+            out.setdefault(str(row["ref"]), {})[str(row["field"])] = {
+                "name": str(row["name"] or ""),
+                "unit": str(row["unit"] or ""),
+                "first_date": row["first_date"],
+                "last_date": row["last_date"],
+                "row_count": int(row["row_count"] or 0),
+            }
+        return out
+
+    def series_field_names(self, dataset: str) -> dict[str, dict[str, str]]:
+        """按 ref/field 返回 series_meta 名称，便于识别任一字段的代理前缀。"""
+        return {
+            ref: {field: str(meta.get("name") or "") for field, meta in fields.items()}
+            for ref, fields in self.series_meta_map(dataset).items()
+        }
+
+    def delete_observations_range(
+        self,
+        dataset: str,
+        ref: str,
+        start: str,
+        end: str,
+        *,
+        rename: str | None = None,
+    ) -> dict[str, Any]:
+        """删除指定 dataset/ref/日期范围内的观测，并可选重命名该序列。
+
+        返回删除行数、实际删除日期范围与剩余行数/日期范围；删除后重建
+        series_meta 统计。重复执行同一范围时 deleted_rows=0。
+        """
+        start_text, end_text = str(start)[:10], str(end)[:10]
+        with db.transaction(self.path) as conn:
+            stat = conn.execute(
+                "SELECT COUNT(*), MIN(date), MAX(date) FROM observations "
+                "WHERE dataset=? AND ref=? AND date>=? AND date<=?",
+                (dataset, ref, start_text, end_text),
+            ).fetchone()
+            deleted_rows = int(stat[0] or 0)
+            deleted_first, deleted_last = stat[1], stat[2]
+            if deleted_rows:
+                conn.execute(
+                    "DELETE FROM observations WHERE dataset=? AND ref=? AND date>=? AND date<=?",
+                    (dataset, ref, start_text, end_text),
+                )
+            if rename is not None:
+                conn.execute(
+                    "UPDATE series_meta SET name=? WHERE dataset=? AND ref=?",
+                    (rename, dataset, ref),
+                )
+        if deleted_rows:
+            db.rebuild_series_meta(self.path)
+        with read_scope(self.path, self.readonly, concurrent=self.concurrent_reads) as conn:
+            remain = conn.execute(
+                "SELECT COUNT(*), MIN(date), MAX(date) FROM observations WHERE dataset=? AND ref=?",
+                (dataset, ref),
+            ).fetchone()
+        return {
+            "dataset": dataset,
+            "ref": ref,
+            "start": start_text,
+            "end": end_text,
+            "deleted_rows": deleted_rows,
+            "deleted_first": deleted_first,
+            "deleted_last": deleted_last,
+            "remaining_rows": int(remain[0] or 0),
+            "remaining_first": remain[1],
+            "remaining_last": remain[2],
+        }
+
+    def delete_observations_dates(
+        self,
+        dataset: str,
+        selections: dict[str, list[str]],
+    ) -> dict[str, Any]:
+        """按 ref -> dates 批量删除观测（单事务），并重建 series_meta 统计。"""
+        per_ref: dict[str, dict[str, Any]] = {}
+        total = 0
+        with db.transaction(self.path) as conn:
+            for ref in sorted(selections):
+                dates = sorted({str(d)[:10] for d in selections[ref] if d})
+                if not dates:
+                    continue
+                placeholders = ",".join("?" for _ in dates)
+                stat = conn.execute(
+                    f"SELECT COUNT(*), MIN(date), MAX(date) FROM observations "
+                    f"WHERE dataset=? AND ref=? AND date IN ({placeholders})",
+                    (dataset, ref, *dates),
+                ).fetchone()
+                rows = int(stat[0] or 0)
+                if not rows:
+                    continue
+                conn.execute(
+                    f"DELETE FROM observations WHERE dataset=? AND ref=? AND date IN ({placeholders})",
+                    (dataset, ref, *dates),
+                )
+                per_ref[ref] = {
+                    "rows": rows,
+                    "dates": dates,
+                    "first_date": stat[1],
+                    "last_date": stat[2],
+                }
+                total += rows
+        if total:
+            db.rebuild_series_meta(self.path)
+        all_dates = [d for item in per_ref.values() for d in item["dates"]]
+        return {
+            "dataset": dataset,
+            "deleted_rows": total,
+            "refs": sorted(per_ref),
+            "first_date": min(all_dates) if all_dates else None,
+            "last_date": max(all_dates) if all_dates else None,
+            "per_ref": per_ref,
+        }
+
     def upsert_nt_holders(
         self,
         df: pd.DataFrame,

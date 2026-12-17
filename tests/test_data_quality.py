@@ -525,6 +525,28 @@ def test_sw_monthly_audit_covers_all_31_industries(store: Store) -> None:
     assert SW_MONTHLY_INDUSTRIES[-1] in issue["message"]
 
 
+def test_imp_proxy_series_warns_without_blocking_decision(store: Store) -> None:
+    from compass.storage import db
+
+    _seed_decision_inputs(store)
+    put(store, "sw_monthly", "801950", "2026-12-08", "close", 100.0)
+    for field, value in (("pe", 80.0), ("pb", 5.0), ("dy", 0.4)):
+        put(store, "sw_monthly", "801950", "2026-12-08", field, value)
+    with db.transaction(store.path) as conn:
+        conn.execute(
+            "UPDATE series_meta SET name='Imp_国防军工' "
+            "WHERE dataset='sw_monthly' AND ref='801950' AND field='dy'"
+        )
+    quality = assess_data_quality(store, {"buckets": []}, now=NOW)
+    assert quality["decision_ready"] is True, quality["blockers"]
+    assert quality["analysis_ready"] is True
+    imp = [i for i in quality["issues"] if i["code"] == "sw_monthly_imp_proxy_series"]
+    assert imp
+    assert imp[0]["severity"] == "warning"
+    assert imp[0]["ref"] == "801950"
+    assert not any(b["code"] == "sw_monthly_imp_proxy_series" for b in quality["blockers"])
+
+
 def test_sw_monthly_audit_checks_month_continuity_and_fields(store: Store) -> None:
     from compass.services.data_quality import SW_MONTHLY_INDUSTRIES
 
