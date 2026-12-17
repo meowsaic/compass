@@ -163,8 +163,8 @@ function AdvisoryPanel() {
 }
 
 function FlowsPanel() {
-  const [range, setRange] = useState('3y')
-  const [granularity, setGranularity] = useState('week')
+  const [range, setRange] = useState('1y')
+  const [granularity, setGranularity] = useState('day')
   const [data, setData] = useState<any>(null)
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
@@ -243,22 +243,40 @@ function FlowsPanel() {
   const idxDates: string[] = broadIndex.dates || []
   const idxMeta: any[] = broadIndex.indexes || []
 
+  const trendDateLabel = (v: string) => {
+    if (granularity === 'day') return v.slice(2) // 24-02-05
+    if (granularity === 'week') return v.slice(2, 10) // 24-02-23
+    return v.slice(0, 7) // 2024-02
+  }
+
   const broadIndexOption = useMemo(() => {
     const palette = ['#0e6a5c', '#b9652a', '#3d7ea6', '#8b5fbf', '#c49a3a', '#4e9a9a', '#b03a32', '#6e7f8f']
     const unit = idxMetric === 'value' ? '亿元' : '亿份'
     const metric = idxMetric === 'value' ? 'value' : 'shares'
+    const dense = idxDates.length > 80
+    const zoom: any[] | undefined = dense
+      ? [
+          { type: 'inside', start: 0, end: 100 },
+          {
+            type: 'slider', height: 16, bottom: 8, start: 0, end: 100,
+            borderColor: '#e4dccd', fillerColor: 'rgba(14,106,92,0.10)', handleStyle: { color: '#0e6a5c' },
+            textStyle: { fontSize: 10, color: '#756f62' }, dataBackground: { lineStyle: { color: '#c9c1b2' }, areaStyle: { color: '#efe9dc' } },
+          },
+        ]
+      : undefined
     return {
-      grid: { left: 62, right: 28, top: 46, bottom: 40 },
+      grid: { left: 62, right: 28, top: 46, bottom: dense ? 60 : 40 },
       tooltip: {
         trigger: 'axis',
         valueFormatter: (v: any) => (v == null ? '—' : `${Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 1 })} ${unit}`),
       },
       legend: { top: 0, type: 'scroll', textStyle: { fontSize: 11, color: '#756f62' } },
+      dataZoom: zoom,
       xAxis: {
         type: 'category',
         data: idxDates,
         boundaryGap: false,
-        axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: string) => v.slice(0, 7) },
+        axisLabel: { fontSize: 10, color: '#756f62', hideOverlap: true, formatter: trendDateLabel },
       },
       yAxis: {
         type: 'value',
@@ -274,11 +292,11 @@ function FlowsPanel() {
         showSymbol: false,
         connectNulls: false, // 缺份额/缺价期间必须断开，不能用平滑线跨过去
         data: (broadIndex[metric] || {})[row.index] || [],
-        lineStyle: { width: 2, color: palette[i % palette.length] },
+        lineStyle: { width: granularity === 'day' ? 1.6 : 2, color: palette[i % palette.length] },
         itemStyle: { color: palette[i % palette.length] },
       })),
     }
-  }, [broadIndex, idxMeta, idxDates, idxMetric])
+  }, [broadIndex, idxMeta, idxDates, idxMetric, granularity])
 
   const ntOption = useMemo(() => {
     const isShares = ntMode === 'shares'
@@ -314,18 +332,30 @@ function FlowsPanel() {
       })
     }
     const unit = isShares ? '亿份' : '亿元'
+    const dense = ntTrend.length > 80
+    const zoom: any[] | undefined = dense
+      ? [
+          { type: 'inside', start: 0, end: 100 },
+          {
+            type: 'slider', height: 16, bottom: 8, start: 0, end: 100,
+            borderColor: '#e4dccd', fillerColor: 'rgba(185,101,42,0.10)', handleStyle: { color: '#b9652a' },
+            textStyle: { fontSize: 10, color: '#756f62' }, dataBackground: { lineStyle: { color: '#c9c1b2' }, areaStyle: { color: '#efe9dc' } },
+          },
+        ]
+      : undefined
     return {
-      grid: { left: 62, right: 28, top: 38, bottom: 40 },
+      grid: { left: 62, right: 28, top: 38, bottom: dense ? 60 : 40 },
       tooltip: {
         trigger: 'axis',
         valueFormatter: (v: any) =>
           v == null ? '—' : `${Number(v) >= 0 && !isShares && !isValue ? '+' : ''}${Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 2 })} ${unit}`,
       },
       legend: { top: 0, textStyle: { fontSize: 11, color: '#756f62' } },
+      dataZoom: zoom,
       xAxis: {
         type: 'category',
         data: ntTrend.map((r: any) => r.date),
-        axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: string) => v.slice(0, 7) },
+        axisLabel: { fontSize: 10, color: '#756f62', hideOverlap: true, formatter: trendDateLabel },
       },
       yAxis: {
         type: 'value',
@@ -337,7 +367,7 @@ function FlowsPanel() {
       },
       series,
     }
-  }, [ntTrend, ntMode])
+  }, [ntTrend, ntMode, granularity])
 
   const idxRows = useMemo(() => {
     const totalShares = idxMeta.reduce((sum: number, m: any) => sum + (Number(m.shares_yi) || 0), 0)
@@ -455,7 +485,8 @@ function FlowsPanel() {
                 </table>
               </div>
               <div className="small muted">
-                份额与金额为各宽基在配置池内全部已上市 ETF 的合计；金额 = 份额 × 同期收盘价（场内价格口径，不等于基金净资产）；缺份额/缺价期间断开留空，不做前值填充。
+                份额与金额为各宽基在配置池内全部已上市 ETF 的合计；金额 = 份额 × 同期收盘价（场内价格口径，不等于基金净资产）；缺份额/缺价期间断开留空，不做前值填充（中证A500 等自 ETF 上市首日起纳入，上市前空白属于真实无数据，不补造）。
+                {granularity === 'day' && ' 日频点位较多：拖动底部缩放条或在图内滚轮缩放可查看局部。'}
               </div>
             </div>
           ) : (
@@ -563,7 +594,7 @@ function FlowsPanel() {
               </table>
             </div>
             <div className="small muted" style={{ marginTop: 6 }}>
-              全市场口径：份额取沪深交易所日频披露，跟踪标的按基金概况匹配，剔除增强/联接/LOF；仅作市场资金面参考，不改变核心配置。
+              全市场口径：份额取沪深交易所日频披露（本库自 2026-01-05 起采集），跟踪标的按基金概况匹配，剔除增强/联接/LOF；价格仅采集最近交易日快照，因此该表只展示最新截面；配置池趋势图则使用 2023-01 以来的完整日频份额与收盘价。仅作市场资金面参考，不改变核心配置。
             </div>
           </details>
         )}

@@ -97,6 +97,21 @@ def test_live_decision_and_advisory_snapshots(live_store, cfg):
     assert advisory["summary"]["total"] == len(advisory["items"])
 
 
+def test_national_team_trend_drops_holiday_bins_and_supports_daily(live_store, cfg):
+    from compass.services.flows import national_team_view
+
+    week = national_team_view(live_store, cfg, trend_range="1y", granularity="week")
+    assert "2026-02-20" not in week["broad_index_trend"]["dates"]
+    assert all(item["date"] != "2026-02-20" for item in week["trend"])
+    # 每个保留的周都必须至少有一个宽基有观测，不能再出现全体断线的空周期
+    assert week["broad_index_trend"]["dates"]
+    for pos in range(len(week["broad_index_trend"]["dates"])):
+        assert any((vals[pos] is not None) for vals in week["broad_index_trend"]["shares"].values())
+    day = national_team_view(live_store, cfg, trend_range="1y", granularity="day")
+    assert len(day["broad_index_trend"]["dates"]) > 200
+    assert len(day["trend"]) == len(day["broad_index_trend"]["dates"]) > 200
+
+
 def test_fund_industry_view_restores_sample_trend_and_crowding(live_store, cfg):
     from compass.services.flows import fund_industry_view
 

@@ -328,6 +328,11 @@ def _broad_index_trend(
         if not is_day:
             shares = shares.resample(rule).last()
             closes = closes.resample(rule).last()
+            # 重采样会为春节等整周休市凭空补出全空行；没有任何观测的周期不是“缺数据”，
+            # 直接剔除，否则图上会出现全体宽基同时断线的伪缺口。
+            has_obs = shares.notna().any(axis=1) | closes.notna().any(axis=1)
+            shares = shares[has_obs]
+            closes = closes[has_obs]
         shares = shares.reindex(columns=cols)
         closes = closes.reindex(columns=cols).reindex(shares.index)
         # 周期期末标签可能晚于最后一个真实观测日：标到实际截止日，杜绝未来日期。
@@ -867,12 +872,16 @@ def national_team_view(
             ).sort_index()
             price_r = price_daily.reindex(columns=eligible_codes)
         else:
-            stock_r = stock.resample(rule).last().reindex(columns=eligible_codes)
+            stock_raw = stock.resample(rule).last()
             flow_r = _aggregate_flow_periods(comparable, rule, codes=eligible_codes)
             price_daily = comparable.pivot_table(
                 index="date", columns="code", values="close", aggfunc="last"
             ).sort_index()
-            price_r = price_daily.resample(rule).last().reindex(columns=eligible_codes)
+            price_raw = price_daily.resample(rule).last()
+            # 与宽基拆分同口径：剔除整周/整月休市造成的全空重采样周期。
+            has_obs = stock_raw.notna().any(axis=1) | price_raw.notna().any(axis=1)
+            stock_r = stock_raw[has_obs].reindex(columns=eligible_codes)
+            price_r = price_raw[has_obs].reindex(columns=eligible_codes)
         stock_long = stock_r.sum(axis=1, min_count=len(eligible_codes)) / 1e8
         flow_long = flow_r / 1e8
         # 周期期末标签可能晚于最后一个观测（如 12-08 落在 12-11 周标签），
