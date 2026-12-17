@@ -480,8 +480,11 @@ def run_backtest(config: dict, panels: Panels) -> dict[str, Any]:
 def build_backtest_payload(store, config_obj, *, policy: dict | None = None) -> BacktestRun:
     """只计算回测 payload 与报告数据；落盘与 HTML 渲染由 services 负责。"""
     if config_obj is None:
-        raise ValueError("build_backtest_payload 需要显式传入 config")
-    cfg = config_obj
+        from compass.config import load_config
+
+        cfg = load_config()
+    else:
+        cfg = config_obj
     config = cfg.raw
     eng = config.get("engine") or {}
     start = str(eng.get("start", START))

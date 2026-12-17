@@ -196,7 +196,10 @@ def refresh_long(store: Store, config: ConfigView | None = None) -> dict[str, in
 
 def configured_cs_codes(config: ConfigView | dict | None = None) -> list[str]:
     """长历史中证代码：配置里的 cs 成员与默认长历史代码的并集。"""
-    raw = config if isinstance(config, dict) else config.raw
+    if config is None or isinstance(config, dict):
+        raw = config
+    else:
+        raw = config.raw
     return cs_codes_from_config(raw)
 
 

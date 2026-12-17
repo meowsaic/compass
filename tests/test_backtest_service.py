@@ -82,6 +82,27 @@ def test_build_backtest_payload_computes_without_persisting(store, fake_backtest
     assert store.artifacts.get("backtest") is None
 
 
+def test_build_backtest_payload_none_loads_default_config(store, fake_backtest, monkeypatch) -> None:
+    import compass.config as config_module
+    from compass.config import load_config, policy_fingerprint
+    from compass.engine.backtest import BacktestRun, build_backtest_payload
+
+    calls: list[bool] = []
+    real_load = config_module.load_config
+
+    def counting_load(*args, **kwargs):
+        calls.append(True)
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(config_module, "load_config", counting_load)
+    run = build_backtest_payload(store, None)
+
+    assert isinstance(run, BacktestRun)
+    assert calls == [True]
+    assert run.payload["config_hash"] == policy_fingerprint(load_config().raw)
+    assert store.artifacts.get("backtest") is None
+
+
 def test_publish_backtest_persists_artifact_and_writes_html(store, fake_backtest, tmp_path, monkeypatch) -> None:
     from compass.render import backtest_report
     from compass.services.backtest import publish_backtest
