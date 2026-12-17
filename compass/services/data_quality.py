@@ -8,6 +8,7 @@ from typing import Any
 import pandas as pd
 
 from compass.config import Config
+from compass.sources.csindex import CS_PE_JUMP_RATIO
 from compass.storage.repositories import Store
 
 # max_age 是自然日；阈值覆盖周末和常见节假日。long/optional 数据不阻断当前决策。
@@ -66,6 +67,9 @@ SW_MONTHLY_FIELDS = ("close", "pe", "pb", "dy")
 # 2017-01~2021-11 上游月报/日度均只返回 27 个行业（无 801950），是申万分类口径
 # 调整导致的真实空缺，不是抓取失败；连续性检查对该区间单独豁免。
 SW_KNOWN_REF_GAPS = {"801950": (pd.Period("2017-01", freq="M"), pd.Period("2021-11", freq="M"))}
+SW_IMP_PROXY_PREFIX = "Imp_"
+# 中证 PE 起点晚于收盘价起点超过该天数（或样本不足 36 个月）时只展示覆盖/起点，不补值。
+CS_PE_SHORT_LAG_DAYS = 90
 
 
 def _sw_monthly_audit(store: Store) -> list[dict[str, Any]]:
@@ -157,6 +161,141 @@ def _sw_monthly_audit(store: Store) -> list[dict[str, Any]]:
                 f"行业：{', '.join(bad_refs[:6])}{' 等' if len(bad_refs) > 6 else ''}）"
             ),
         })
+    meta = store.market.series_meta_map("sw_monthly")
+    for ref in sorted(meta):
+        fields = meta.get(ref) or {}
+        imp_fields = sorted(
+            field
+            for field, item in fields.items()
+            if str(item.get("name") or "").startswith(SW_IMP_PROXY_PREFIX)
+        )
+        if not imp_fields:
+            continue
+        last_date = next(
+            (item.get("last_date") for item in fields.values() if item.get("last_date")),
+            None,
+        )
+        issues.append({
+            "code": "sw_monthly_imp_proxy_series",
+            "severity": "warning",
+            "ref": str(ref),
+            "field": ",".join(imp_fields),
+            "last_date": str(last_date) if last_date else None,
+            "message": (
+                f"行业 {ref} 存在 Imp_ 代理序列（字段：{', '.join(imp_fields)}），"
+                "不进入估值统计（非阻断告警）"
+            ),
+        })
+    return issues
+
+
+def _cs_pe_coverage(store: Store, dataset: str) -> list[dict[str, Any]]:
+    """中证指数 PE 覆盖/起点：只展示覆盖，不补值。"""
+    meta = store.market.series_meta_map(dataset)
+    pe_long = store.market.load_series(dataset, fields=["pe"])
+    months_by_ref: dict[str, int] = {}
+    if not pe_long.empty:
+        work = pe_long.copy()
+        work["ref"] = work["ref"].astype(str)
+        work["month"] = pd.to_datetime(work["date"], errors="coerce").dt.to_period("M")
+        work = work.dropna(subset=["month"])
+        for ref, group in work.groupby("ref"):
+            months_by_ref[str(ref)] = int(group["month"].nunique())
+    rows: list[dict[str, Any]] = []
+    for ref in sorted(meta):
+        close_meta = (meta.get(ref) or {}).get("close") or {}
+        pe_meta = (meta.get(ref) or {}).get("pe") or {}
+        if not pe_meta:
+            continue
+        close_first = close_meta.get("first_date")
+        pe_first = pe_meta.get("first_date")
+        lag_days = None
+        if close_first and pe_first:
+            lag_days = int((pd.Timestamp(pe_first) - pd.Timestamp(close_first)).days)
+        pe_months = months_by_ref.get(str(ref), 0)
+        rows.append(
+            {
+                "ref": str(ref),
+                "close_first_date": close_first,
+                "pe_first_date": pe_first,
+                "pe_last_date": pe_meta.get("last_date"),
+                "pe_rows": int(pe_meta.get("row_count") or 0),
+                "pe_months": pe_months,
+                "starts_later_days": lag_days,
+                "short_36m": bool(0 < pe_months < 36),
+                "short_history": bool(
+                    (lag_days is not None and lag_days > CS_PE_SHORT_LAG_DAYS)
+                    or (0 < pe_months < 36)
+                ),
+            }
+        )
+    return rows
+
+
+def _cs_index_audit(store: Store, dataset: str) -> list[dict[str, Any]]:
+    """中证指数非阻断审计：PE 水平跳变告警（不改值）与短 PE 历史覆盖展示。"""
+    issues: list[dict[str, Any]] = []
+    pe_long = store.market.load_series(dataset, fields=["pe"])
+    if not pe_long.empty:
+        work = pe_long.copy()
+        work["ref"] = work["ref"].astype(str)
+        work["value"] = pd.to_numeric(work["value"], errors="coerce")
+        work["date"] = pd.to_datetime(work["date"], errors="coerce")
+        work = work.dropna(subset=["date", "value"]).sort_values(["ref", "date"])
+        work["prev"] = work.groupby("ref")["value"].shift(1)
+        work["ratio"] = work["value"] / work["prev"]
+        jumps = work[
+            work["prev"].notna()
+            & (work["prev"] > 0)
+            & (
+                (work["ratio"] >= CS_PE_JUMP_RATIO)
+                | (work["ratio"] <= 1 / CS_PE_JUMP_RATIO)
+            )
+        ]
+        for row in jumps.itertuples():
+            date_text = pd.Timestamp(row.date).strftime("%Y-%m-%d")
+            prev_value = float(row.prev)
+            current_value = float(row.value)
+            ratio = float(row.ratio)
+            issues.append({
+                "code": "cs_pe_level_jump",
+                "severity": "warning",
+                "ref": str(row.ref),
+                "field": "pe",
+                "date": date_text,
+                "last_date": date_text,
+                "prev": round(prev_value, 4),
+                "current": round(current_value, 4),
+                "ratio": round(ratio, 4),
+                "multiple": round(ratio, 2),
+                "note": "上游口径待核验；历史值未修改",
+                "message": (
+                    f"{row.ref} PE 在 {date_text} 由 {prev_value:.2f} 变为 {current_value:.2f}"
+                    f"（{ratio:.2f}x），上游口径待核验（仅告警，未修改历史值）"
+                ),
+            })
+    if dataset == "cs_index":
+        for item in _cs_pe_coverage(store, dataset):
+            if not item["short_history"]:
+                continue
+            months_text = f"{item['pe_months']} 个月"
+            if item["short_36m"]:
+                months_text += "（不足 36 个月）"
+            issues.append({
+                "code": "short_pe_history",
+                "severity": "warning",
+                "ref": item["ref"],
+                "field": "pe",
+                "last_date": item["pe_last_date"],
+                "pe_first_date": item["pe_first_date"],
+                "pe_months": item["pe_months"],
+                "starts_later_days": item["starts_later_days"],
+                "note": "仅展示覆盖/起点，不补值",
+                "message": (
+                    f"{item['ref']} PE 自 {item['pe_first_date']} 起（{months_text}，"
+                    f"晚于收盘价起点 {item['close_first_date']}），仅展示覆盖/起点，不补值"
+                ),
+            })
     return issues
 
 
@@ -864,13 +1003,15 @@ def assess_data_quality(
 
         if info.key == "sw_monthly" and info.rows:
             issues.extend(_sw_monthly_audit(store))
+        if info.key in ("cs_index", "cs_index_long") and info.rows:
+            issues.extend(_cs_index_audit(store, info.key))
 
         for issue in issues:
             issue_rows.append({"dataset": info.key, **issue})
         errors = [i for i in issues if i["severity"] == "error"]
         warnings = [i for i in issues if i["severity"] == "warning"]
         status = "error" if errors else ("warning" if warnings else "ok")
-        items.append({
+        item_payload = {
             **info.__dict__,
             "title": info.title if info.title != info.key else definition["title"],
             "category": definition.get("category", "其他"),
@@ -887,7 +1028,10 @@ def assess_data_quality(
             "field_coverage": _field_coverage(info.key, definition, latest_all),
             "issues": issues,
             "last_fetch": log,
-        })
+        }
+        if info.key in ("cs_index", "cs_index_long"):
+            item_payload["pe_coverage"] = _cs_pe_coverage(store, info.key)
+        items.append(item_payload)
 
     # nt_holders 是独立表，不在 observations 目录中；不单独检查会让一个
     # 343 天未更新的定期报告数据集伪装成“0 问题”。空表与抓取失败也必须可见。

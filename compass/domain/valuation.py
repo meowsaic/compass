@@ -8,6 +8,30 @@ import pandas as pd
 
 from compass.domain.format import band_lookup, clamp, pct_rank, safe_float
 
+IMP_PROXY_PREFIX = "Imp_"
+
+
+def _imp_proxy_refs(raw: dict, hist: pd.DataFrame) -> set[str]:
+    """识别任一字段带 Imp_ 前缀的申万序列（series_names 的 MAX(name) 会掩盖它）。"""
+    refs: set[str] = set()
+    field_names = raw.get("sw_monthly_field_names") or {}
+    if isinstance(field_names, dict):
+        for code, fields in field_names.items():
+            if isinstance(fields, dict):
+                names = [
+                    str(value.get("name") or "") if isinstance(value, dict) else str(value or "")
+                    for value in fields.values()
+                ]
+            elif isinstance(fields, (list, tuple, set)):
+                names = [str(value or "") for value in fields]
+            else:
+                names = [str(fields or "")]
+            if any(name.startswith(IMP_PROXY_PREFIX) for name in names):
+                refs.add(str(code))
+    for code in raw.get("sw_monthly_imp_refs") or []:
+        refs.add(str(code))
+    return refs
+
 
 def build_industry_metrics(raw: dict) -> list[dict]:
     hist = raw["sw_monthly"].copy()
@@ -15,12 +39,20 @@ def build_industry_metrics(raw: dict) -> list[dict]:
     if hist.empty:
         return []
     hist["date"] = pd.to_datetime(hist["date"])
-    # 申万历史里 801950 在 2014-2016 以“Imp_国防军工”名义出现，属于拼接/插补样本；
-    # 直接按代码合并会把国防军工的估值混入煤炭历史，这里统一剔除 Imp_ 前缀的行。
+    # 申万历史里 801950 在 2014-2016 以“Imp_国防军工”名义出现（且 4 个字段的
+    # series_meta name 混有“煤炭”与“Imp_国防军工”，MAX(name) 会得到“煤炭”）；
+    # 这里按“任一字段带 Imp_ 前缀”识别代理序列，并同时剔除行级 Imp_ 名称行。
+    imp_refs = _imp_proxy_refs(raw, hist)
+    if imp_refs and "code" in hist.columns:
+        hist = hist[~hist["code"].astype(str).isin(imp_refs)].copy()
     if "name" in hist.columns:
-        hist = hist[~hist["name"].astype(str).str.startswith("Imp_")].copy()
+        hist = hist[~hist["name"].astype(str).str.startswith(IMP_PROXY_PREFIX)].copy()
+    if hist.empty:
+        return []
     if not daily.empty:
         daily["date"] = pd.to_datetime(daily["date"])
+        if "name" in daily.columns:
+            daily = daily[~daily["name"].astype(str).str.startswith(IMP_PROXY_PREFIX)].copy()
     latest_date = hist["date"].max()
     if not daily.empty:
         latest_date = max(latest_date, daily["date"].max())
