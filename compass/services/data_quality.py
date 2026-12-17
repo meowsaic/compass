@@ -8,53 +8,23 @@ from typing import Any
 import pandas as pd
 
 from compass.config import Config, policy_fingerprint
+from compass.registry import (
+    CATEGORY_ORDER,
+    DATASETS,
+    api_dataset_definitions,
+    dataset_definition,
+)
 from compass.sources.csindex import CS_PE_JUMP_RATIO
 from compass.storage.repositories import Store
 
-# max_age 是自然日；阈值覆盖周末和常见节假日。long/optional 数据不阻断当前决策。
-# category 用于 Web 数据页按类别分组展示；未登记的运行库数据集归入“其他”。
-DATASETS: dict[str, dict[str, Any]] = {
-    "sw_monthly": {"title": "申万一级行业月度估值", "category": "核心估值", "provider": "申万宏源", "frequency": "monthly", "unit": "点 / 倍 / %", "max_age": 50, "critical": True, "fields": ["close", "pe", "pb", "dy"]},
-    "sw_weekly": {"title": "申万一级行业周度估值", "category": "核心估值", "provider": "申万宏源", "frequency": "weekly", "unit": "点 / 倍 / %", "max_age": 20, "critical": False, "fields": ["close", "dy"]},
-    "sw_daily": {"title": "申万一级行业日度估值", "category": "核心估值", "provider": "申万宏源", "frequency": "daily", "unit": "点 / 倍 / %", "max_age": 12, "critical": False, "fields": ["close", "pe", "pb", "dy"]},
-    "cs_index": {"title": "中证指数日度行情与 PE", "category": "核心估值", "provider": "中证指数", "frequency": "daily", "unit": "点 / 倍", "max_age": 10, "critical": True, "fields": ["close", "pe"]},
-    "cs_dividend": {"title": "中证指数股息率", "category": "核心估值", "provider": "中证指数", "frequency": "daily", "unit": "%", "max_age": 15, "critical": False, "fields": ["dy1", "dy2"]},
-    "erp_history": {"title": "ERP 历史（日频）", "category": "核心估值", "provider": "本地派生", "frequency": "daily", "unit": "%", "max_age": 20, "critical": False, "fields": ["erp"]},
-    "sw_benchmark": {"title": "申万一级行业基准权重（中证全指）", "category": "核心估值", "provider": "中证指数", "frequency": "monthly", "unit": "%", "max_age": 45, "critical": False, "fields": ["weight_pct"]},
-    "treasury": {"title": "10 年期国债收益率", "category": "核心估值", "provider": "东方财富", "frequency": "daily", "unit": "%", "max_age": 10, "critical": True, "fields": ["cn10y"]},
-    "legulegu_pe": {"title": "沪深300静态 PE（仅长历史补缺）", "category": "核心估值", "provider": "乐咕乐股", "frequency": "daily", "unit": "倍", "max_age": 15, "critical": False, "fields": ["static_pe"]},
-    "margin": {"title": "融资融券（沪深京合计）", "category": "资金面与 ETF", "provider": "东方财富", "frequency": "daily", "unit": "亿元 / % / 人", "max_age": 10, "critical": False, "fields": ["margin_balance", "balance_ratio", "trade_amt_ratio"]},
-    "nt_shares": {"title": "ETF 交易所份额", "category": "资金面与 ETF", "provider": "沪深交易所", "frequency": "daily", "unit": "份", "max_age": 10, "critical": False, "fields": ["shares"]},
-    "nt_prices": {"title": "ETF 收盘价", "category": "资金面与 ETF", "provider": "新浪财经", "frequency": "daily", "unit": "元", "max_age": 10, "critical": False, "fields": ["close"]},
-    "nt_holders": {"title": "ETF 前十大持有人定期报告", "category": "资金面与 ETF", "provider": "基金定期报告", "frequency": "半年 / 年度", "unit": "份 / %", "max_age": 220, "critical": False, "fields": ["shares", "pct"]},
-    "nt_holder_reports": {"title": "ETF 定期报告持有人可用日与汇总", "category": "资金面与 ETF", "provider": "基金定期报告 / 东方财富公告", "frequency": "半年 / 年度", "unit": "只 / 份 / %", "max_age": None, "critical": False, "fields": []},
-    "etf_universe_shares": {"title": "全市场同指数 ETF 份额", "category": "资金面与 ETF", "provider": "沪深交易所", "frequency": "daily", "unit": "份", "max_age": 10, "critical": False, "fields": ["shares"]},
-    "etf_universe_prices": {"title": "全市场同指数 ETF 最新价", "category": "资金面与 ETF", "provider": "新浪财经", "frequency": "daily", "unit": "元", "max_age": 10, "critical": False, "fields": ["close"]},
-    "etf_profile": {"title": "ETF 基金概况快照（成立日/规模/费率）", "category": "资金面与 ETF", "provider": "天天基金 F10", "frequency": "snapshot", "unit": "亿元 / % / YYYYMMDD", "max_age": None, "critical": False, "fields": []},
-    "etf_nav": {"title": "宽基 ETF 日频净值", "category": "资金面与 ETF", "provider": "东方财富", "frequency": "daily", "unit": "元", "max_age": 10, "critical": False, "fields": ["nav", "acc_nav"]},
-    "cs_index_long": {"title": "中证指数长历史", "category": "市场与宏观", "provider": "历史归档 / 中证指数", "frequency": "daily", "unit": "点 / 倍", "max_age": 45, "critical": False, "fields": ["close", "pe"]},
-    # 综合赔率输入：只检查新鲜度（不阻断决策），字段缺失由 research odds 的覆盖率报告暴露。
-    "lg_valuation": {"title": "全A估值（乐咕）", "category": "赔率与另类资产", "provider": "乐咕乐股", "frequency": "daily/monthly", "unit": "倍 / 比例 / %", "max_age": 15, "critical": False, "fields": ["pb_median", "broken_net_ratio", "dy", "pe_ttm_median"]},
-    "macro_cn": {"title": "中国季度 GDP", "category": "市场与宏观", "provider": "国家统计局", "frequency": "quarterly", "unit": "% / 亿元", "max_age": 130, "critical": False, "fields": ["gdp_yoy_nominal", "gdp_ttm"]},
-    "market_monthly": {"title": "沪深股市月度市值与成交额", "category": "市场与宏观", "provider": "沪深交易所", "frequency": "monthly", "unit": "亿元", "max_age": 50, "critical": False, "fields": ["total_mcap", "amount", "turnover_mcap"]},
-    "bond_index": {"title": "中债-新综合指数", "category": "市场与宏观", "provider": "中国债券信息网", "frequency": "daily", "unit": "点", "max_age": 15, "critical": False, "fields": ["close"]},
-    "fund_issuance": {"title": "新成立基金发行份额", "category": "市场与宏观", "provider": "东方财富", "frequency": "monthly", "unit": "亿份", "max_age": 45, "critical": False, "fields": ["shares_equity"]},
-    "market_snapshot": {"title": "全市场个股快照聚合", "category": "市场与宏观", "provider": "腾讯行情", "frequency": "daily", "unit": "家 / 倍 / 比例", "max_age": 10, "critical": False, "fields": ["breadth_pct", "concentration"]},
-    "market_snapshot_history": {"title": "全市场横截面聚合（历史回补）", "category": "市场与宏观", "provider": "腾讯行情", "frequency": "daily", "unit": "家 / 亿元 / 比例", "max_age": None, "critical": False, "fields": ["breadth_pct", "concentration"]},
-    "treasury_long": {"title": "国债长历史（2Y/10Y）", "category": "市场与宏观", "provider": "历史归档 / 东方财富", "frequency": "daily", "unit": "%", "max_age": 45, "critical": False, "fields": ["cn2y", "cn10y"]},
-    "spx": {"title": "标普500长历史", "category": "赔率与另类资产", "provider": "历史归档", "frequency": "daily", "unit": "点", "max_age": 45, "critical": False, "fields": ["close"]},
-    "gold": {"title": "黄金长历史", "category": "赔率与另类资产", "provider": "上海黄金交易所 / 新浪财经（沪金主力连续 AU0）", "frequency": "daily", "unit": "元/克", "max_age": 45, "critical": False, "fields": ["close"]},
-    "soybean": {"title": "豆粕长历史", "category": "赔率与另类资产", "provider": "历史归档", "frequency": "daily", "unit": "点", "max_age": 45, "critical": False, "fields": ["close"]},
-    # 资金面数据不参与正式决策，但必须可见；只检查新鲜度，不把行业字段当必填。
-    "fund_positions": {"title": "主动权益基金股票仓位", "category": "基金持仓研究", "provider": "天天基金", "frequency": "quarterly", "unit": "%", "max_age": 120, "critical": False, "fields": []},
-    "fund_holdings_top10": {"title": "主动权益基金前十大重仓", "category": "基金持仓研究", "provider": "天天基金", "frequency": "quarterly", "unit": "%", "max_age": 120, "critical": False, "fields": []},
-    "fund_holdings_full": {"title": "主动权益基金全量持仓", "category": "基金持仓研究", "provider": "天天基金", "frequency": "semi-annual", "unit": "%", "max_age": 220, "critical": False, "fields": []},
-    "fund_holdings_sample": {"title": "头部基金长历史样本持仓（2014-2024 冻结）", "category": "基金持仓研究", "provider": "天天基金", "frequency": "semi-annual", "unit": "%", "max_age": None, "critical": False, "fields": []},
-    "fund_industry_agg": {"title": "主动权益基金行业配置聚合", "category": "基金持仓研究", "provider": "本地派生", "frequency": "semi-annual", "unit": "%", "max_age": 220, "critical": False, "fields": []},
-    "fund_nav": {"title": "基金规模/净值", "category": "基金持仓研究", "provider": "天天基金", "frequency": "quarterly", "unit": "亿元", "max_age": 120, "critical": False, "fields": []},
-}
-
-CATEGORY_ORDER = ["核心估值", "市场与宏观", "资金面与 ETF", "基金持仓研究", "赔率与另类资产", "其他"]
+__all__ = [
+    "CATEGORY_ORDER",
+    "DATASETS",
+    "assess_data_quality",
+    "cached_data_quality",
+    "data_snapshot",
+    "dataset_definition",
+]
 
 # 申万一级行业 2021 版 31 个代码；质量检查必须覆盖全部行业，而不只是配置启用的子集。
 SW_MONTHLY_INDUSTRIES = (
@@ -317,16 +287,9 @@ def _cs_index_audit(
     return issues
 
 
-def dataset_definition(key: str) -> dict[str, Any]:
-    return DATASETS.get(
-        key,
-        {"title": key, "category": "其他", "provider": "", "frequency": "", "unit": "", "max_age": None, "critical": False, "fields": []},
-    )
-
-
 def _field_coverage(key: str, definition: dict[str, Any], latest_all: dict[str, dict[str, dict[str, tuple[str, Any]]]]) -> dict[str, Any]:
-    """已定义字段在最新观测中的覆盖情况；用于显式暴露 pb_median 这类缺失字段。"""
-    expected = [str(f) for f in definition.get("fields", [])]
+    """门禁必填字段在最新观测中的覆盖情况；可选字段不改变门禁与告警。"""
+    expected = [str(f) for f in definition.get("required_fields", definition.get("fields", []))]
     if not expected:
         return {"expected": 0, "present": [], "missing": [], "ratio": None}
     refs = latest_all.get(key, {})
@@ -1029,7 +992,7 @@ def assess_data_quality(
 
         # 日期新鲜不等于字段完整：逐字段检查最新观测，避免只有 close 时
         # 仍把缺少 PE、利率或股息率的数据判为可决策。
-        required_fields = [str(f) for f in definition.get("fields", [])]
+        required_fields = [str(f) for f in definition.get("required_fields", definition.get("fields", []))]
         if required_fields and info.rows:
             refs_to_check: list[str] = [""]
             if info.key in {"cs_index", "cs_dividend", "legulegu_pe"}:
@@ -1315,7 +1278,8 @@ def assess_data_quality(
         "issue_count": len(all_issues),
         "issues": all_issues,
         "datasets": items,
-        "definitions": DATASETS,
+        # 既有 API 契约保持旧形状（fields 为门禁字段）；完整字段见 registry。
+        "definitions": api_dataset_definitions(),
     }
 
 

@@ -11,9 +11,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from compass import SCHEMA_VERSION, __version__
+from compass import __version__
 from compass.application import AppContext
 from compass.config import ConfigError, policy_fingerprint
+from compass.contracts import API_ROUTES, RouteContext
 from compass.domain.decision.policy import PolicyError
 from compass.domain.ledger import PortfolioError
 from compass.paths import ROOT
@@ -121,9 +122,19 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
         log.exception("Unhandled API error %s", error_id)
         return JSONResponse(status_code=500, content={"error": {"code": "internal_error", "message": "服务执行失败，请查看本地日志", "error_id": error_id}})
 
+    def _route_context() -> RouteContext:
+        return RouteContext(
+            store=context.store,
+            config=context.config,
+            queries=context.queries,
+            snapshot=False,
+            latest_task=_latest_analysis_task,
+            verify=lambda: _cached_verify(context.store.path, context.store),
+        )
+
     @app.get("/api/health")
     def health():
-        return {"ok": True, "version": __version__, "schema_version": SCHEMA_VERSION}
+        return API_ROUTES["/api/health"](_route_context())
 
     def _latest_analysis_task() -> dict | None:
         """最近一次产出分析的任务状态；失败时页面据此提示“仍是上一轮结论”。"""
@@ -137,60 +148,11 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
 
     @app.get("/api/overview")
     def overview():
-        analysis = context.queries.analysis()
-        quality = context.queries.quality()
-        info = context.store.artifacts.info("analysis")
-        return {
-            "analysis": analysis,
-            "portfolio": context.queries.portfolio_view(analysis),
-            "freshness": context.queries.freshness(),
-            "quality": {
-                k: quality.get(k)
-                for k in (
-                    "checked_at", "analysis_ready", "decision_ready",
-                    "blockers", "warnings", "decision_issues", "status",
-                    "analysis_status", "decision_status",
-                    "issue_count", "blocking_issue_count", "decision_blocker_count",
-                    "decision_warning_count", "issues", "readiness_note",
-                )
-                if k in quality
-            },
-            "config_hash": policy_fingerprint(context.config.raw),
-            # 任务失败不会改动 artifact：页面必须显式看到“这是上一轮结论”，
-            # 否则重算失败后仪表盘仍像刚更新过一样展示旧数字。
-            "analysis_status": {
-                "task": _latest_analysis_task(),
-                "artifact_generated_at": info.generated_at if info else None,
-            },
-        }
+        return API_ROUTES["/api/overview"](_route_context())
 
     @app.get("/api/config")
     def config():
-        from compass.domain.decision import (
-            decision_policy_fingerprint,
-            detect_config_conflicts,
-            load_decision_policy,
-        )
-
-        decision_policy_error: str | None = None
-        decision_fingerprint: str | None = None
-        conflicts: list[dict] = []
-        try:
-            decision_policy = load_decision_policy()
-            decision_fingerprint = decision_policy_fingerprint(decision_policy)
-            conflicts = detect_config_conflicts(context.config.raw, decision_policy)
-        except Exception as exc:  # noqa: BLE001 - 决策参数不可用时接口仍需可读
-            decision_policy_error = str(exc)
-        return {
-            "config": context.config.raw,
-            "policy_hash": policy_fingerprint(context.config.raw),
-            "decision_policy_fingerprint": decision_fingerprint,
-            "decision_policy_error": decision_policy_error,
-            "config_conflicts": conflicts,
-            "config_conflicts_blocking": any(
-                item.get("severity") == "blocker" for item in conflicts
-            ),
-        }
+        return API_ROUTES["/api/config"](_route_context())
 
     @app.put("/api/config/profile")
     def update_profile(payload: ProfileInput):
@@ -199,18 +161,15 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
 
     @app.get("/api/industries")
     def industries():
-        analysis = context.queries.analysis()
-        return {"industries": analysis.get("industries", []), "indices": analysis.get("indices", []), "ai_assets": analysis.get("ai_assets", []), "as_of": analysis.get("as_of")}
+        return API_ROUTES["/api/industries"](_route_context())
 
     @app.get("/api/flows")
     def flows(range: Literal["1y", "3y", "5y", "all"] = "3y", granularity: Literal["day", "week", "month"] = "week"):
-        return context.queries.flows(trend_range=range, granularity=granularity)
+        return API_ROUTES["/api/flows"](_route_context(), range=range, granularity=granularity)
 
     @app.get("/api/industry-position")
     def industry_position():
-        from compass.services.flows import fund_industry_view
-
-        return fund_industry_view(context.store, context.config)
+        return API_ROUTES["/api/industry-position"](_route_context())
 
     @app.get("/api/decision")
     def decision(as_of: str | None = None):
@@ -233,22 +192,16 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
                         }
                     },
                 )
-        from compass.services.decision import cached_decision_snapshot
-
-        return cached_decision_snapshot(
-            context.store,
-            as_of=as_of,
-            config=context.config.raw,
-        )
+        return API_ROUTES["/api/decision"](_route_context(), as_of=as_of)
 
     @app.get("/api/decision-snapshots")
     def decision_snapshots(limit: int = 12):
-        return context.queries.decision_snapshots(limit=max(1, min(60, limit)))
+        return API_ROUTES["/api/decision-snapshots"](_route_context(), limit=limit)
 
     @app.get("/api/advisory")
     def advisory(as_of: str | None = None):
         # 建议层独立只读链路：只给研究建议，不生成订单、不占核心权重、不进核心回测。
-        from compass.services.advisory import cached_advisory_snapshot, parse_as_of
+        from compass.services.advisory import parse_as_of
 
         if as_of is not None:
             try:
@@ -258,33 +211,19 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
                     status_code=400,
                     content={"error": {"code": "invalid_input", "message": str(exc)}},
                 )
-        return cached_advisory_snapshot(
-            context.store,
-            as_of=as_of,
-            config=context.config.raw,
-        )
+        return API_ROUTES["/api/advisory"](_route_context(), as_of=as_of)
 
     @app.get("/api/source-health")
     def source_health():
-        return context.queries.source_health()
+        return API_ROUTES["/api/source-health"](_route_context())
 
     @app.get("/api/backtest")
     def backtest():
-        store = context.store
-        return {
-            "backtest": store.artifacts.get("backtest") or {},
-            "info": store.artifacts.info("backtest"),
-            "history": store.artifacts.history("backtest", 10),
-            "config_hash": policy_fingerprint(context.config.raw),
-            "engine_version": __version__,
-        }
+        return API_ROUTES["/api/backtest"](_route_context())
 
     @app.get("/api/portfolio")
     def portfolio():
-        view = context.queries.portfolio_view()
-        view["transactions"] = [tx.to_dict() for tx in context.store.portfolio.transactions()]
-        view["has_account"] = context.store.portfolio.has_account()
-        return view
+        return API_ROUTES["/api/portfolio"](_route_context())
 
     @app.post("/api/portfolio/transactions")
     def add_transaction(payload: TransactionInput):
@@ -303,13 +242,7 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
 
     @app.get("/api/data")
     def data_quality():
-        quality = context.queries.quality()
-        return {
-            **quality,
-            "fetch_log": context.store.market.fetch_log(100),
-            "artifacts": [a.__dict__ for a in context.store.artifacts.list()],
-            "verification": _cached_verify(context.store.path, context.store),
-        }
+        return API_ROUTES["/api/data"](_route_context())
 
     @app.post("/api/data/verify")
     def verify_database():

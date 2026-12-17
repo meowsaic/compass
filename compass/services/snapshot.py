@@ -12,48 +12,29 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from compass import SCHEMA_VERSION, __version__
-from compass.config import POLICY_KEYS, load_config, policy_fingerprint
+from compass.config import load_config
+from compass.contracts import (
+    API_ROUTES,
+    FLOW_GRANULARITIES,
+    FLOW_RANGES,
+    QUALITY_KEYS,
+    SNAPSHOT_ROUTE_FILES,
+    TRANSACTION_KEYS,
+    RouteContext,
+)
 from compass.paths import CONFIG, DB
 from compass.services import frame_cache
-from compass.services.advisory import cached_advisory_snapshot
-from compass.services.decision import cached_decision_snapshot
-from compass.services.flows import fund_industry_view
 from compass.services.queries import Queries
 from compass.storage.repositories import Store
 
-FLOW_RANGES = ("1y", "3y", "5y", "all")
-FLOW_GRANULARITIES = ("day", "week", "month")
-QUALITY_KEYS = (
-    "checked_at",
-    "analysis_ready",
-    "decision_ready",
-    "blockers",
-    "warnings",
-    "decision_issues",
-    "status",
-    "analysis_status",
-    "decision_status",
-    "issue_count",
-    "blocking_issue_count",
-    "decision_blocker_count",
-    "decision_warning_count",
-    "issues",
-    "readiness_note",
-)
-TRANSACTION_KEYS = (
-    "id",
-    "date",
-    "side",
-    "code",
-    "market",
-    "name",
-    "bucket",
-    "shares",
-    "price",
-    "fee",
-    "seq",
-)
+__all__ = [
+    "FLOW_GRANULARITIES",
+    "FLOW_RANGES",
+    "QUALITY_KEYS",
+    "TRANSACTION_KEYS",
+    "export_snapshot",
+]
+
 SENSITIVE_KEY_RE = re.compile(
     r"(password|passwd|secret|token|cookie|authorization|api[_-]?key|"
     r"db_path|config_path|cache_dir|log_file|credential)",
@@ -118,10 +99,6 @@ class _Sanitizer:
         return value
 
 
-def _artifact_info(info: Any) -> dict[str, Any] | None:
-    return info.__dict__ if info is not None else None
-
-
 def export_snapshot(
     output_dir: Path,
     *,
@@ -146,98 +123,24 @@ def export_snapshot(
     if config_file is not None:
         sanitizer_roots.append(config_file.parent)
     sanitize = _Sanitizer(tuple(sanitizer_roots)).clean
-    fingerprint = policy_fingerprint(config.raw)
-
-    analysis = queries.analysis()
-    quality = queries.quality()
-    analysis_info = store.artifacts.info("analysis")
-    overview = {
-        "analysis": analysis,
-        "portfolio": queries.portfolio_view(analysis),
-        "freshness": queries.freshness(),
-        "quality": {k: quality.get(k) for k in QUALITY_KEYS},
-        "config_hash": fingerprint,
-        # 静态快照没有后台任务，保持与实时 API 相同的字段形状。
-        "analysis_status": {
-            "task": None,
-            "artifact_generated_at": analysis_info.generated_at if analysis_info else None,
-        },
-    }
-
-    portfolio = queries.portfolio_view()
-    portfolio["transactions"] = [
-        {key: tx.to_dict().get(key) for key in TRANSACTION_KEYS}
-        for tx in store.portfolio.transactions()
-    ]
-    portfolio["has_account"] = store.portfolio.has_account()
-
-    backtest = {
-        "backtest": store.artifacts.get("backtest") or {},
-        "info": _artifact_info(store.artifacts.info("backtest")),
-        "history": store.artifacts.history("backtest", 10),
-        "config_hash": fingerprint,
-        "engine_version": __version__,
-    }
-
-    safe_config = {
-        "meta": config.raw.get("meta") or {},
-        "profile": config.raw.get("profile") or {},
-        **{key: config.raw.get(key) for key in POLICY_KEYS if key in config.raw},
-    }
-    from compass.domain.decision import (
-        decision_policy_fingerprint,
-        detect_config_conflicts,
-        load_decision_policy,
+    route_ctx = RouteContext(
+        store=store,
+        config=config,
+        queries=queries,
+        snapshot=True,
     )
 
-    decision_policy_error: str | None = None
-    decision_fingerprint: str | None = None
-    config_conflicts: list[dict[str, Any]] = []
-    try:
-        decision_policy = load_decision_policy()
-        decision_fingerprint = decision_policy_fingerprint(decision_policy)
-        config_conflicts = detect_config_conflicts(config.raw, decision_policy)
-    except Exception as exc:  # noqa: BLE001
-        decision_policy_error = str(exc)
-
     files: dict[str, Any] = {
-        "health": {
-            "ok": True,
-            "version": __version__,
-            "schema_version": SCHEMA_VERSION,
-            "mode": "snapshot",
-            "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "analysis_generated_at": analysis.get("generated_at"),
-        },
-        "overview": overview,
-        "config": {
-            "config": safe_config,
-            "policy_hash": fingerprint,
-            "decision_policy_fingerprint": decision_fingerprint,
-            "decision_policy_error": decision_policy_error,
-            "config_conflicts": config_conflicts,
-            "config_conflicts_blocking": any(
-                item.get("severity") == "blocker" for item in config_conflicts
-            ),
-        },
-        "industries": {
-            "industries": analysis.get("industries", []),
-            "indices": analysis.get("indices", []),
-            "ai_assets": analysis.get("ai_assets", []),
-            "as_of": analysis.get("as_of"),
-        },
-        "portfolio": portfolio,
-        "backtest": backtest,
-        "decision": cached_decision_snapshot(store, config=config.raw),
-        "advisory": cached_advisory_snapshot(store, config=config.raw),
-        "decision-snapshots": queries.decision_snapshots(limit=12),
-        "industry-position": fund_industry_view(store, config),
+        stem: API_ROUTES[path](route_ctx)
+        for path, stem in SNAPSHOT_ROUTE_FILES.items()
     }
-
     for trend_range in FLOW_RANGES:
         for granularity in FLOW_GRANULARITIES:
             key = f"flows-{trend_range}-{granularity}"
-            files[key] = queries.flows(trend_range=trend_range, granularity=granularity)
+            files[key] = API_ROUTES["/api/flows"](
+                route_ctx, range=trend_range, granularity=granularity
+            )
+    portfolio = files["portfolio"]
 
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
