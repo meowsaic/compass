@@ -1097,13 +1097,11 @@ def build_decision_snapshot(
         if skipped_items:
             orders_skipped_reason = _summarize_skipped_orders(skipped_items)
     buckets = core_allocations["buckets"]
-    reasons.append(
-        f"[alloc] 核心权益执行目标 {execution_target:.1%} 分配："
-        f"A股宽基 {buckets['a_share_broad']['target_weight']:.1%}、"
-        f"海外宽基 {buckets['overseas_broad']['target_weight']:.1%}、"
-        f"黄金商品 {buckets['gold_commodity']['target_weight']:.1%}、"
-        f"防御 {buckets['defensive']['target_weight']:.1%}"
+    bucket_parts = "、".join(
+        f"{meta.get('name') or bucket_id} {float(meta.get('target_weight') or 0.0):.1%}"
+        for bucket_id, meta in buckets.items()
     )
+    reasons.append(f"[alloc] 核心权益执行目标 {execution_target:.1%} 分配：{bucket_parts}")
     if core_allocations.get("target_capped_by_investable"):
         reasons.append(
             f"[alloc] 目标受非核心持仓约束：总资产 {core_allocations['total_assets']:.2f}，"

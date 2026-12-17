@@ -801,7 +801,7 @@ def run_core_backtest(
         "monthly_contribution": round(float(monthly_contribution), 2),
         "assumptions": {
             "instrument_scope": "仅核心层场内 ETF + 现金；不含行业/主题/红利价值建议层",
-            "price_proxy": "核心 ETF 以对应标的价格指数代理（cs_index/spx/ndx/gold），按 registry.fee_rate + proxy_fee_annual 扣年化费率拖动",
+            "price_proxy": "核心 ETF 以对应标的价格指数代理（当前核心仅沪深300：cs:000300），按 registry.fee_rate + proxy_fee_annual 扣年化费率拖动；其他宽基/海外/黄金不进入核心回测",
             "proxy_fee_annual": proxy_fee,
             "listing_rule": "上市日之前不可交易；A股宽基等权只在已上市标的间分配",
             "cash_yield": 0.0,
@@ -876,8 +876,7 @@ def run_core_backtest(
         "skipped_orders": skipped_orders[:200],
         "data_notes": [
             "标的价格指数为不含股息的价格指数，且以指数代理 ETF 收益；年化费率拖动默认 0.5%",
-            "海外标的以本币指数代理，未计汇率与 QDII 溢价折价",
-            "黄金以人民币金价代理，未计 ETF 跟踪误差",
+            "核心权益仅使用沪深300（510300 及同指数替代）；其他宽基、海外、黄金仅保留在研究/资金面展示，不进入核心配置与回测",
             "现金收益按 0 处理（保守口径）",
             "前视控制：信号只用 available_date <= 决策日的数据；上市日前不可交易；决策与执行间隔 T+1",
         ],

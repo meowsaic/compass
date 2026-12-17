@@ -1,6 +1,6 @@
 {
   "version": "decision-v2",
-  "description": "核心层决策参数（v2.1）：权益 0–80%，组合净值回撤 25% 硬约束；四信号 30/20/25/25；海外宽基目标10%、黄金商品目标5%；再入场放宽（回撤25%/分数0.45/最小差2pp/每月+25pp）；建议层独立不进核心权重与回测。",
+  "description": "决策层参数：核心权益总仓位（0–80%）仅配置沪深300（510300 主标的 + 同指数替代），含赔率/ERP/趋势/风险状态四信号与组合回撤护栏；其他宽基/海外/黄金仅保留在研究、资金面与建议层展示，不进入核心权重、核心回测或买卖建议单。",
   "core_equity": {
     "min": 0.0,
     "max": 0.8,
@@ -216,37 +216,11 @@
   },
   "core": {
     "a_share_broad": {
-      "name": "A股宽基",
+      "name": "沪深300（核心权益）",
       "enabled": true,
       "allocation_rule": "equal_weight",
       "codes": [
-        "510300",
-        "563360",
-        "510500",
-        "512100"
-      ]
-    },
-    "overseas_broad": {
-      "name": "海外宽基（可选）",
-      "enabled": true,
-      "default_weight": 0.0,
-      "target_weight": 0.1,
-      "max_weight": 0.15,
-      "allocation_rule": "equal_weight",
-      "codes": [
-        "513500",
-        "513100"
-      ]
-    },
-    "gold_commodity": {
-      "name": "黄金商品（可选）",
-      "enabled": true,
-      "default_weight": 0.0,
-      "target_weight": 0.05,
-      "max_weight": 0.1,
-      "allocation_rule": "equal_weight",
-      "codes": [
-        "518880"
+        "510300"
       ]
     }
   },

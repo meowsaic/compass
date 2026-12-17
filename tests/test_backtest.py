@@ -22,7 +22,7 @@ def test_core_backtest_short_window_constraints(live_store, cfg):
     assert max(series["equity_weight"]) <= 0.8 + 1e-4
     assert min(series["equity_weight"]) >= -1e-9
     # 仅核心登记 ETF，100 份整数倍，T+1 成交
-    allowed = {"510300", "563360", "510500", "512100", "513500", "513100", "518880"}
+    allowed = {"510300"}
     decision_dates = {d["date"] for d in payload["decisions"]}
     for trade in payload["trades"]:
         assert trade["code"] in allowed

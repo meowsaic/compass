@@ -201,6 +201,10 @@ def _validate_core(policy: dict[str, Any]) -> None:
     all_codes: set[str] = set()
     for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity"):
         cfg = core.get(bucket_id)
+        # a_share_broad 必填；overseas_broad/gold_commodity 为历史可选子仓，
+        # 未配置即视为不使用（当前正式核心层只配置沪深300）。
+        if cfg is None and bucket_id != "a_share_broad":
+            continue
         if not isinstance(cfg, dict):
             raise PolicyError(f"core.{bucket_id}: 必须是对象")
         for key in ("target_weight", "default_weight", "max_weight"):
@@ -230,7 +234,9 @@ def _validate_core(policy: dict[str, Any]) -> None:
                 raise PolicyError(f"core.{bucket_id}.etfs[{code}].market: 必须是 sh/sz/bj")
     seen_subs: set[str] = set()
     for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity"):
-        cfg = core.get(bucket_id) or {}
+        cfg = core.get(bucket_id)
+        if not isinstance(cfg, dict):
+            continue
         for item in cfg.get("etfs") or []:
             code = str(item.get("code") or "")
             subs = item.get("substitutes") or []

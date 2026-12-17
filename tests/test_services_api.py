@@ -78,7 +78,7 @@ def test_live_decision_and_advisory_snapshots(live_store, cfg):
     assert guard["status"] in ("ok", "triggered", "unavailable")
     if guard["status"] == "unavailable":
         assert snapshot["drawdown"] is None
-    core_codes = {"510300", "563360", "510500", "512100", "513500", "513100", "518880"}
+    core_codes = {"510300"}
     for order in snapshot["orders"]:
         assert order["code"] in core_codes
     advisory_codes = {"512890", "515100", "512010", "515170", "512880", "512400"}

@@ -91,34 +91,35 @@ def allocate_core_weights(
     target = _clamp(float(equity_target), 0.0, upper)
     cfg = policy.get("core") or {}
 
-    def bucket_cfg(bucket_id: str) -> dict[str, Any]:
-        return cfg.get(bucket_id) or {}
+    def bucket_cfg(bucket_id: str) -> dict[str, Any] | None:
+        value = cfg.get(bucket_id)
+        return value if isinstance(value, dict) else None
 
-    a_cfg = bucket_cfg("a_share_broad")
+    a_cfg = bucket_cfg("a_share_broad") or {}
     ov_cfg = bucket_cfg("overseas_broad")
     gold_cfg = bucket_cfg("gold_commodity")
 
-    ov_enabled = bool(ov_cfg.get("enabled", True))
-    ov_configured = _bucket_configured_weight(ov_cfg)
-    ov_cap = _bucket_cap(ov_cfg, 0.15)
-    ov_weight = min(max(0.0, ov_configured), ov_cap, target) if ov_enabled else 0.0
+    ov_enabled = bool(ov_cfg.get("enabled", True)) if ov_cfg is not None else False
+    ov_configured = _bucket_configured_weight(ov_cfg) if ov_cfg is not None else 0.0
+    ov_cap = _bucket_cap(ov_cfg, 0.15) if ov_cfg is not None else 0.0
+    ov_weight = min(max(0.0, ov_configured), ov_cap, target) if ov_cfg is not None and ov_enabled else 0.0
 
     a_enabled = bool(a_cfg.get("enabled", True))
     a_weight = max(0.0, target - ov_weight) if a_enabled else 0.0
 
-    gold_enabled = bool(gold_cfg.get("enabled", True))
-    gold_configured = _bucket_configured_weight(gold_cfg)
-    gold_cap = _bucket_cap(gold_cfg, 0.10)
+    gold_enabled = bool(gold_cfg.get("enabled", True)) if gold_cfg is not None else False
+    gold_configured = _bucket_configured_weight(gold_cfg) if gold_cfg is not None else 0.0
+    gold_cap = _bucket_cap(gold_cfg, 0.10) if gold_cfg is not None else 0.0
     non_equity_room = max(0.0, 1.0 - a_weight - ov_weight)
-    gold_weight = min(max(0.0, gold_configured), gold_cap, non_equity_room) if gold_enabled else 0.0
+    gold_weight = (
+        min(max(0.0, gold_configured), gold_cap, non_equity_room)
+        if gold_cfg is not None and gold_enabled
+        else 0.0
+    )
     defensive_weight = max(0.0, 1.0 - a_weight - ov_weight - gold_weight)
 
-    bucket_weights = {
-        "a_share_broad": a_weight,
-        "overseas_broad": ov_weight,
-        "gold_commodity": gold_weight,
-        "defensive": defensive_weight,
-    }
+    bucket_cfgs: dict[str, dict[str, Any]] = {"a_share_broad": a_cfg}
+    bucket_weights: dict[str, float] = {"a_share_broad": a_weight}
     bucket_meta: dict[str, dict[str, Any]] = {
         "a_share_broad": {
             "id": "a_share_broad",
@@ -127,7 +128,11 @@ def allocate_core_weights(
             "target_weight": a_weight,
             "allocation_rule": str(a_cfg.get("allocation_rule") or "equal_weight"),
         },
-        "overseas_broad": {
+    }
+    if ov_cfg is not None:
+        bucket_cfgs["overseas_broad"] = ov_cfg
+        bucket_weights["overseas_broad"] = ov_weight
+        bucket_meta["overseas_broad"] = {
             "id": "overseas_broad",
             "name": str(ov_cfg.get("name") or "海外宽基（可选）"),
             "enabled": ov_enabled,
@@ -137,8 +142,11 @@ def allocate_core_weights(
             "max_weight": ov_cap,
             "capped": bool(ov_configured > ov_weight + EPS),
             "allocation_rule": str(ov_cfg.get("allocation_rule") or "equal_weight"),
-        },
-        "gold_commodity": {
+        }
+    if gold_cfg is not None:
+        bucket_cfgs["gold_commodity"] = gold_cfg
+        bucket_weights["gold_commodity"] = gold_weight
+        bucket_meta["gold_commodity"] = {
             "id": "gold_commodity",
             "name": str(gold_cfg.get("name") or "黄金商品（可选）"),
             "enabled": gold_enabled,
@@ -148,20 +156,18 @@ def allocate_core_weights(
             "max_weight": gold_cap,
             "capped": bool(gold_configured > gold_weight + EPS),
             "allocation_rule": str(gold_cfg.get("allocation_rule") or "equal_weight"),
-        },
-        "defensive": {
-            "id": "defensive",
-            "name": "防御现金/债券",
-            "enabled": True,
-            "target_weight": defensive_weight,
-            "instrument": "cash_or_bond",
-            "allocation_rule": "residual",
-        },
+        }
+    bucket_meta["defensive"] = {
+        "id": "defensive",
+        "name": "防御现金/债券",
+        "enabled": True,
+        "target_weight": defensive_weight,
+        "instrument": "cash_or_bond",
+        "allocation_rule": "residual",
     }
 
     etfs_out: list[dict[str, Any]] = []
-    for bucket_id in ("a_share_broad", "overseas_broad", "gold_commodity"):
-        cfg_bucket = a_cfg if bucket_id == "a_share_broad" else (ov_cfg if bucket_id == "overseas_broad" else gold_cfg)
+    for bucket_id, cfg_bucket in bucket_cfgs.items():
         if not bool(cfg_bucket.get("enabled", True)):
             continue
         enabled_etfs = [item for item in (cfg_bucket.get("etfs") or []) if item.get("enabled", True)]
@@ -454,16 +460,16 @@ def build_core_rebalance(
     non_core_valuation_incomplete = bool(non_core_missing_price_codes)
     valuation_incomplete = core_valuation_incomplete or non_core_valuation_incomplete
 
-    bucket_current = {bucket_id: 0.0 for bucket_id in BUCKET_ORDER}
+    bucket_current = {bucket_id: 0.0 for bucket_id in alloc["buckets"]}
     for item in holdings_list:
         bucket_id = holding_bucket(item)
         if bucket_id is not None:
-            bucket_current[bucket_id] += item["value"]
-    bucket_current["defensive"] += cash
+            bucket_current[bucket_id] = bucket_current.get(bucket_id, 0.0) + item["value"]
+    bucket_current["defensive"] = bucket_current.get("defensive", 0.0) + cash
 
     buckets_out: dict[str, dict[str, Any]] = {}
-    for bucket_id in BUCKET_ORDER:
-        meta = dict(alloc["buckets"][bucket_id])
+    for bucket_id, bucket_meta in alloc["buckets"].items():
+        meta = dict(bucket_meta)
         weight = float(meta["target_weight"])
         target_amount = total_assets * weight
         current_value = bucket_current.get(bucket_id, 0.0)
@@ -855,7 +861,7 @@ def build_core_rebalance(
         current_core_known = sum(
             float(item["value"])
             for item in holdings_list
-            if holding_bucket(item) in ("a_share_broad", "overseas_broad", "gold_commodity")
+            if holding_bucket(item) is not None
         )
         remaining_buy_budget = max(0.0, core_target_value - current_core_known)
     else:
@@ -1015,8 +1021,8 @@ def build_core_rebalance(
         "unrecognized_equity_holdings": unrecognized_equity_holdings,
         "allocation_rule": alloc["allocation_rule"],
         "notes": [
-            "核心层仅包含 A 股宽基、海外宽基（可选）、黄金商品（可选）与防御现金/债券；映射不到核心 exposure 的持仓一律归非核心。",
-            "A 股宽基内部按 policy 清单等权；同指数/同暴露非清单 ETF 当同暴露未超目标时不强制换仓，超目标时按风险递减减仓。",
+            "核心层仅包含 policy 配置的核心子仓（当前为沪深300：510300 主标的 + 同指数替代）与防御现金/债券；其他宽基、海外、黄金等映射不到核心 exposure 的持仓一律归非核心，仅作研究/资金面展示。",
+            "核心子仓内部按 policy 清单等权；同指数/同暴露非清单 ETF 当同暴露未超目标时不强制换仓，超目标时按风险递减减仓。",
             "非核心持仓不自动清仓；核心目标金额不超过总资产减非核心市值（investable_assets）。",
             "config 防御工具（如 511360/511990）映射到 defensive 桶，计入当前市值且不压低 investable_assets。",
         ],

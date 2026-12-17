@@ -21,20 +21,18 @@ def test_load_config_splits_domains_and_enriches_registry(cfg):
     assert len(cfg.policy_hash) == 64
     assert len(cfg.registry) >= 70
     core = cfg.decision_policy["core"]
-    assert [etf["code"] for etf in core["a_share_broad"]["etfs"]] == ["510300", "563360", "510500", "512100"]
-    assert [etf["code"] for etf in core["overseas_broad"]["etfs"]] == ["513500", "513100"]
-    assert [etf["code"] for etf in core["gold_commodity"]["etfs"]] == ["518880"]
+    # 核心权益仅配置沪深300（510300 主标的 + 同指数替代）；其他宽基/海外/黄金移出核心层
+    assert [etf["code"] for etf in core["a_share_broad"]["etfs"]] == ["510300"]
+    assert "overseas_broad" not in core and "gold_commodity" not in core
     # 登记表的替代标的与 ref 被解析进运行期策略
     broad = {etf["code"]: etf for etf in core["a_share_broad"]["etfs"]}
     assert "510310" in broad["510300"]["substitutes"]
     assert broad["510300"]["ref"] == "cs:000300"
+    assert all(code not in broad for code in ("563360", "510500", "512100", "513500", "513100", "518880"))
     # 25% 回撤硬线
     assert cfg.decision_policy["core_equity"]["max_drawdown"] == 0.25
     thresholds = [g["threshold"] for g in cfg.decision_policy["budget"]["guardrails"]]
     assert thresholds == [0.15, 0.22, 0.25]
-    # 已确认采纳的探索推荐参数
-    assert cfg.decision_policy["core"]["overseas_broad"]["target_weight"] == 0.10
-    assert cfg.decision_policy["core"]["gold_commodity"]["target_weight"] == 0.05
     assert cfg.decision_policy["reentry"] == {
         "max_drawdown": 0.25,
         "min_risk_score": 0.45,

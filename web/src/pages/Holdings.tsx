@@ -142,10 +142,11 @@ export default function HoldingsPage() {
   const donutOption = useMemo(() => {
     const buckets = data?.buckets || {}
     const items = [
-      { name: 'A股宽基', value: Number(buckets.a_share_broad?.current_value || 0), itemStyle: { color: BUCKET_COLORS.a_share_broad } },
-      { name: '海外宽基', value: Number(buckets.overseas_broad?.current_value || 0), itemStyle: { color: BUCKET_COLORS.overseas_broad } },
-      { name: '黄金商品', value: Number(buckets.gold_commodity?.current_value || 0), itemStyle: { color: BUCKET_COLORS.gold_commodity } },
-      { name: '防御/现金', value: Number(buckets.defensive?.current_value || 0), itemStyle: { color: BUCKET_COLORS.defensive } },
+      ...Object.entries(buckets).map(([id, b]: [string, any]) => ({
+        name: id === 'a_share_broad' ? '沪深300' : (SLEEVE_LABELS[id] || id),
+        value: Number(b?.current_value || 0),
+        itemStyle: { color: BUCKET_COLORS[id] || '#9a9385' },
+      })),
       { name: '非核心', value: Number(data?.non_core_value || 0), itemStyle: { color: BUCKET_COLORS.non_core } },
       { name: '无法映射', value: Number(data?.unmapped_value || 0), itemStyle: { color: BUCKET_COLORS.unmapped } },
     ].filter((x) => x.value > 0)
@@ -245,7 +246,7 @@ export default function HoldingsPage() {
             </div>
           )}
           <div className="small muted" style={{ marginTop: 10 }}>
-            分层规则：核心层含 A 股宽基 / 海外宽基（可选）/ 黄金商品（可选）/ 防御工具；建议层与观察标的为非核心；未登记标的为无法映射。缺价持仓不静默按成本价生成交易单。
+            分层规则：核心层仅含沪深300（510300 主标的 + 同指数替代）与防御工具；其他宽基（A500/中证500/1000）、海外、黄金以及建议层/观察标的均为非核心，仅在研究与资金面展示；未登记标的为无法映射。缺价持仓不静默按成本价生成交易单。
           </div>
         </Card>
 

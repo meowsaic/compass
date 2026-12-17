@@ -17,9 +17,9 @@ const BUCKET_COLORS: Record<string, string> = {
 }
 
 const BUCKET_LABELS: Record<string, string> = {
-  a_share_broad: 'A股宽基',
-  overseas_broad: '海外宽基（可选）',
-  gold_commodity: '黄金商品（可选）',
+  a_share_broad: '沪深300',
+  overseas_broad: '海外宽基（研究展示）',
+  gold_commodity: '黄金商品（研究展示）',
   defensive: '防御现金/债券',
 }
 
