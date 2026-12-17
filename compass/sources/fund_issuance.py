@@ -18,6 +18,7 @@ import pandas as pd
 from compass.logging import log
 from compass.paths import DATA
 from compass.sources.http import http_get, page_headers, parallel_map
+from compass.storage.checkpoints import save_pickle_atomic
 from compass.storage.repositories import Store
 
 DATASET = "fund_issuance"
@@ -309,11 +310,7 @@ def _load_f10_cache(path: Path) -> dict[str, dict[str, object] | None]:
 
 
 def _save_f10_cache(path: Path, cache: dict[str, dict[str, object] | None]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".tmp")
-    with temp.open("wb") as handle:
-        pickle.dump(cache, handle)
-    temp.replace(path)
+    save_pickle_atomic(path, cache)
 
 
 def scrape_f10_equity(

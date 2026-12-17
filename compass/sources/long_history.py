@@ -6,7 +6,7 @@ from typing import Any
 
 import pandas as pd
 
-from compass.config import Config
+from compass.domain.types import ConfigView
 from compass.domain.universes import cs_codes_from_config
 from compass.logging import log
 from compass.sources.csindex import (
@@ -167,7 +167,7 @@ LONG_ASSETS: dict[str, dict] = {
 }
 
 
-def refresh_long(store: Store, config: Config | None = None) -> dict[str, int]:
+def refresh_long(store: Store, config: ConfigView | None = None) -> dict[str, int]:
     """强制刷新长历史；单源失败不影响其他源。"""
     out: dict[str, int] = {}
     for code in configured_cs_codes(config):
@@ -194,9 +194,9 @@ def refresh_long(store: Store, config: Config | None = None) -> dict[str, int]:
     return out
 
 
-def configured_cs_codes(config: Config | dict | None = None) -> list[str]:
+def configured_cs_codes(config: ConfigView | dict | None = None) -> list[str]:
     """长历史中证代码：配置里的 cs 成员与默认长历史代码的并集。"""
-    raw = config.raw if isinstance(config, Config) else config
+    raw = config if isinstance(config, dict) else config.raw
     return cs_codes_from_config(raw)
 
 

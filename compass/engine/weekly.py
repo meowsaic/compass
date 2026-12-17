@@ -11,14 +11,14 @@ from typing import Any
 import pandas as pd
 
 from compass.domain.metrics import metrics
+from compass.domain.types import StoreReader
 from compass.engine.backtest import asset_fee_rate, drift_weights
 from compass.engine.panels import DY_CONST
-from compass.storage.repositories import Store
 
 PERIODS_PER_YEAR = 52
 
 
-def weekly_calendar(store: Store) -> pd.DatetimeIndex:
+def weekly_calendar(store: StoreReader) -> pd.DatetimeIndex:
     """申万周报的实际发布日期；节假日无报告周不在日历中。"""
     close = store.market.load_wide("sw_weekly", "close")
     if close.empty:
@@ -26,7 +26,7 @@ def weekly_calendar(store: Store) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(close.index).sort_values()
 
 
-def _merged_daily(store: Store, datasets: tuple[str, ...], ref: str) -> pd.DataFrame:
+def _merged_daily(store: StoreReader, datasets: tuple[str, ...], ref: str) -> pd.DataFrame:
     frames = [store.market.load_frame(dataset, ref=ref) for dataset in datasets]
     frames = [f for f in frames if not f.empty]
     if not frames:
@@ -35,7 +35,7 @@ def _merged_daily(store: Store, datasets: tuple[str, ...], ref: str) -> pd.DataF
     return out[~out.index.duplicated(keep="last")]
 
 
-def _weekly_from_daily(store: Store, dataset: str, field: str, dates: pd.DatetimeIndex) -> pd.Series:
+def _weekly_from_daily(store: StoreReader, dataset: str, field: str, dates: pd.DatetimeIndex) -> pd.Series:
     frame = store.market.load_frame(dataset, ref="")
     if frame.empty or field not in frame.columns:
         return pd.Series(dtype=float, index=dates)
@@ -45,7 +45,7 @@ def _weekly_from_daily(store: Store, dataset: str, field: str, dates: pd.Datetim
     return s.reindex(dates, method="ffill")
 
 
-def build_weekly_returns(store: Store, dates: pd.DatetimeIndex, cs_codes: list[str]) -> pd.DataFrame:
+def build_weekly_returns(store: StoreReader, dates: pd.DatetimeIndex, cs_codes: list[str]) -> pd.DataFrame:
     """按申万周报日历构造资产周收益；缺失保留 NaN，由实际持仓检查阻断。"""
     ret = pd.DataFrame(index=dates)
 
@@ -196,7 +196,7 @@ def run_weekly_static(
 
 
 def build_weekly_curve(
-    store: Store,
+    store: StoreReader,
     *,
     cs_codes: list[str],
     weight_log: list[dict[str, Any]],

@@ -1,7 +1,6 @@
 """配置加载、校验与原子保存。"""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from dataclasses import dataclass
@@ -9,7 +8,28 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from compass.domain.config_contract import (
+    EXPECTED_BUCKET_IDS,
+    KNOWN_BUCKET_IDS,
+    POLICY_KEYS,
+    TACTICAL_BUCKET_IDS,
+    policy_fingerprint,
+)
 from compass.paths import CONFIG
+
+__all__ = [
+    "Config",
+    "ConfigError",
+    "EXPECTED_BUCKET_IDS",
+    "KNOWN_BUCKET_IDS",
+    "POLICY_KEYS",
+    "TACTICAL_BUCKET_IDS",
+    "load_config",
+    "policy_fingerprint",
+    "retention_keep",
+    "save_config",
+    "validate_config",
+]
 
 _RULE_KEYS = {
     "score_bands",
@@ -25,24 +45,6 @@ _RULE_KEYS = {
     "erp_bands",
     "bucket_valuation_control",
 }
-
-# 分析流水线认识的桶 id；其余 id 必须显式声明为自定义桶，避免拼错后静默失效。
-EXPECTED_BUCKET_IDS = (
-    "broad",
-    "resources",
-    "dividend",
-    "value",
-    "overseas",
-    "gold",
-    "commodity",
-    "defensive",
-    "ai_watch",
-)
-KNOWN_BUCKET_IDS = frozenset(EXPECTED_BUCKET_IDS)
-# 参与权益预算分配的战术桶：桶内权重来自 members，固定桶（防御/海外/黄金等）
-# 直接按 instruments 权重分配。members 缺失时战术桶目标会被静默算成 0。
-TACTICAL_BUCKET_IDS = ("broad", "resources", "dividend", "value")
-
 
 class ConfigError(ValueError):
     """配置结构或取值不合法。"""
@@ -146,9 +148,6 @@ def save_config(raw: dict[str, Any], path: Path | None = None) -> None:
     os.replace(tmp, p)
 
 
-POLICY_KEYS = ("rules", "buckets", "instruments", "engine", "industry_meta")
-
-
 def retention_keep(raw: dict[str, Any]) -> int | None:
     """artifact_runs 自动裁剪条数；未显式配置时返回 None（保留全部历史）。
 
@@ -161,13 +160,6 @@ def retention_keep(raw: dict[str, Any]) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         return None
     return value
-
-
-def policy_fingerprint(raw: dict[str, Any]) -> str:
-    """正式策略与计算假设的稳定指纹；个人金额和展示信息不参与。"""
-    policy = {key: raw.get(key) for key in POLICY_KEYS}
-    canonical = json.dumps(policy, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
 
 
 def _declared_custom_bucket(bucket: dict[str, Any]) -> bool:

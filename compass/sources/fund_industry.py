@@ -18,7 +18,7 @@ import pandas as pd
 import requests
 
 from compass import __version__
-from compass.config import Config
+from compass.domain.types import ConfigView
 from compass.logging import log
 from compass.sources import fund_nav
 from compass.sources.http import log_tls_failure, page_headers, tls_verify
@@ -67,7 +67,7 @@ _TAG = re.compile(r"<[^>]+>")
 _PERIOD = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
 
-def _cfg(config: Config) -> dict[str, Any]:
+def _cfg(config: ConfigView) -> dict[str, Any]:
     return ((config.flows.get("fund_industry")) or {})
 
 
@@ -262,7 +262,7 @@ def _series(sections: list[dict[str, Any]], mapping: dict[str, str], top_periods
     return out
 
 
-def refresh(store: Store, config: Config, *, force: bool = False, full: bool = False) -> dict[str, Any]:
+def refresh(store: Store, config: ConfigView, *, force: bool = False, full: bool = False) -> dict[str, Any]:
     """行业映射 -> 待抓清单 -> 限速并发抓取 -> 逐基金聚合落库。"""
     out: dict[str, Any] = {"counts": {}, "failed": {}}
     cfg = _cfg(config)
@@ -508,7 +508,7 @@ def _period_of(year: int, month: int) -> str:
     return f"{year}-06-30" if month == 6 else f"{year}-12-31"
 
 
-def _write_aggregates(store: Store, config: Config) -> int:
+def _write_aggregates(store: Store, config: ConfigView) -> int:
     """把明细重算成“行业×报告期×口径”聚合并覆盖写入，永久保留。
 
     明细可以滚动裁剪，但历史分位必须永远可复现，所以聚合结果单独落一张表：
@@ -593,7 +593,7 @@ def _write_aggregates(store: Store, config: Config) -> int:
     return written
 
 
-def rebuild_aggregates(store: Store, config: Config) -> dict[str, Any]:
+def rebuild_aggregates(store: Store, config: ConfigView) -> dict[str, Any]:
     """按当前明细重算永久聚合层；可重复执行，用于修正历史上在残缺明细上算出的值。
 
     重算前先删除“当前明细仍存在的报告期”的旧聚合行：只 upsert 的话，行业内
@@ -679,7 +679,7 @@ def _fetch_with_retry(code: str, year: int, month: int, rate: float, attempts: i
 
 def backfill_history(
     store: Store,
-    config: Config,
+    config: ConfigView,
     *,
     size: int | None = None,
     start_year: int | None = None,
@@ -803,7 +803,7 @@ def backfill_history(
     return out
 
 
-def backfill(store: Store, config: Config, *, periods: int = 2, max_fetch: int = 600) -> dict[str, Any]:
+def backfill(store: Store, config: ConfigView, *, periods: int = 2, max_fetch: int = 600) -> dict[str, Any]:
     """按半年报回溯历史：每期只补“该期无记录”的基金，可多次调用逐步推进。
 
     每只基金回溯一期就多一次请求，成本是日常抓取的 periods 倍，因此单独成函数，

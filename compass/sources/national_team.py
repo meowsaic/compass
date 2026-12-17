@@ -8,8 +8,8 @@ from typing import Any
 
 import pandas as pd
 
-from compass.config import Config
 from compass.domain.fund_reports import disclosure_deadline
+from compass.domain.types import ConfigView
 from compass.logging import log
 from compass.sources.http import (
     http_get,
@@ -61,11 +61,11 @@ NT_KEYWORDS = [
 ]
 
 
-def _cfg(config: Config) -> dict[str, Any]:
+def _cfg(config: ConfigView) -> dict[str, Any]:
     return config.flows.get("national_team") or {}
 
 
-def pool(config: Config) -> list[dict[str, str]]:
+def pool(config: ConfigView) -> list[dict[str, str]]:
     return list(_cfg(config).get("etfs") or [])
 
 
@@ -92,7 +92,7 @@ def _normalize_shares(df: pd.DataFrame) -> pd.DataFrame:
     return out[SHARE_COLUMNS]
 
 
-def fetch_prices(store: Store, config: Config, *, force: bool = False) -> tuple[int, list[str]]:
+def fetch_prices(store: Store, config: ConfigView, *, force: bool = False) -> tuple[int, list[str]]:
     """新浪 ETF 日线收盘价；按标的判断是否已是最新，避免单只 ETF 掉队。"""
     import akshare as ak
 
@@ -237,7 +237,7 @@ def _gap_days(
     return gaps
 
 
-def fetch_shares(store: Store, config: Config, *, force: bool = False) -> tuple[int, list[str]]:
+def fetch_shares(store: Store, config: ConfigView, *, force: bool = False) -> tuple[int, list[str]]:
     """交易所日频 ETF 份额，增量补齐到最新交易日。"""
     items = pool(config)
     if not items:
@@ -508,7 +508,7 @@ def _report_meta_frame(
     )
 
 
-def fetch_holders(store: Store, config: Config, *, force: bool = False) -> tuple[int, list[str]]:
+def fetch_holders(store: Store, config: ConfigView, *, force: bool = False) -> tuple[int, list[str]]:
     """定期报告前十大持有人；只补抓数据库里没有的 (代码, 报告期)。
 
     - 公告实际公告日优先取东财公告接口；接口失败或解析不到标准报告期公告日时
@@ -641,7 +641,7 @@ def fetch_holders(store: Store, config: Config, *, force: bool = False) -> tuple
     return total, failed
 
 
-def refresh(store: Store, config: Config, *, force: bool = False) -> dict[str, Any]:
+def refresh(store: Store, config: ConfigView, *, force: bool = False) -> dict[str, Any]:
     """依次刷新价格/份额/持有人；单步失败不影响后续，但状态不得报全成功。"""
     out: dict[str, Any] = {"counts": {}, "failed": {}}
     for name, dataset, fn in (

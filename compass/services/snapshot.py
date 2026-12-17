@@ -24,6 +24,7 @@ from compass.contracts import (
 )
 from compass.paths import CONFIG, DB
 from compass.services import frame_cache
+from compass.services.data_service import DataService
 from compass.services.queries import Queries
 from compass.storage.repositories import Store
 
@@ -128,6 +129,7 @@ def export_snapshot(
         config=config,
         queries=queries,
         snapshot=True,
+        data=DataService(store),
     )
 
     files: dict[str, Any] = {

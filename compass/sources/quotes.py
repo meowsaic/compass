@@ -3,9 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from compass.config import Config
 from compass.domain.serialization import now_str
-from compass.domain.types import Quote
+from compass.domain.types import ConfigView, Quote
 from compass.logging import log
 from compass.sources.http import http_get, parse_tencent_quotes
 from compass.storage.repositories import Store
@@ -66,7 +65,7 @@ def refresh_portfolio_quotes(store: Store) -> int:
     return len(quotes)
 
 
-def refresh_etf_quotes(store: Store, config: Config) -> int:
+def refresh_etf_quotes(store: Store, config: ConfigView) -> int:
     items = [{"code": i.get("code"), "market": i.get("market", "sh")} for i in config.instruments]
     if not items:
         return 0

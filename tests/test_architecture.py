@@ -165,6 +165,357 @@ def test_services_do_not_touch_sql_directly() -> None:
     assert violations == []
 
 
+# --- P0-3 层边界矩阵与调用级门禁 ---
+
+COMPASS = ROOT / "compass"
+
+# 迁移期 allowlist：必须精确到「文件 → 符号」，并写明清理条件；清理后删除条目。
+# 禁止整层跳过；当前实现已清零，保留机制用于后续确有迁移期依赖时受控登记。
+IMPORT_ALLOWLIST: dict[str, dict[str, str]] = {}
+CALL_ALLOWLIST: dict[str, dict[str, str]] = {}
+
+
+def _layer_files(*parts: str) -> list[Path]:
+    base = COMPASS.joinpath(*parts)
+    if base.is_dir():
+        return sorted(base.rglob("*.py"))
+    return [base] if base.exists() else []
+
+
+def _all_python_files() -> list[Path]:
+    return sorted(COMPASS.rglob("*.py"))
+
+
+def _rel(path: Path) -> str:
+    return path.relative_to(ROOT).as_posix()
+
+
+def _module_names(tree: ast.AST, path: Path) -> list[tuple[int, str]]:
+    """收集模块导入名；`from pkg import name` 同时记录 `pkg.name` 以覆盖子模块。"""
+    out: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                out.append((node.lineno, alias.name))
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if node.level:
+                pkg_parts = list(path.relative_to(COMPASS).with_suffix("").parts[:-1])
+                trim = node.level - 1
+                base = pkg_parts[: len(pkg_parts) - trim] if trim else pkg_parts
+                module = ".".join(["compass", *base, *([module] if module else [])])
+            if not module:
+                continue
+            out.append((node.lineno, module))
+            for alias in node.names:
+                if alias.name != "*":
+                    out.append((node.lineno, f"{module}.{alias.name}"))
+    return out
+
+
+def _matches(name: str, prefixes: tuple[str, ...]) -> bool:
+    return any(name == prefix or name.startswith(prefix + ".") for prefix in prefixes)
+
+
+def _root_name(node: ast.AST) -> str:
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else ""
+
+
+def _literal_open_mode(node: ast.Call) -> str | None:
+    mode_node: ast.AST | None = None
+    if len(node.args) >= 2:
+        mode_node = node.args[1]
+    for keyword in node.keywords:
+        if keyword.arg == "mode":
+            mode_node = keyword.value
+    if isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
+        return mode_node.value
+    return None
+
+
+def _write_violations(tree: ast.AST) -> list[tuple[int, str]]:
+    """文件写入调用：write_text/write_bytes、open(..., "w")、dump/to_csv 等。"""
+    out: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name) and func.id == "open":
+            mode = _literal_open_mode(node)
+            if mode and any(ch in mode for ch in "wax+"):
+                out.append((node.lineno, f'open(..., "{mode}")'))
+        elif isinstance(func, ast.Attribute):
+            attr = func.attr
+            root = _root_name(func.value)
+            if attr == "open":
+                mode = _literal_open_mode(node)
+                if mode and any(ch in mode for ch in "wax+"):
+                    out.append((node.lineno, f'open(..., "{mode}")'))
+            elif attr in {
+                "write_text",
+                "write_bytes",
+                "writelines",
+                "to_csv",
+                "to_pickle",
+                "to_excel",
+                "to_parquet",
+            }:
+                out.append((node.lineno, attr))
+            elif attr in {"mkdir", "makedirs", "unlink", "rmdir"}:
+                out.append((node.lineno, f"{root}.{attr}" if root else attr))
+            elif attr == "replace" and root in {"os", "shutil"}:
+                out.append((node.lineno, f"{root}.replace"))
+            elif attr == "dump" and root in {"pickle", "json", "marshal"}:
+                out.append((node.lineno, f"{root}.dump"))
+    return out
+
+
+def _call_violations(tree: ast.AST) -> list[tuple[int, str]]:
+    """调用级边界：db.transaction、conn= 与原始 execute。"""
+    out: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        for keyword in node.keywords:
+            if keyword.arg == "conn":
+                out.append((node.lineno, "conn="))
+        func = node.func
+        if isinstance(func, ast.Attribute):
+            if func.attr == "transaction":
+                out.append((node.lineno, "db.transaction"))
+            elif func.attr == "execute":
+                out.append((node.lineno, "execute"))
+    return out
+
+
+def _allowed(table: dict[str, dict[str, str]], rel_path: str, symbol: str) -> bool:
+    entries = table.get(rel_path, {})
+    return any(symbol == key or symbol.startswith(key + ".") for key in entries)
+
+
+def _layer_violations(rule: dict) -> list[str]:
+    violations: list[str] = []
+    for path in rule["files"]():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel_path = _rel(path)
+        for lineno, name in _module_names(tree, path):
+            if _matches(name, rule["forbidden_imports"]) and not _allowed(
+                IMPORT_ALLOWLIST, rel_path, name
+            ):
+                violations.append(f"{rel_path}:{lineno}: import {name}")
+        forbidden_calls = rule["forbidden_calls"]
+        if "file_write" in forbidden_calls:
+            for lineno, label in _write_violations(tree):
+                if not _allowed(CALL_ALLOWLIST, rel_path, label):
+                    violations.append(f"{rel_path}:{lineno}: {label}")
+        for lineno, label in _call_violations(tree):
+            if label in forbidden_calls and not _allowed(CALL_ALLOWLIST, rel_path, label):
+                violations.append(f"{rel_path}:{lineno}: {label}")
+    return violations
+
+
+LAYER_RULES: dict[str, dict] = {
+    "domain": {
+        "files": lambda: _layer_files("domain"),
+        "forbidden_imports": (
+            "compass.config",
+            "compass.storage",
+            "compass.services",
+            "compass.sources",
+            "compass.tui",
+            "compass.render",
+            "compass.engine",
+            "compass.web",
+            "compass.cli",
+            "fastapi",
+            "textual",
+            "sqlite3",
+        ),
+        "forbidden_calls": ("file_write", "conn=", "db.transaction", "execute"),
+    },
+    "engine": {
+        "files": lambda: _layer_files("engine"),
+        "forbidden_imports": (
+            "compass.storage",
+            "compass.config",
+            "compass.services",
+            "compass.sources",
+            "compass.render",
+            "compass.web",
+            "compass.cli",
+            "sqlite3",
+        ),
+        "forbidden_calls": ("file_write", "conn=", "db.transaction", "execute"),
+    },
+    "services": {
+        "files": lambda: _layer_files("services"),
+        "forbidden_imports": ("compass.storage.db", "compass.storage.export", "sqlite3"),
+        "forbidden_calls": ("conn=", "db.transaction", "execute"),
+    },
+    "sources": {
+        "files": lambda: _layer_files("sources"),
+        "forbidden_imports": (
+            "compass.config",
+            "compass.services",
+            "compass.engine",
+            "compass.web",
+            "compass.cli",
+            "sqlite3",
+        ),
+        "forbidden_calls": ("file_write", "conn=", "db.transaction", "execute"),
+    },
+    "web.py": {
+        "files": lambda: _layer_files("web.py"),
+        "forbidden_imports": ("compass.storage", "sqlite3"),
+        "forbidden_calls": ("conn=", "db.transaction", "execute"),
+    },
+    "cli.py": {
+        "files": lambda: _layer_files("cli.py"),
+        "forbidden_imports": ("compass.storage", "sqlite3"),
+        "forbidden_calls": ("conn=", "db.transaction", "execute"),
+    },
+}
+
+
+@pytest.mark.parametrize("layer", list(LAYER_RULES))
+def test_layer_boundary_matrix(layer: str) -> None:
+    violations = _layer_violations(LAYER_RULES[layer])
+    assert violations == [], f"{layer} 违反层边界：\n" + "\n".join(violations)
+
+
+def test_architecture_matrix_covers_every_module() -> None:
+    restricted = set()
+    for rule in LAYER_RULES.values():
+        restricted.update(rule["files"]())
+    unrestricted = set(_layer_files("storage")) | set(_layer_files("render")) | set(
+        _layer_files("research")
+    )
+    unrestricted.update(
+        path
+        for path in sorted(COMPASS.glob("*.py"))
+        if path.name not in {"web.py", "cli.py"}
+    )
+    all_files = set(_all_python_files())
+    missing = sorted(_rel(path) for path in all_files - restricted - unrestricted)
+    assert missing == [], f"以下模块未纳入层边界矩阵：{missing}"
+    assert not (restricted & unrestricted)
+
+
+def test_architecture_allowlist_is_precise_and_documented() -> None:
+    for table in (IMPORT_ALLOWLIST, CALL_ALLOWLIST):
+        for rel_path, entries in table.items():
+            assert (ROOT / rel_path).is_file(), f"allowlist 文件不存在：{rel_path}"
+            for symbol, reason in entries.items():
+                assert symbol and "*" not in symbol, f"allowlist 符号必须精确：{rel_path}:{symbol}"
+                assert reason.strip() and ("TODO" in reason or "清理" in reason), (
+                    f"allowlist 必须写明后续清理条件：{rel_path}:{symbol}"
+                )
+
+
+def _attribute_chain(node: ast.Attribute) -> str:
+    parts: list[str] = []
+    current: ast.AST = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+    return ".".join(reversed(parts))
+
+
+def test_web_adapter_uses_services_instead_of_store_internals() -> None:
+    forbidden_suffixes = (
+        ".store.artifacts",
+        ".store.market",
+        ".store.portfolio",
+        ".db_module",
+    )
+    violations: list[str] = []
+    for rel_path in ("compass/web.py", "compass/contracts.py"):
+        tree = ast.parse((ROOT / rel_path).read_text(encoding="utf-8"), filename=rel_path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                chain = _attribute_chain(node)
+                if any(chain.endswith(suffix) for suffix in forbidden_suffixes):
+                    violations.append(f"{rel_path}:{node.lineno}: {chain}")
+            elif isinstance(node, ast.Name) and node.id == "db_module":
+                violations.append(f"{rel_path}:{node.lineno}: db_module")
+    assert violations == []
+
+
+@pytest.mark.skipif(
+    not (ROOT / "data" / "compass.db").exists(),
+    reason="缺少 data/compass.db，跳过 r3 注册表核对",
+)
+def test_contract_gate_registry_matches_r3() -> None:
+    from compass import registry
+    from compass.storage.repositories import Store
+
+    store = Store(ROOT / "data" / "compass.db", readonly=True)
+    observed = {info.key for info in store.market.list_datasets()}
+    assert len(observed) == 29
+    assert observed <= set(registry.DATASET_SPECS)
+    for key in observed:
+        assert registry.DATASET_SPECS[key].storage_kind == "observations"
+    for key, spec in registry.DATASET_SPECS.items():
+        if spec.storage_kind == "observations" and key not in observed:
+            assert spec.allow_missing, f"{key} 未入库但未声明 allow_missing"
+    registry.validate_observation_datasets(sorted(observed))
+
+
+def test_contract_gate_api_routes_and_snapshot_manifest() -> None:
+    import re
+
+    from compass import contracts
+
+    assert set(contracts.API_ROUTES) == (
+        set(contracts.SNAPSHOT_ROUTE_FILES)
+        | {contracts.FLOW_ROUTE}
+        | set(contracts.SNAPSHOT_UNAVAILABLE_ROUTES)
+    )
+    keys = contracts.snapshot_file_keys()
+    assert len(keys) == len(set(keys)) == len(contracts.SNAPSHOT_ROUTE_FILES) + 12
+    assert keys[: len(contracts.SNAPSHOT_ROUTE_FILES)] == list(
+        contracts.SNAPSHOT_ROUTE_FILES.values()
+    )
+    api_ts = (ROOT / "web" / "src" / "api.ts").read_text(encoding="utf-8")
+    block = re.search(
+        r"const SNAPSHOT_FILES: Record<string, string> = \{(.*?)\n\}",
+        api_ts,
+        re.DOTALL,
+    )
+    assert block is not None
+    frontend = dict(re.findall(r"'([^']+)':\s*'([^']+)'", block.group(1)))
+    assert frontend == contracts.SNAPSHOT_ROUTE_FILES
+
+
+def test_contract_gate_quality_keys_single_source() -> None:
+    from compass import contracts
+    from compass.services import snapshot
+
+    assert snapshot.QUALITY_KEYS is contracts.QUALITY_KEYS
+    assert snapshot.TRANSACTION_KEYS is contracts.TRANSACTION_KEYS
+    assignments: list[tuple[str, str]] = []
+    for path in _all_python_files():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                targets = [target for target in node.targets if isinstance(target, ast.Name)]
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                targets = [node.target]
+            else:
+                continue
+            for target in targets:
+                if target.id in {"QUALITY_KEYS", "TRANSACTION_KEYS"}:
+                    assignments.append((_rel(path), target.id))
+    assert sorted(assignments) == [
+        ("compass/contracts.py", "QUALITY_KEYS"),
+        ("compass/contracts.py", "TRANSACTION_KEYS"),
+    ]
+
+
 def test_policy_fingerprint_is_stable_and_sensitive() -> None:
     config = load_config()
     assert policy_fingerprint(config.raw) == "bb52e983f96639b7dc650aaf0dcc7c1cde66650b8344173896ea74536fc477d3"

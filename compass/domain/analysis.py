@@ -4,8 +4,8 @@ from __future__ import annotations
 import pandas as pd
 
 from compass import SCHEMA_VERSION, __version__
-from compass.config import EXPECTED_BUCKET_IDS, TACTICAL_BUCKET_IDS, policy_fingerprint
 from compass.domain.allocation import _erp_from_raw, allocate_with_caps, instrument_amounts
+from compass.domain.config_contract import EXPECTED_BUCKET_IDS, TACTICAL_BUCKET_IDS, policy_fingerprint
 from compass.domain.format import band_lookup, clamp
 from compass.domain.industries import cyclical_codes
 from compass.domain.serialization import clean_json, now_str

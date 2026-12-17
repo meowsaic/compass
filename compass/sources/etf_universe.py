@@ -13,7 +13,7 @@ from typing import Any
 
 import pandas as pd
 
-from compass.config import Config
+from compass.domain.types import ConfigView
 from compass.logging import log
 from compass.sources.http import http_get, page_headers, throttle, with_retry
 from compass.sources.national_team import fetch_sse_scale
@@ -44,7 +44,7 @@ CHECKPOINT = "etf_universe_checkpoint"
 MAX_GAP_DAYS = 20
 
 
-def _cfg(config: Config) -> dict[str, Any]:
+def _cfg(config: ConfigView) -> dict[str, Any]:
     return ((config.flows.get("national_team") or {}).get("universe") or {})
 
 
@@ -161,7 +161,7 @@ def _exchange_catalog() -> pd.DataFrame:
     return out[out["name"].notna()].reset_index(drop=True)
 
 
-def match_indexes(catalog: pd.DataFrame, config: Config) -> pd.DataFrame:
+def match_indexes(catalog: pd.DataFrame, config: ConfigView) -> pd.DataFrame:
     """按跟踪标的把 ETF 归入配置指数；名称含增强/联接等策略产品排除。"""
     cfg = _cfg(config)
     rules = cfg.get("indexes") or []
@@ -218,7 +218,7 @@ def _tracking_batch(codes: list[str], workers: int = 8, rate: float = 8.0) -> di
 
 
 def sync_catalog(
-    store: Store, config: Config, *, limit: int | None = None, force_profile: bool = False
+    store: Store, config: ConfigView, *, limit: int | None = None, force_profile: bool = False
 ) -> dict[str, Any]:
     """刷新 ETF 目录并补查跟踪标的/基金概况；每次最多补 limit 只，避免首次刷新过久。
 
@@ -404,7 +404,7 @@ def _gap_days(
     return gaps
 
 
-def fetch_shares(store: Store, config: Config, *, force: bool = False) -> dict[str, Any]:
+def fetch_shares(store: Store, config: ConfigView, *, force: bool = False) -> dict[str, Any]:
     """增量抓取全市场 ETF 份额，只落地配置指数命中的代码。"""
     cfg = _cfg(config)
     start = pd.Timestamp(cfg.get("start", "2026-01-01"))
@@ -524,7 +524,7 @@ def fetch_shares(store: Store, config: Config, *, force: bool = False) -> dict[s
     return {"rows": total, "codes": int(hit["code"].nunique()), "failed": failed}
 
 
-def fetch_latest_prices(store: Store, config: Config) -> dict[str, Any]:
+def fetch_latest_prices(store: Store, config: ConfigView) -> dict[str, Any]:
     """命中代码的最新收盘价；新浪日线一次返回全历史，只落最后一行。"""
     import akshare as ak
 
@@ -642,7 +642,7 @@ def _fetch_nav_one(code: str, *, rate: float = 5.0) -> pd.DataFrame:
     return parse_nav_payload({"Datas": rows})
 
 
-def _nav_targets(store: Store, config: Config) -> tuple[dict[str, pd.Timestamp], dict[str, str]]:
+def _nav_targets(store: Store, config: ConfigView) -> tuple[dict[str, pd.Timestamp], dict[str, str]]:
     """核心宽基 ETF 净值范围：配置池 broad + 同指数映射（不含行业/主题）。"""
     nt_cfg = config.flows.get("national_team") or {}
     universe_cfg = _cfg(config)
@@ -671,7 +671,7 @@ def _nav_targets(store: Store, config: Config) -> tuple[dict[str, pd.Timestamp],
 
 
 def fetch_navs(
-    store: Store, config: Config, *, force: bool = False, codes: list[str] | None = None
+    store: Store, config: ConfigView, *, force: bool = False, codes: list[str] | None = None
 ) -> dict[str, Any]:
     """核心宽基 ETF 日频单位净值/累计净值；按标的增量，缺数据显式标失败。"""
     starts, names = _nav_targets(store, config)
@@ -778,7 +778,7 @@ def fetch_navs(
 
 def refresh(
     store: Store,
-    config: Config,
+    config: ConfigView,
     *,
     force: bool = False,
     catalog_limit: int | None = None,

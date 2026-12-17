@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import json
-import os
 import pickle
 import threading
 import time
@@ -30,6 +29,7 @@ import pandas as pd
 from compass.logging import log
 from compass.paths import DATA, UA
 from compass.sources.http import parallel_map, session, tls_verify
+from compass.storage.checkpoints import remove_file, save_pickle_atomic
 from compass.storage.repositories import Store
 
 KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
@@ -74,16 +74,11 @@ def _load_checkpoint(years: int) -> dict:
 
 
 def _save_checkpoint(years: int, done: set[str], acc: dict) -> None:
-    path = _checkpoint_path(years)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".tmp")
-    with temp.open("wb") as handle:
-        pickle.dump({"done": sorted(done), "acc": acc}, handle)
-    os.replace(temp, path)
+    save_pickle_atomic(_checkpoint_path(years), {"done": sorted(done), "acc": acc})
 
 
 def _clear_checkpoint(years: int) -> None:
-    _checkpoint_path(years).unlink(missing_ok=True)
+    remove_file(_checkpoint_path(years))
 
 
 def _source_ready(name: str) -> bool:
