@@ -117,7 +117,7 @@ def prepare_observation(
     columns = ["date", "value", "available_date"]
     if frame is None or frame.empty:
         return pd.DataFrame(columns=columns)
-    work = frame.copy()
+    work = frame
     if field and "field" in work.columns:
         work = work[work["field"].astype(str) == str(field)]
         if work.empty:
@@ -132,7 +132,7 @@ def prepare_observation(
     if "date" not in work.columns:
         return pd.DataFrame(columns=columns)
     dates = pd.to_datetime(work["date"], errors="coerce")
-    values = pd.to_numeric(work["value"], errors="coerce")
+    values = pd.to_numeric(work["value"], errors="coerce").astype("float64")
     available = pd.Series(pd.NaT, index=work.index)
     for col in ("available_date", "release_date"):
         if col in work.columns:
@@ -145,7 +145,9 @@ def prepare_observation(
             "available_date": available.dt.normalize(),
         }
     )
-    out = out.replace([np.inf, -np.inf], np.nan).dropna(subset=["date", "available_date", "value"])
+    finite = np.isfinite(out["value"].to_numpy())
+    valid = out["date"].notna().to_numpy() & out["available_date"].notna().to_numpy() & finite
+    out = out.loc[valid]
     cutoff = pd.Timestamp(as_of).normalize()
     out = out[(out["date"] <= cutoff) & (out["available_date"] <= cutoff)]
     if out.empty:
@@ -153,6 +155,49 @@ def prepare_observation(
     out = out.sort_values(["date", "available_date"], kind="mergesort")
     out = out.drop_duplicates(subset=["date"], keep="last")
     return out[columns].reset_index(drop=True)
+
+
+_CALENDAR_CACHE: dict[int, tuple[object, list[pd.Timestamp]]] = {}
+
+
+def _normalize_trading_dates(
+    trading_dates: list[pd.Timestamp] | tuple[pd.Timestamp, ...] | pd.DatetimeIndex | None,
+) -> list[pd.Timestamp] | None:
+    if trading_dates is None:
+        return None
+    cache_key = id(trading_dates)
+    cached = _CALENDAR_CACHE.get(cache_key)
+    if cached is not None and cached[0] is trading_dates:
+        return cached[1]
+    values = list(trading_dates)
+    if not values:
+        result: list[pd.Timestamp] = []
+    else:
+        parsed = pd.DatetimeIndex(pd.to_datetime(values, errors="coerce")).normalize()
+        result = sorted(set(parsed[parsed.notna()]))
+    if len(_CALENDAR_CACHE) >= 8:
+        _CALENDAR_CACHE.clear()
+    _CALENDAR_CACHE[cache_key] = (trading_dates, result)
+    return result
+
+
+def _month_completed_in_calendar(
+    end: pd.Timestamp,
+    cutoff: pd.Timestamp,
+    calendar: list[pd.Timestamp],
+) -> bool:
+    if not calendar:
+        return False
+    month_start = end.replace(day=1)
+    next_month = month_start + pd.DateOffset(months=1)
+    left = bisect.bisect_left(calendar, month_start)
+    right = bisect.bisect_left(calendar, next_month)
+    if right > left and calendar[right - 1] > cutoff:
+        return False
+    future_index = bisect.bisect_right(calendar, cutoff)
+    if future_index < len(calendar):
+        return calendar[future_index] > end
+    return False
 
 
 def month_completed(
@@ -166,20 +211,8 @@ def month_completed(
     if cutoff >= end:
         return True
     if trading_dates is not None:
-        calendar = sorted(
-            {
-                pd.Timestamp(value).normalize()
-                for value in trading_dates
-                if pd.notna(pd.to_datetime(value, errors="coerce"))
-            }
-        )
-        if calendar:
-            in_month = [day for day in calendar if day.year == end.year and day.month == end.month]
-            if any(day > cutoff for day in in_month):
-                return False
-            future = [day for day in calendar if day > cutoff]
-            if future:
-                return min(future) > end
+        calendar = _normalize_trading_dates(trading_dates)
+        return _month_completed_in_calendar(end, cutoff, calendar or [])
     return False
 
 
@@ -195,14 +228,18 @@ def monthly_series(
     obs = prepare_observation(frame, as_of=as_of, field=field)
     if obs.empty:
         return pd.DataFrame(columns=columns)
-    work = obs.copy()
+    work = obs
     work["month_period"] = work["date"].dt.to_period("M")
     work = work.sort_values(["date", "available_date"], kind="mergesort")
     monthly = work.drop_duplicates(subset=["month_period"], keep="last").copy()
+    cutoff = pd.Timestamp(as_of).normalize()
+    calendar = _normalize_trading_dates(trading_dates)
     keep: list[int] = []
-    for idx, row in monthly.iterrows():
-        month_end = pd.Timestamp(row["month_period"].end_time).normalize()
-        if month_completed(month_end, as_of, trading_dates):
+    for idx, period in zip(monthly.index, monthly["month_period"], strict=False):
+        month_end = pd.Timestamp(period.end_time).normalize()
+        if cutoff >= month_end or (
+            calendar is not None and _month_completed_in_calendar(month_end, cutoff, calendar)
+        ):
             keep.append(idx)
     monthly = monthly.loc[keep].copy()
     if monthly.empty:

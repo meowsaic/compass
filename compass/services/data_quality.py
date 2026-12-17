@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 import pandas as pd
 
-from compass.config import Config
+from compass.config import Config, policy_fingerprint
 from compass.sources.csindex import CS_PE_JUMP_RATIO
 from compass.storage.repositories import Store
 
@@ -98,8 +98,9 @@ def _sw_monthly_audit(store: Store) -> list[dict[str, Any]]:
                 f"{', '.join(missing_refs[:8])}{' 等' if len(missing_refs) > 8 else ''}"
             ),
         })
-    dates = pd.to_datetime(long["date"], errors="coerce").dropna()
-    months = sorted(set(dates.dt.to_period("M")))
+    # 只解析一次日期，避免全表解析后再逐行业重复 parse。
+    long["_month"] = pd.to_datetime(long["date"], errors="coerce").dt.to_period("M")
+    months = sorted(set(long["_month"].dropna()))
     if len(months) >= 2:
         expected = pd.period_range(months[0], months[-1], freq="M")
         missing_months = [str(p) for p in expected if p not in set(months)]
@@ -114,12 +115,16 @@ def _sw_monthly_audit(store: Store) -> list[dict[str, Any]]:
                     f"（{', '.join(missing_months[:6])}{' 等' if len(missing_months) > 6 else ''}）"
                 ),
             })
-    for ref, group in long.groupby("ref"):
-        ref_months = sorted(set(pd.to_datetime(group["date"], errors="coerce").dropna().dt.to_period("M")))
+    ref_month_sets = {
+        str(ref): set(group["_month"].dropna())
+        for ref, group in long.groupby("ref", sort=False)
+    }
+    for ref, month_set in sorted(ref_month_sets.items()):
+        ref_months = sorted(month_set)
         if len(ref_months) < 2:
             continue
         expected = pd.period_range(ref_months[0], ref_months[-1], freq="M")
-        gaps = [p for p in expected if p not in set(ref_months)]
+        gaps = [p for p in expected if p not in month_set]
         known = SW_KNOWN_REF_GAPS.get(str(ref))
         if known is not None:
             gaps = [p for p in gaps if not (known[0] <= p <= known[1])]
@@ -189,10 +194,13 @@ def _sw_monthly_audit(store: Store) -> list[dict[str, Any]]:
     return issues
 
 
-def _cs_pe_coverage(store: Store, dataset: str) -> list[dict[str, Any]]:
+def _cs_pe_coverage(
+    store: Store, dataset: str, *, pe_long: pd.DataFrame | None = None
+) -> list[dict[str, Any]]:
     """中证指数 PE 覆盖/起点：只展示覆盖，不补值。"""
     meta = store.market.series_meta_map(dataset)
-    pe_long = store.market.load_series(dataset, fields=["pe"])
+    if pe_long is None:
+        pe_long = store.market.load_series(dataset, fields=["pe"])
     months_by_ref: dict[str, int] = {}
     if not pe_long.empty:
         work = pe_long.copy()
@@ -232,10 +240,17 @@ def _cs_pe_coverage(store: Store, dataset: str) -> list[dict[str, Any]]:
     return rows
 
 
-def _cs_index_audit(store: Store, dataset: str) -> list[dict[str, Any]]:
+def _cs_index_audit(
+    store: Store,
+    dataset: str,
+    *,
+    pe_long: pd.DataFrame | None = None,
+    pe_coverage: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """中证指数非阻断审计：PE 水平跳变告警（不改值）与短 PE 历史覆盖展示。"""
     issues: list[dict[str, Any]] = []
-    pe_long = store.market.load_series(dataset, fields=["pe"])
+    if pe_long is None:
+        pe_long = store.market.load_series(dataset, fields=["pe"])
     if not pe_long.empty:
         work = pe_long.copy()
         work["ref"] = work["ref"].astype(str)
@@ -275,7 +290,10 @@ def _cs_index_audit(store: Store, dataset: str) -> list[dict[str, Any]]:
                 ),
             })
     if dataset == "cs_index":
-        for item in _cs_pe_coverage(store, dataset):
+        coverage_items = (
+            pe_coverage if pe_coverage is not None else _cs_pe_coverage(store, dataset, pe_long=pe_long)
+        )
+        for item in coverage_items:
             if not item["short_history"]:
                 continue
             months_text = f"{item['pe_months']} 个月"
@@ -372,6 +390,56 @@ def _decision_policy(policy: dict[str, Any] | None = None) -> dict[str, Any]:
         return {}
 
 
+def cached_data_quality(
+    store: Store,
+    config: Config | dict | None = None,
+    *,
+    policy: dict[str, Any] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """带缓存的质量评估：版本键含数据库状态、程序版本、配置指纹、策略指纹与自然日。
+
+    质量结论依赖“今天”（新鲜度与当前未完成月），因此跨天必须失效；
+    传入 now 或显式 policy 的调用保持无缓存语义，便于测试固定时钟与自定义策略。
+    """
+    if now is not None:
+        return assess_data_quality(store, config, now=now, policy=policy)
+    cfg = config.raw if isinstance(config, Config) else (config or {})
+    try:
+        config_key = policy_fingerprint(cfg)
+    except Exception:  # noqa: BLE001 - 配置不可计算指纹时按原始内容兜底
+        config_key = repr(cfg)
+    if isinstance(policy, dict):
+        try:
+            from compass.domain.decision.policy import decision_policy_fingerprint
+
+            policy_key = decision_policy_fingerprint(policy)
+        except Exception:  # noqa: BLE001
+            policy_key = repr(policy)
+    else:
+        policy_obj = _decision_policy(None)
+        if policy_obj:
+            try:
+                from compass.domain.decision.policy import decision_policy_fingerprint
+
+                policy_key = decision_policy_fingerprint(policy_obj)
+            except Exception:  # noqa: BLE001
+                policy_key = "unavailable"
+        else:
+            policy_key = "unavailable"
+    from compass.services import frame_cache
+
+    def build() -> dict[str, Any]:
+        return assess_data_quality(store, cfg, policy=policy)
+
+    return frame_cache.cached_frame(
+        ("data_quality", "v1"),
+        store,
+        build,
+        extra=(config_key, policy_key, date.today().isoformat()),
+    )
+
+
 def _load_input_frame(
     store: Store,
     dataset: str,
@@ -452,6 +520,8 @@ def _assess_decision_inputs(
     config: dict[str, Any],
     policy: dict[str, Any],
     current: datetime,
+    *,
+    coverage_all: dict[str, dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """按决策实际输入评估可决策性；与分析层旧门禁（critical 数据集）分离。
 
@@ -796,8 +866,9 @@ def _assess_decision_inputs(
             code = str(quote.code or key)
             fresh_codes.add(code)
             quote_count += 1
+    coverage = coverage_all if coverage_all is not None else store.market.coverage_map()
     for dataset in history_datasets:
-        for ref, row in (store.market.coverage_map().get(dataset) or {}).items():
+        for ref, row in (coverage.get(dataset) or {}).items():
             if not row.get("last_date"):
                 continue
             last = _parse_date(row["last_date"])
@@ -1001,10 +1072,17 @@ def assess_data_quality(
                     if issue:
                         issues.append(issue)
 
+        pe_coverage: list[dict[str, Any]] | None = None
         if info.key == "sw_monthly" and info.rows:
             issues.extend(_sw_monthly_audit(store))
         if info.key in ("cs_index", "cs_index_long") and info.rows:
-            issues.extend(_cs_index_audit(store, info.key))
+            pe_long = store.market.load_series(info.key, fields=["pe"])
+            pe_coverage = _cs_pe_coverage(store, info.key, pe_long=pe_long)
+            issues.extend(
+                _cs_index_audit(
+                    store, info.key, pe_long=pe_long, pe_coverage=pe_coverage
+                )
+            )
 
         for issue in issues:
             issue_rows.append({"dataset": info.key, **issue})
@@ -1030,7 +1108,9 @@ def assess_data_quality(
             "last_fetch": log,
         }
         if info.key in ("cs_index", "cs_index_long"):
-            item_payload["pe_coverage"] = _cs_pe_coverage(store, info.key)
+            item_payload["pe_coverage"] = (
+                pe_coverage if pe_coverage is not None else _cs_pe_coverage(store, info.key)
+            )
         items.append(item_payload)
 
     # nt_holders 是独立表，不在 observations 目录中；不单独检查会让一个
@@ -1157,7 +1237,7 @@ def assess_data_quality(
     dataset_blocking = [i for i in dataset_issues if i["severity"] == "error"]
     # analysis_ready 只用非 decision issues 计算，run_update 不受决策门禁影响。
     analysis_ready = not dataset_blocking
-    decision = _assess_decision_inputs(store, cfg, policy_obj, current)
+    decision = _assess_decision_inputs(store, cfg, policy_obj, current, coverage_all=coverage_all)
     blockers = [{**item, "consumer": "decision"} for item in decision["blockers"]]
     warnings = [{**item, "consumer": "decision"} for item in decision["warnings"]]
     decision_issues = blockers + warnings

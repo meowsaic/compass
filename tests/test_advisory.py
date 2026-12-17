@@ -610,6 +610,73 @@ def test_cached_snapshot_uses_frame_cache(store) -> None:
     assert first is second
 
 
+def test_cached_advisory_snapshot_contract_and_invalidation(store) -> None:
+    _seed_store(store)
+    config = load_config().raw
+    first = cached_advisory_snapshot(store, as_of="2026-12-16", config=config)
+
+    def strip_timestamps(payload: dict) -> dict:
+        result = copy.deepcopy(payload)
+        result.pop("generated_at", None)
+        return result
+
+    second = cached_advisory_snapshot(store, as_of="2026-12-16", config=config)
+    assert second is first
+    assert strip_timestamps(second) == strip_timestamps(first)
+    for key in (
+        "schema", "as_of", "policy_version", "advisory_policy_fingerprint",
+        "core_policy_fingerprint", "scope", "pit", "summary", "warnings",
+        "items", "snapshot_id", "generated_at",
+    ):
+        assert key in first
+
+    # 数据库写入（ETF 概况规模变化）后缓存失效并反映新值。
+    profile_date = pd.Timestamp("2026-12-16")
+    store.market.upsert_series(
+        "etf_profile",
+        "515100",
+        pd.DataFrame(
+            [
+                {
+                    "date": profile_date,
+                    "aum_yi": 75.0,
+                    "fee_total_pct": 0.6,
+                    "mgmt_fee_pct": 0.5,
+                    "custody_fee_pct": 0.1,
+                    "inception_date": 20200522,
+                    "inception_scale_yi": 12.0,
+                    "fund_shares_yi": 35.0,
+                }
+            ]
+        ),
+        [
+            "aum_yi", "fee_total_pct", "mgmt_fee_pct", "custody_fee_pct",
+            "inception_date", "inception_scale_yi", "fund_shares_yi",
+        ],
+        name="红利100",
+    )
+    after_write = cached_advisory_snapshot(store, as_of="2026-12-16", config=config)
+    assert after_write is not first
+    item = next(row for row in after_write["items"] if row["exposure"]["id"] == "dividend_lowvol_100")
+    assert item["vehicle"]["primary"]["aum_yi"] == pytest.approx(75.0)
+
+    # 建议策略指纹变化不能命中旧缓存。
+    changed_policy = copy.deepcopy(load_advisory_policy())
+    changed_policy["version"] = "1.0.1"
+    after_policy = cached_advisory_snapshot(
+        store, as_of="2026-12-16", config=config, policy=changed_policy
+    )
+    assert after_policy["policy_version"] == "1.0.1"
+    assert after_policy is not after_write
+
+    # 核心配置指纹变化不能命中旧缓存。
+    changed_config = copy.deepcopy(config)
+    changed_config["engine"] = {**(changed_config.get("engine") or {}), "cache_contract_probe": 1}
+    after_config = cached_advisory_snapshot(store, as_of="2026-12-16", config=changed_config)
+    assert after_config["core_policy_fingerprint"] == policy_fingerprint(changed_config)
+    assert after_config["core_policy_fingerprint"] != after_write["core_policy_fingerprint"]
+
+
 def test_api_advisory_ok_invalid_as_of_and_empty_store(tmp_path) -> None:
     seeded = Store(tmp_path / "seeded.db")
     seeded.init()
