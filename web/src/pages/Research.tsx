@@ -169,6 +169,10 @@ function FlowsPanel() {
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
   const [taskMsg, setTaskMsg] = useState('')
+  // 宽基 ETF 图表交互：按宽基拆分 vs 全部合计；份额/市值/净申购/累计
+  const [ntView, setNtView] = useState<'index' | 'total'>('index')
+  const [idxMetric, setIdxMetric] = useState<'shares' | 'value'>('shares')
+  const [ntMode, setNtMode] = useState<'shares' | 'value' | 'net' | 'cumulative'>('shares')
 
   const load = async (r = range, g = granularity) => {
     setErr('')
@@ -234,6 +238,115 @@ function FlowsPanel() {
     }
   }, [data])
 
+  const ntTrend = useMemo(() => data?.national_team?.trend || [], [data])
+  const broadIndex = useMemo(() => data?.national_team?.broad_index_trend || {}, [data])
+  const idxDates: string[] = broadIndex.dates || []
+  const idxMeta: any[] = broadIndex.indexes || []
+
+  const broadIndexOption = useMemo(() => {
+    const palette = ['#0e6a5c', '#b9652a', '#3d7ea6', '#8b5fbf', '#c49a3a', '#4e9a9a', '#b03a32', '#6e7f8f']
+    const unit = idxMetric === 'value' ? '亿元' : '亿份'
+    const metric = idxMetric === 'value' ? 'value' : 'shares'
+    return {
+      grid: { left: 62, right: 28, top: 46, bottom: 40 },
+      tooltip: {
+        trigger: 'axis',
+        valueFormatter: (v: any) => (v == null ? '—' : `${Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 1 })} ${unit}`),
+      },
+      legend: { top: 0, type: 'scroll', textStyle: { fontSize: 11, color: '#756f62' } },
+      xAxis: {
+        type: 'category',
+        data: idxDates,
+        boundaryGap: false,
+        axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: string) => v.slice(0, 7) },
+      },
+      yAxis: {
+        type: 'value',
+        name: unit,
+        scale: true,
+        nameTextStyle: { fontSize: 10, color: '#756f62' },
+        axisLabel: { fontSize: 10, color: '#756f62' },
+        splitLine: { lineStyle: { color: '#eee7da' } },
+      },
+      series: idxMeta.map((row: any, i: number) => ({
+        name: row.index,
+        type: 'line',
+        showSymbol: false,
+        connectNulls: false, // 缺份额/缺价期间必须断开，不能用平滑线跨过去
+        data: (broadIndex[metric] || {})[row.index] || [],
+        lineStyle: { width: 2, color: palette[i % palette.length] },
+        itemStyle: { color: palette[i % palette.length] },
+      })),
+    }
+  }, [broadIndex, idxMeta, idxDates, idxMetric])
+
+  const ntOption = useMemo(() => {
+    const isShares = ntMode === 'shares'
+    const isValue = ntMode === 'value'
+    const isCum = ntMode === 'cumulative'
+    const values = ntTrend.map((r: any) =>
+      isShares ? r.shares_yi : isValue ? r.value_yi : isCum ? r.cumulative_net_yi : r.net_yi,
+    )
+    const series: any[] = [
+      {
+        name: isShares ? '份额存量' : isValue ? '估算市值' : isCum ? '完整累计净申购' : '每期净申购估算',
+        type: isShares || isValue || isCum ? 'line' : 'bar',
+        data: values,
+        showSymbol: false,
+        connectNulls: false,
+        lineStyle: { width: 2, color: '#b9652a' },
+        itemStyle: {
+          color: (p: any) => (Number(p.value) >= 0 ? '#1c7a55' : '#b03a32'),
+          borderRadius: [2, 2, 0, 0],
+        },
+        areaStyle: isShares || isValue || isCum ? { color: 'rgba(185,101,42,0.10)' } : undefined,
+      },
+    ]
+    if (isCum) {
+      series.push({
+        name: '已知累计（跳过未知期，非完整）',
+        type: 'line',
+        showSymbol: false,
+        connectNulls: false,
+        data: ntTrend.map((r: any) => r.known_cumulative_net_yi),
+        lineStyle: { width: 1.4, type: 'dashed', color: '#8f897c' },
+        itemStyle: { color: '#8f897c' },
+      })
+    }
+    const unit = isShares ? '亿份' : '亿元'
+    return {
+      grid: { left: 62, right: 28, top: 38, bottom: 40 },
+      tooltip: {
+        trigger: 'axis',
+        valueFormatter: (v: any) =>
+          v == null ? '—' : `${Number(v) >= 0 && !isShares && !isValue ? '+' : ''}${Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 2 })} ${unit}`,
+      },
+      legend: { top: 0, textStyle: { fontSize: 11, color: '#756f62' } },
+      xAxis: {
+        type: 'category',
+        data: ntTrend.map((r: any) => r.date),
+        axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: string) => v.slice(0, 7) },
+      },
+      yAxis: {
+        type: 'value',
+        name: unit,
+        scale: true,
+        nameTextStyle: { fontSize: 10, color: '#756f62' },
+        axisLabel: { fontSize: 10, color: '#756f62' },
+        splitLine: { lineStyle: { color: '#eee7da' } },
+      },
+      series,
+    }
+  }, [ntTrend, ntMode])
+
+  const idxRows = useMemo(() => {
+    const totalShares = idxMeta.reduce((sum: number, m: any) => sum + (Number(m.shares_yi) || 0), 0)
+    return idxMeta.map((m: any) => ({
+      ...m,
+      share_pct: m.shares_yi != null && totalShares ? (m.shares_yi / totalShares) * 100 : null,
+    }))
+  }, [idxMeta])
+
   if (err && !data) return <ErrorBox message={err} onRetry={() => load()} />
   if (!data) return <Loading text="正在加载资金面…" />
 
@@ -282,6 +395,111 @@ function FlowsPanel() {
         </Card>
       </div>
 
+      <Card
+        title="宽基 ETF 份额与金额趋势"
+        subtitle={
+          ntView === 'index'
+            ? `按配置池跟踪标的归并为 ${idxMeta.length} 个宽基；颗粒度 ${granularity === 'day' ? '日' : granularity === 'week' ? '周' : '月'}；份额与市值口径为场内份额×收盘价`
+            : `全部合计固定可比样本；${nt.trend_basis || '份额×收盘价代理'}；${nt.trend_note || ''}`
+        }
+        actions={
+          <div className="row">
+            <button className={`btn btn-sm ${ntView === 'index' ? 'btn-primary' : ''}`} onClick={() => setNtView('index')}>按宽基</button>
+            <button className={`btn btn-sm ${ntView === 'total' ? 'btn-primary' : ''}`} onClick={() => setNtView('total')}>全部合计</button>
+            {ntView === 'index' ? (
+              <>
+                <button className={`btn btn-sm ${idxMetric === 'shares' ? 'btn-primary' : ''}`} onClick={() => setIdxMetric('shares')}>份额</button>
+                <button className={`btn btn-sm ${idxMetric === 'value' ? 'btn-primary' : ''}`} onClick={() => setIdxMetric('value')}>金额</button>
+              </>
+            ) : (
+              <>
+                {([
+                  ['shares', '份额存量'],
+                  ['value', '估算金额'],
+                  ['net', '每期净申购'],
+                  ['cumulative', '累计净申购'],
+                ] as const).map(([id, label]) => (
+                  <button key={id} className={`btn btn-sm ${ntMode === id ? 'btn-primary' : ''}`} onClick={() => setNtMode(id)}>{label}</button>
+                ))}
+              </>
+            )}
+          </div>
+        }
+      >
+        {ntView === 'index' ? (
+          idxDates.length ? (
+            <div className="stack" style={{ gap: 12 }}>
+              {broadIndex.note && <div className="info-box">{broadIndex.note}</div>}
+              <EChart option={broadIndexOption} height={340} />
+              <div className="table-wrap">
+                <table className="table compact">
+                  <thead>
+                    <tr>
+                      <th>宽基指数</th><th className="num">配置池只数</th><th className="num">最新份额(亿份)</th>
+                      <th className="num">份额占比</th><th className="num">最新金额(亿元)</th><th>数据起点</th><th>最新日期</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {idxRows.map((r: any) => (
+                      <tr key={r.index}>
+                        <td className="strong">{r.index}</td>
+                        <td className="num">{r.etf_count ?? '—'}</td>
+                        <td className="num">{fmtNum(r.shares_yi, 1)}</td>
+                        <td className="num">{fmtNum(r.share_pct, 1)}%</td>
+                        <td className="num">{fmtNum(r.value_yi, 1)}</td>
+                        <td className="small">{fmtDate(r.start)}</td>
+                        <td className="small">{fmtDate(r.as_of)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="small muted">
+                份额与金额为各宽基在配置池内全部已上市 ETF 的合计；金额 = 份额 × 同期收盘价（场内价格口径，不等于基金净资产）；缺份额/缺价期间断开留空，不做前值填充。
+              </div>
+            </div>
+          ) : (
+            <div className="small muted">{broadIndex.note || '暂无宽基拆分趋势数据；请先刷新交易所份额与价格数据。'}</div>
+          )
+        ) : ntTrend.length ? (
+          <div className="stack" style={{ gap: 12 }}>
+            <div className="warn-box">
+              净申购估算 = 相邻有效交易日份额变化 × 当日收盘价；包含所有持有人，不剔除其他机构。拆分/异常日不计入；缺价期间金额保持未知、不按 0 累加。完整累计一旦遇到未知期即为空，「已知累计」只合计可计算期间，不是完整累计。
+            </div>
+            <EChart option={ntOption} height={320} />
+            <details>
+              <summary className="small muted" style={{ cursor: 'pointer' }}>查看最近 60 期数值表</summary>
+              <div className="table-wrap" style={{ marginTop: 8, maxHeight: 320, overflowY: 'auto' }}>
+                <table className="table compact">
+                  <thead>
+                    <tr>
+                      <th>期末</th><th className="num">份额(亿份)</th><th className="num">金额(亿元)</th>
+                      <th className="num">每期净申购(亿元)</th><th className="num">完整累计</th>
+                      <th className="num">已知累计(非完整)</th><th className="num">有价/有份额</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[...ntTrend].reverse().slice(0, 60).map((r: any) => (
+                      <tr key={r.date}>
+                        <td className="small">{fmtDate(r.date)}</td>
+                        <td className="num">{fmtNum(r.shares_yi, 2)}</td>
+                        <td className="num">{fmtNum(r.value_yi, 1)}</td>
+                        <td className="num">{fmtSigned(r.net_yi, 2)}</td>
+                        <td className="num">{fmtSigned(r.cumulative_net_yi, 2)}</td>
+                        <td className="num">{fmtSigned(r.known_cumulative_net_yi, 2)}</td>
+                        <td className="num">{r.price_coverage ?? '—'}/{r.coverage ?? '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          </div>
+        ) : (
+          <div className="small muted">{nt.trend_note || '暂无宽基 ETF 趋势数据；请先刷新资金面。'}</div>
+        )}
+      </Card>
+
       <Card title="宽基 ETF 份额流（国家队专题池）" subtitle={`份额×收盘价代理，非确认持仓；数据截至 ${fmtDate(nt.as_of?.view || nt.as_of?.shares)}`}>
         <div className="table-wrap">
           <table className="table">
@@ -312,6 +530,43 @@ function FlowsPanel() {
         <div className="small muted" style={{ marginTop: 8 }}>
           份额来自交易所日频披露；净申购 = 份额变化 × 收盘价（近似，不剔除其他资金）。该视图仅作参考，不改变核心权益预算。
         </div>
+        {(nt.index_aggregates || []).length > 0 && (
+          <details style={{ marginTop: 12 }}>
+            <summary className="small muted" style={{ cursor: 'pointer' }}>
+              全市场同指数 ETF 聚合（最新截面，{nt.index_aggregates.length} 个指数）
+            </summary>
+            <div className="table-wrap" style={{ marginTop: 8 }}>
+              <table className="table compact">
+                <thead>
+                  <tr>
+                    <th>指数</th><th className="num">全市场 ETF 数</th><th className="num">最新份额(亿份)</th>
+                    <th className="num">最新金额(亿元)</th><th className="num">5日份额变化</th>
+                    <th className="num">20日份额变化</th><th className="num">60日份额变化</th>
+                    <th className="num">今日净申购估算</th><th className="num">覆盖度</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {nt.index_aggregates.map((row: any) => (
+                    <tr key={row.index}>
+                      <td className="strong">{row.index}</td>
+                      <td className="num">{row.etf_count ?? '—'}</td>
+                      <td className="num">{fmtNum(row.shares_yi, 1)}</td>
+                      <td className="num">{fmtNum(row.value_yi, 1)}</td>
+                      <td className="num">{fmtSigned(row.d_shares_5_yi, 1)}</td>
+                      <td className="num">{fmtSigned(row.d_shares_20_yi, 1)}</td>
+                      <td className="num">{fmtSigned(row.d_shares_60_yi, 1)}</td>
+                      <td className="num">{fmtSigned(row.net_today_yi, 1)}</td>
+                      <td className="num">{row.coverage_pct != null ? `${fmtNum(row.coverage_pct, 1)}%` : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="small muted" style={{ marginTop: 6 }}>
+              全市场口径：份额取沪深交易所日频披露，跟踪标的按基金概况匹配，剔除增强/联接/LOF；仅作市场资金面参考，不改变核心配置。
+            </div>
+          </details>
+        )}
       </Card>
     </div>
   )
