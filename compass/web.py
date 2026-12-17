@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import time
 import uuid
 from datetime import datetime
 from typing import Literal
@@ -26,21 +25,32 @@ from compass.storage.export import export_csv, export_json
 log = logging.getLogger(__name__)
 DIST = ROOT / "web" / "dist"
 
-_VERIFY_CACHE: dict[tuple[str, int, int], tuple[float, dict]] = {}
-_VERIFY_TTL_SECONDS = 300
+_VERIFY_CACHE: dict[tuple, dict] = {}
 
 
-def _cached_verify(path) -> dict:
-    """页面首屏用 quick_check + 5 分钟缓存；显式 verify 仍执行完整 integrity_check。"""
-    stat = path.stat()
-    key = (str(path), stat.st_mtime_ns, stat.st_size, "quick")
+def _cached_verify(path, store=None) -> dict:
+    """页面首屏用 quick_check + 缓存；显式 verify 仍执行完整 integrity_check。
+
+    缓存键包含主库与 WAL 的 data_stamp 和程序版本：任何写入或升级都会失效，
+    磁盘缓存跨进程复用同一校验结论，不会读旧快照。
+    """
+    from compass.services.frame_cache import cached_frame
+
+    key = (str(path), *db_module.data_stamp(path), __version__, "quick")
     hit = _VERIFY_CACHE.get(key)
-    if hit and time.time() - hit[0] < _VERIFY_TTL_SECONDS:
-        return {**hit[1], "cached": True}
-    # 后台刷新可能正在写库：按 WAL 快照校验，而不是假设主库文件不变。
-    result = db_module.verify_database(path, quick=True, immutable=False)
+    if hit is not None:
+        return {**hit, "cached": True}
+
+    def build() -> dict:
+        # 后台刷新可能正在写库：按 WAL 快照校验，而不是假设主库文件不变。
+        return db_module.verify_database(path, quick=True, immutable=False)
+
+    if store is not None:
+        result = cached_frame(("verify_database", "quick"), store, build)
+    else:
+        result = build()
     _VERIFY_CACHE.clear()
-    _VERIFY_CACHE[key] = (time.time(), result)
+    _VERIFY_CACHE[key] = result
     return {**result, "cached": False}
 
 
@@ -298,7 +308,7 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
             **quality,
             "fetch_log": context.store.market.fetch_log(100),
             "artifacts": [a.__dict__ for a in context.store.artifacts.list()],
-            "verification": _cached_verify(context.store.path),
+            "verification": _cached_verify(context.store.path, context.store),
         }
 
     @app.post("/api/data/verify")

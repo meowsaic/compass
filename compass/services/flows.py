@@ -436,19 +436,22 @@ def _universe_view(store: Store, config: Config, *, as_of: str | None = None) ->
     def last_valid(frame: pd.DataFrame) -> pd.Series:
         if frame.empty:
             return pd.Series(dtype=float)
-        return frame.apply(lambda col: col.dropna().iloc[-1] if col.notna().any() else np.nan)
+        return frame.ffill().iloc[-1]
 
     latest_prices = last_valid(prices)
     # 市值必须用当期价格：停在旧日期的价格乘最新份额是伪造当前规模，不能计入。
-    price_last = (
-        {
-            str(c): pd.Timestamp(prices[c].dropna().index.max())
-            for c in prices.columns
-            if prices[c].notna().any()
+    if prices.empty:
+        price_last = {}
+    else:
+        valid_mask = prices.notna().to_numpy()
+        has_value = valid_mask.any(axis=0)
+        last_positions = valid_mask.shape[0] - 1 - valid_mask[::-1].argmax(axis=0)
+        last_dates = prices.index.to_numpy()[last_positions]
+        price_last = {
+            str(column): pd.Timestamp(last_dates[position])
+            for position, column in enumerate(prices.columns)
+            if has_value[position]
         }
-        if not prices.empty
-        else {}
-    )
     # 当日净申购只接受窗口内的价格；不使用跨缺失日的前值填充序列。
     today_prices = latest_prices.loc[
         [

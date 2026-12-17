@@ -15,7 +15,7 @@ from typing import Any
 from compass import __version__
 from compass.config import Config, policy_fingerprint
 from compass.domain.allocation import instrument_amounts
-from compass.services.data_quality import assess_data_quality
+from compass.services.data_quality import cached_data_quality
 from compass.services.flows import fund_industry_view, fund_position_view, margin_view, national_team_view
 from compass.services.frame_cache import cached_frame as _cached_frame
 from compass.services.portfolio import PortfolioService
@@ -88,8 +88,8 @@ class Queries:
         self._lock = RLock()
 
     def _memo(self, key: str, build, extra: tuple = ()) -> Any:
-        """按（数据库内容, 额外键）缓存；返回值视为只读，调用方不得原地修改。"""
-        version = (self.store.data_stamp(), *extra)
+        """按（程序版本, 数据库内容, 额外键）缓存；返回值视为只读，调用方不得原地修改。"""
+        version = (__version__, self.store.data_stamp(), *extra)
         with self._lock:
             hit = self._cache.get(key)
             if hit is not None and hit[0] == version:
@@ -104,7 +104,12 @@ class Queries:
         return self._memo(
             "analysis",
             self._build_analysis,
-            extra=(self.config.version, str(profile.get("capital")), str(profile.get("monthly"))),
+            extra=(
+                self.config.version,
+                policy_fingerprint(self.config.raw),
+                str(profile.get("capital")),
+                str(profile.get("monthly")),
+            ),
         )
 
     def _build_analysis(self) -> dict[str, Any]:
@@ -189,12 +194,8 @@ class Queries:
         return payload
 
     def quality(self) -> dict[str, Any]:
-        # 质量检查按自然日计算新鲜度；跨天必须重新评估，不能复用昨天的结论。
-        return self._memo(
-            "quality",
-            lambda: assess_data_quality(self.store, self.config),
-            extra=(date.today().isoformat(), policy_fingerprint(self.config.raw)),
-        )
+        # 质量检查按自然日计算新鲜度；缓存键含自然日、数据库状态、版本与策略指纹。
+        return cached_data_quality(self.store, self.config)
 
     def portfolio_view(self, analysis: dict[str, Any] | None = None) -> dict[str, Any]:
         view = self.portfolio.view(analysis if analysis is not None else self.analysis())

@@ -656,6 +656,72 @@ def test_decision_endpoint_rejects_unparseable_as_of(client) -> None:
     assert "as_of" in body["error"]["message"]
 
 
+def test_decision_snapshot_cache_invalidates_on_data_config_policy_version(store, monkeypatch) -> None:
+    import copy
+    import json
+
+    import compass.services.decision as decision_service
+    from compass.domain.decision import load_decision_policy
+    from compass.paths import CONFIG
+    from compass.services import frame_cache
+
+    _seed_quality_inputs(store)
+    raw = copy.deepcopy(json.loads(CONFIG.read_text(encoding="utf-8")))
+    real = decision_service.build_decision_snapshot
+    calls = {"n": 0}
+
+    def counting(*args, **kwargs):
+        calls["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(decision_service, "build_decision_snapshot", counting)
+
+    def strip_timestamps(payload: dict) -> dict:
+        result = copy.deepcopy(payload)
+        result.pop("generated_at", None)
+        result.get("data_quality", {}).pop("checked_at", None)
+        return result
+
+    first = decision_service.cached_decision_snapshot(store, config=raw)
+    assert calls["n"] == 1
+    second = decision_service.cached_decision_snapshot(store, config=raw)
+    assert calls["n"] == 1
+    assert strip_timestamps(second) == strip_timestamps(first)
+    for key in (
+        "schema", "as_of", "equity_target", "execution_target", "risk_score",
+        "signals", "guardrail", "portfolio", "orders", "skipped", "rebalance",
+        "data_quality", "config_conflicts", "decision_policy_fingerprint", "reasons",
+    ):
+        assert key in first
+
+    # 账本写入改变 data_stamp 后必须重算。
+    store.portfolio.set_cash(12345.0)
+    decision_service.cached_decision_snapshot(store, config=raw)
+    assert calls["n"] == 2
+
+    # 配置指纹变化后必须重算。
+    raw_gold = copy.deepcopy(raw)
+    for bucket in raw_gold.get("buckets") or []:
+        if bucket.get("id") == "gold":
+            bucket["base"] = 0.05
+    decision_service.cached_decision_snapshot(store, config=raw_gold)
+    assert calls["n"] == 3
+
+    # 决策策略指纹变化后必须重算。
+    policy = copy.deepcopy(load_decision_policy())
+    policy.setdefault("core", {}).setdefault("gold_commodity", {})["target_weight"] = 0.05
+    monkeypatch.setattr(
+        decision_service, "load_decision_policy", lambda *args, **kwargs: copy.deepcopy(policy)
+    )
+    decision_service.cached_decision_snapshot(store, config=raw_gold)
+    assert calls["n"] == 4
+
+    # 程序版本变化后必须重算。
+    monkeypatch.setattr(frame_cache, "__version__", "test-version-bump")
+    decision_service.cached_decision_snapshot(store, config=raw_gold)
+    assert calls["n"] == 5
+
+
 def test_cached_decision_snapshot_resolves_default_config(store, monkeypatch) -> None:
     import json
     from types import SimpleNamespace

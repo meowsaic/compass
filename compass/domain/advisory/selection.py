@@ -97,7 +97,14 @@ def select_vehicles(
     if catalog is None or catalog.empty:
         warnings.append(f"[{exposure_id}] ETF 目录为空，无法选择 {exposure_name} 的候选 ETF")
     else:
-        for _, row in catalog.iterrows():
+        if "tracking" in catalog.columns:
+            trackings = catalog["tracking"].astype(str).str.strip()
+            matched = catalog[trackings.isin(tracking_set)]
+        else:
+            matched = catalog.iloc[0:0]
+        columns = [str(column) for column in matched.columns]
+        for values in matched.itertuples(index=False, name=None):
+            row = dict(zip(columns, values, strict=False))
             tracking = str(row.get("tracking") or "").strip()
             if tracking not in tracking_set:
                 continue

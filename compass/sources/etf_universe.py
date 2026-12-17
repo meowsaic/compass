@@ -171,17 +171,26 @@ def match_indexes(catalog: pd.DataFrame, config: Config) -> pd.DataFrame:
         out["index"] = ""
         return out
 
-    def pick(row: pd.Series) -> str:
-        name = str(row.get("name") or "")
-        tracking = str(row.get("tracking") or "")
-        if not tracking or any(token in name for token in exclude):
-            return ""
-        for rule in rules:
-            if any(str(m) in tracking for m in (rule.get("match") or [])):
-                return str(rule.get("name") or "")
-        return ""
-
-    out["index"] = out.apply(pick, axis=1)
+    compiled = [
+        (str(rule.get("name") or ""), [str(m) for m in (rule.get("match") or [])])
+        for rule in rules
+    ]
+    names = out["name"] if "name" in out.columns else [""] * len(out)
+    trackings = out["tracking"] if "tracking" in out.columns else [""] * len(out)
+    picked: list[str] = []
+    for name, tracking in zip(names, trackings, strict=False):
+        name_text = str(name or "")
+        tracking_text = str(tracking or "")
+        if not tracking_text or any(token in name_text for token in exclude):
+            picked.append("")
+            continue
+        matched = ""
+        for rule_name, tokens in compiled:
+            if any(token in tracking_text for token in tokens):
+                matched = rule_name
+                break
+        picked.append(matched)
+    out["index"] = picked
     return out
 
 

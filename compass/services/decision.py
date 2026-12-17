@@ -1,6 +1,7 @@
 """决策层编排：从本地库读取公开观测，计算核心权益仓位快照（只读、不写库）。"""
 from __future__ import annotations
 
+import bisect
 import json
 import re
 from datetime import datetime
@@ -93,18 +94,17 @@ def _month_has_ended(
     """判断某月是否已走完；稀疏事件数据不要求月末当天有观测。"""
     month_end = pd.Timestamp(month_end).normalize()
     ref = pd.Timestamp(reference).normalize()
-    in_month = [
-        day
-        for day in calendar_dates
-        if day.year == month_end.year and day.month == month_end.month
-    ]
-    if in_month:
-        if any(day > ref for day in in_month):
+    month_start = month_end.replace(day=1)
+    next_month = month_start + pd.DateOffset(months=1)
+    left = bisect.bisect_left(calendar_dates, month_start)
+    right = bisect.bisect_left(calendar_dates, next_month)
+    if right > left:
+        if calendar_dates[right - 1] > ref:
             return False
-        future = [day for day in calendar_dates if day > ref]
-        if future:
+        future_index = bisect.bisect_right(calendar_dates, ref)
+        if future_index < len(calendar_dates):
             # 下一个交易日已落到下个月，说明本月最后交易日已经过去（如春节前最后交易日）
-            return min(future) > month_end
+            return calendar_dates[future_index] > month_end
         if ref >= month_end:
             return True
         # 日历只到 ref 为止：用节假日/工作日规则判断本月是否已走完
@@ -151,11 +151,9 @@ def _aggregate_daily_to_monthly(
         return pd.DataFrame(columns=columns)
 
     calendar: list[pd.Timestamp] = []
-    for value in trading_dates or []:
-        parsed = pd.to_datetime(value, errors="coerce")
-        if pd.notna(parsed):
-            calendar.append(pd.Timestamp(parsed).normalize())
-    calendar = sorted(set(calendar))
+    if trading_dates is not None and len(trading_dates):
+        parsed = pd.DatetimeIndex(pd.to_datetime(trading_dates, errors="coerce")).normalize()
+        calendar = sorted(set(parsed[parsed.notna()]))
 
     work["month"] = work["date"].dt.to_period("M").dt.to_timestamp("M")
     grouped = work.groupby("month", as_index=False).agg(
@@ -561,10 +559,10 @@ def _load_trading_dates(store: Store) -> list[pd.Timestamp]:
             values = store.market.available_dates(dataset)
         except Exception:  # noqa: BLE001
             continue
-        for value in values:
-            parsed = pd.to_datetime(value, errors="coerce")
-            if pd.notna(parsed):
-                dates.add(pd.Timestamp(parsed).normalize())
+        if not values:
+            continue
+        parsed = pd.DatetimeIndex(pd.to_datetime(values, errors="coerce")).normalize()
+        dates.update(parsed[parsed.notna()])
     return sorted(dates)
 
 
@@ -1540,7 +1538,7 @@ def cached_decision_snapshot(
         from compass.services import data_quality as data_quality_module
 
         try:
-            quality = data_quality_module.assess_data_quality(store, resolved_config or {})
+            quality = data_quality_module.cached_data_quality(store, resolved_config or {})
         except Exception as exc:  # noqa: BLE001 - 质量检查失败按阻断处理
             quality = {
                 "analysis_ready": False,
@@ -1573,5 +1571,5 @@ def cached_decision_snapshot(
         ("decision_snapshot", policy_key, as_of_key),
         store,
         build,
-        extra=(config_key,),
+        extra=(config_key, datetime.now().date().isoformat()),
     )

@@ -98,10 +98,10 @@ def _trading_dates(store: Store) -> list[pd.Timestamp]:
             values = store.market.available_dates(dataset)
         except Exception:  # noqa: BLE001
             continue
-        for value in values:
-            parsed = pd.to_datetime(value, errors="coerce")
-            if pd.notna(parsed):
-                dates.add(pd.Timestamp(parsed).normalize())
+        if not values:
+            continue
+        parsed = pd.DatetimeIndex(pd.to_datetime(values, errors="coerce")).normalize()
+        dates.update(parsed[parsed.notna()])
     return sorted(dates)
 
 
@@ -126,16 +126,16 @@ def _load_profiles(store: Store) -> tuple[dict[str, dict[str, Any]], pd.Timestam
     if long.empty:
         return {}, None
     profiles: dict[str, dict[str, Any]] = {}
-    latest_dates: list[pd.Timestamp] = []
+    # 按 (ref, field) 取最后一条即可；原来的嵌套 groupby 会逐字段构造
+    # 子 DataFrame，1.2 万行逐组迭代耗时接近 2 秒。
     ordered = long.sort_values(["date", "available_date"], kind="mergesort")
-    for code, group in ordered.groupby("ref"):
-        fields: dict[str, Any] = {}
-        for field, field_group in group.groupby("field"):
-            last = field_group.iloc[-1]
-            fields[str(field)] = last["value"]
-            latest_dates.append(pd.Timestamp(last["date"]).normalize())
-        profiles[str(code)] = fields
-    return profiles, (max(latest_dates) if latest_dates else None)
+    last_rows = ordered.drop_duplicates(subset=["ref", "field"], keep="last")
+    for code, field, value in zip(
+        last_rows["ref"], last_rows["field"], last_rows["value"], strict=False
+    ):
+        profiles.setdefault(str(code), {})[str(field)] = value
+    max_date = last_rows["date"].max()
+    return profiles, (pd.Timestamp(max_date).normalize() if pd.notna(max_date) else None)
 
 
 def _load_prices(
