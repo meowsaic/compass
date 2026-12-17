@@ -15,12 +15,10 @@ from compass.engine.panels import (
     blend_pe_erp,
     sw_frame,
 )
+from compass.registry import ANALYSIS_INPUTS
 from compass.services.data_quality import assess_data_quality, data_snapshot
 from compass.services.erp_diag import erp_diagnostics
 from compass.storage.repositories import Store
-
-# 分析产物实际依赖的输入数据集；指纹只覆盖这些表，避免把资金面等非决策数据混入。
-ANALYSIS_INPUTS = ("sw_monthly", "sw_daily", "cs_index", "cs_dividend", "treasury", "legulegu_pe")
 
 
 def build_raw(store: Store, config: Config) -> dict[str, Any]:
