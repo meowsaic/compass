@@ -1,0 +1,22 @@
+#!/bin/sh
+# 提交前门禁：拒绝把嵌套仓库（gitlink）与传输/压缩产物误提交进仓库。
+# 启用方式（每份克隆执行一次）：git config core.hooksPath .githooks
+
+# 1) 暂存区中的 gitlink（mode 160000）——通常是 git add 嵌套 git 仓库误产生
+gitlinks=$(git diff --cached --raw | awk -F'\t' '{n=split($1, f, " "); if (f[1] ~ /160000/ || f[2] ~ /160000/) print $2}')
+if [ -n "$gitlinks" ]; then
+    echo "[pre-commit] 拒绝提交 gitlink（嵌套仓库）：" >&2
+    echo "$gitlinks" | sed 's/^/  /' >&2
+    echo "请先 git rm --cached <路径>，并把该目录加入 .gitignore。" >&2
+    exit 1
+fi
+
+# 2) 暂存区中的传输包/压缩数据库产物
+artifacts=$(git diff --cached --name-only | grep -E '\.(bundle|db\.gz)$' || true)
+if [ -n "$artifacts" ]; then
+    echo "[pre-commit] 拒绝提交产物文件（*.bundle / *.db.gz）：" >&2
+    echo "$artifacts" | sed 's/^/  /' >&2
+    exit 1
+fi
+
+exit 0

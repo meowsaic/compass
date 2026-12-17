@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -641,3 +642,29 @@ def test_frozen_policy_evidence_matches_current_config() -> None:
     keys = ("rules", "buckets", "instruments", "engine", "industry_meta")
     canonical = json.dumps({k: frozen.get(k) for k in keys}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     assert hashlib.sha256(canonical).hexdigest() == policy_fingerprint(load_config().raw)
+
+
+def test_repository_has_no_gitlinks_or_archive_artifacts() -> None:
+    # 防止把嵌套仓库（gitlink，mode 160000）与传输/压缩产物（*.bundle、*.db.gz）误提交进仓库
+    if not (ROOT / ".git").exists():
+        pytest.skip("非 git 工作区，跳过仓库索引检查")
+    result = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "ls-files", "-s"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if result.returncode != 0:
+        pytest.skip("无法读取 git 索引")
+    violations: list[str] = []
+    for line in result.stdout.splitlines():
+        meta, _, path = line.partition("\t")
+        mode = meta.split()[0] if meta.split() else ""
+        if mode == "160000":
+            violations.append(f"gitlink: {path}")
+        elif path.endswith((".bundle", ".db.gz")):
+            violations.append(f"产物文件: {path}")
+    assert violations == []

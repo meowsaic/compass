@@ -20,6 +20,10 @@ data/exports/
 data/*.json
 data/*.jsonl
 
+# 传输与测试产物（git bundle 传输包、压缩数据库，不随仓库分发）
+*.bundle
+*.db.gz
+
 # 自动生成的归档 HTML
 报告/
 

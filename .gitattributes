@@ -1,0 +1,2 @@
+# Git 钩子需保持 LF（Windows 下 CRLF 会导致 sh 执行失败）
+.githooks/* text eol=lf
