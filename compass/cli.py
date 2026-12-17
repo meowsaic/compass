@@ -960,7 +960,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--portfolio-nav",
         default=None,
-        help="flow-adjusted 组合净值文件（CSV/JSON：date + nav/value），20% 护栏唯一来源",
+        help="flow-adjusted 组合净值文件（CSV/JSON：date + nav/value），20%% 护栏唯一来源",
     )
     p.add_argument(
         "--opening-cash",
