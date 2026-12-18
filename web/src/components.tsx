@@ -1,6 +1,35 @@
 import { useEffect, useRef, type ReactNode } from 'react'
 import * as echarts from 'echarts'
 
+/** 时间序列图通用的可拖动时间条（底部滑块 + 图内滚轮缩放）。 */
+export function rangeZoom(opts: { color?: string; soft?: string; start?: number; end?: number } = {}): any[] {
+  const color = opts.color || '#0e6a5c'
+  const soft = opts.soft || 'rgba(14,106,92,0.12)'
+  const start = opts.start ?? 0
+  const end = opts.end ?? 100
+  return [
+    { type: 'inside', start, end },
+    {
+      type: 'slider',
+      start,
+      end,
+      height: 18,
+      bottom: 8,
+      borderColor: '#e4dccd',
+      backgroundColor: '#fbf8f1',
+      fillerColor: soft,
+      showDetail: false,
+      brushSelect: false,
+      dataBackground: { lineStyle: { color: '#d6cebe', width: 1 }, areaStyle: { color: '#f1ebdf' } },
+      selectedDataBackground: { lineStyle: { color, width: 1 }, areaStyle: { color: soft } },
+      handleStyle: { color: '#fffdf8', borderColor: color, borderWidth: 1.5 },
+      moveHandleStyle: { color, opacity: 0.35 },
+      emphasis: { handleStyle: { borderColor: color }, moveHandleStyle: { opacity: 0.6 } },
+      textStyle: { fontSize: 10, color: '#756f62' },
+    },
+  ]
+}
+
 export function EChart({ option, height = 280, className = '' }: { option: any; height?: number | string; className?: string }) {
   const ref = useRef<HTMLDivElement>(null)
   const chartRef = useRef<echarts.ECharts | null>(null)

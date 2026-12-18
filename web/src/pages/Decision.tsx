@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api, fmtDate, fmtMoney, fmtNum, fmtPct, fmtSigned, fmtTime, statusTone } from '../api'
-import { Badge, Card, EChart, ErrorBox, KeyValue, Loading, Progress, Stat } from '../components'
+import { Badge, Card, EChart, ErrorBox, KeyValue, Loading, Progress, rangeZoom, Stat } from '../components'
+
+// 向后端申请上限 300 个月，实际返回库内全部可得月末（约 264 个月）
+const SIGNAL_HISTORY_MONTHS = 300
 
 const SIGNAL_LABELS: Record<string, string> = {
   odds: '赔率位置',
@@ -38,16 +41,15 @@ export default function DecisionPage() {
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
   const [toast, setToast] = useState('')
-  const [sigMonths, setSigMonths] = useState(24)
   const [sigHistory, setSigHistory] = useState<any>(null)
   const [sigLoading, setSigLoading] = useState(false)
   const [sigErr, setSigErr] = useState('')
 
-  const loadSignalHistory = async (months: number, asOfValue: string) => {
+  const loadSignalHistory = async (asOfValue: string) => {
     setSigLoading(true)
     setSigErr('')
     try {
-      const params = new URLSearchParams({ months: String(months) })
+      const params = new URLSearchParams({ months: String(SIGNAL_HISTORY_MONTHS) })
       if (asOfValue) params.set('as_of', asOfValue)
       setSigHistory(await api(`/api/decision/signal-history?${params.toString()}`))
     } catch (e: any) {
@@ -70,7 +72,7 @@ export default function DecisionPage() {
       setHistory(hist.snapshots || [])
       setConfig(cfg)
       if (reloadSignal || sigHistory) {
-        await loadSignalHistory(sigMonths, asOf)
+        await loadSignalHistory(asOf)
       }
     } catch (e: any) {
       setErr(e.message || '加载失败')
@@ -83,9 +85,9 @@ export default function DecisionPage() {
   }, [])
 
   useEffect(() => {
-    loadSignalHistory(sigMonths, asOf)
+    loadSignalHistory('')
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sigMonths])
+  }, [])
 
   const generate = async () => {
     setBusy(true)
@@ -157,6 +159,9 @@ export default function DecisionPage() {
       risk_state: '#8b5fbf',
       risk_score: '#1a2330',
     }
+    const dates: string[] = sigHistory?.dates || []
+    // 默认展示最近 24 个月，拖动底部时间条可查看全历史任意区间
+    const start = dates.length > 24 ? ((dates.length - 24) / dates.length) * 100 : 0
     const series = (sigHistory?.series || []).map((item: any) => {
       const isCombined = item.key === 'risk_score'
       const color = colors[item.key] || '#6e7f8f'
@@ -174,15 +179,16 @@ export default function DecisionPage() {
       }
     })
     return {
-      grid: { left: 48, right: 24, top: 44, bottom: 34 },
+      grid: { left: 48, right: 24, top: 44, bottom: 64 },
       tooltip: {
         trigger: 'axis',
         valueFormatter: (v: any) => (v == null ? '—' : Number(v).toFixed(3)),
       },
       legend: { top: 0, type: 'scroll', textStyle: { fontSize: 11, color: '#756f62' } },
+      dataZoom: dates.length > 1 ? rangeZoom({ color: '#0e6a5c', start }) : undefined,
       xAxis: {
         type: 'category',
-        data: sigHistory?.dates || [],
+        data: dates,
         boundaryGap: false,
         axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: string) => v.slice(0, 7) },
       },
@@ -340,26 +346,22 @@ export default function DecisionPage() {
 
       <Card
         title="四信号历史趋势"
-        subtitle={`月末读数 · 近 ${sigHistory?.months ?? sigMonths} 个月 · 与实盘/回测共用同一 PIT 信号函数，缺失值留空不插补${sigHistory?.as_of ? ` · 截至 ${fmtDate(sigHistory.as_of)}` : ''}`}
-        actions={
-          <div className="row">
-            {[12, 24, 36, 60].map((m) => (
-              <button key={m} className={`btn btn-sm ${sigMonths === m ? 'btn-primary' : ''}`} onClick={() => setSigMonths(m)} disabled={sigLoading}>
-                {m} 个月
-              </button>
-            ))}
-          </div>
+        subtitle={
+          sigHistory
+            ? `月末读数 · 全历史 ${sigHistory.months ?? '—'} 个月 · 拖动底部时间条选择任意区间 · 与实盘/回测共用同一 PIT 信号函数，缺失值留空不插补${sigHistory.as_of ? ` · 截至 ${fmtDate(sigHistory.as_of)}` : ''}`
+            : '月末读数 · 与实盘/回测共用同一 PIT 信号函数，缺失值留空不插补'
         }
+        actions={sigLoading && sigHistory ? <span className="small muted">计算中…</span> : undefined}
       >
         {sigLoading && !sigHistory ? (
-          <Loading text="正在计算四信号历史序列（首次约需数秒，之后走缓存）…" />
+          <Loading text="正在计算四信号全历史序列（首次回溯全部历史约需 1 分钟，之后走缓存）…" />
         ) : sigErr ? (
-          <ErrorBox message={sigErr} onRetry={() => loadSignalHistory(sigMonths, asOf)} />
+          <ErrorBox message={sigErr} onRetry={() => loadSignalHistory(asOf)} />
         ) : sigHistory?.dates?.length ? (
           <div className="stack" style={{ gap: 10 }}>
-            <EChart option={signalHistoryOption} height={320} />
+            <EChart option={signalHistoryOption} height={340} />
             <div className="small muted">
-              {sigHistory.note} 实线为各信号得分（虚线为趋势信号，浅色虚线为中性 0.5），深色粗线为按当前权重合成的风险分数；信号卡权重与当前正式配置一致。
+              默认展示最近 24 个月；拖动底部时间条或在图内滚轮缩放可查看 {sigHistory.months} 个月内任意区间。{sigHistory.note} 实线为各信号得分（虚线为趋势信号，浅色虚线为中性 0.5），深色粗线为按当前权重合成的风险分数；信号卡权重与当前正式配置一致。
             </div>
           </div>
         ) : (

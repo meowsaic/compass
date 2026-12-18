@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api, fmtDate, fmtNum, fmtPct, fmtPctRaw, fmtSigned, fmtTime, fmtYi, stanceTone, statusTone } from '../api'
-import { Badge, Card, EChart, ErrorBox, KeyValue, Loading, Progress, Stat, Tabs } from '../components'
+import { Badge, Card, EChart, ErrorBox, KeyValue, Loading, Progress, rangeZoom, Stat, Tabs } from '../components'
 
 const COMP_LABELS: Record<string, string> = {
   valuation: '估值',
@@ -14,13 +14,6 @@ const GROUP_LABELS: Record<string, string> = {
   industry: '行业',
   theme: '主题',
 }
-
-const RANGE_OPTIONS = [
-  { value: '1y', label: '近 1 年' },
-  { value: '3y', label: '近 3 年' },
-  { value: '5y', label: '近 5 年' },
-  { value: 'all', label: '全部' },
-]
 
 const GRAN_OPTIONS = [
   { value: 'day', label: '日' },
@@ -163,7 +156,6 @@ function AdvisoryPanel() {
 }
 
 function FlowsPanel() {
-  const [range, setRange] = useState('1y')
   const [granularity, setGranularity] = useState('day')
   const [data, setData] = useState<any>(null)
   const [err, setErr] = useState('')
@@ -174,16 +166,17 @@ function FlowsPanel() {
   const [idxMetric, setIdxMetric] = useState<'shares' | 'value'>('shares')
   const [ntMode, setNtMode] = useState<'shares' | 'value' | 'net' | 'cumulative'>('shares')
 
-  const load = async (r = range, g = granularity) => {
+  const load = async (g = granularity) => {
     setErr('')
     try {
-      setData(await api(`/api/flows?range=${r}&granularity=${g}`))
+      // 拉取全历史，具体区间由各图表底部时间条拖动选择
+      setData(await api(`/api/flows?range=all&granularity=${g}`))
     } catch (e: any) {
       setErr(e.message || '加载失败')
     }
   }
 
-  useEffect(() => { load(range, granularity) }, [range, granularity])
+  useEffect(() => { load(granularity) }, [granularity])
 
   const refresh = async () => {
     setBusy(true)
@@ -199,7 +192,7 @@ function FlowsPanel() {
       }
       if (current.status === 'failed') setErr(current.error?.message || '刷新失败')
       else setTaskMsg(`刷新${current.status === 'partial' ? '部分完成' : '完成'}`)
-      await load(range, granularity)
+      await load(granularity)
     } catch (e: any) {
       setErr(e.message || '刷新失败')
     } finally {
@@ -210,10 +203,11 @@ function FlowsPanel() {
   const marginOption = useMemo(() => {
     const rows = data?.margin?.trend || []
     return {
-      grid: { left: 56, right: 54, top: 26, bottom: 34 },
+      grid: { left: 56, right: 54, top: 26, bottom: 64 },
       tooltip: { trigger: 'axis' },
       legend: { top: 0, textStyle: { fontSize: 11, color: '#756f62' } },
-      xAxis: { type: 'category', data: rows.map((r: any) => fmtDate(r.date)), axisLabel: { fontSize: 10, color: '#756f62' } },
+      dataZoom: rows.length > 1 ? rangeZoom({ color: '#0e6a5c', soft: 'rgba(14,106,92,0.10)' }) : undefined,
+      xAxis: { type: 'category', data: rows.map((r: any) => fmtDate(r.date)), axisLabel: { fontSize: 10, color: '#756f62', hideOverlap: true } },
       yAxis: [
         { type: 'value', name: '余额(亿)', axisLabel: { fontSize: 10, color: '#756f62' }, splitLine: { lineStyle: { color: '#eee7da' } } },
         { type: 'value', name: '担保比例(%)', axisLabel: { fontSize: 10, color: '#756f62' }, splitLine: { show: false } },
@@ -228,9 +222,10 @@ function FlowsPanel() {
   const positionOption = useMemo(() => {
     const rows = data?.fund_position?.trend || []
     return {
-      grid: { left: 46, right: 20, top: 24, bottom: 34 },
+      grid: { left: 46, right: 20, top: 24, bottom: 64 },
       tooltip: { trigger: 'axis' },
-      xAxis: { type: 'category', data: rows.map((r: any) => String(r.period).slice(0, 7)), axisLabel: { fontSize: 10, color: '#756f62' } },
+      dataZoom: rows.length > 1 ? rangeZoom({ color: '#0e6a5c' }) : undefined,
+      xAxis: { type: 'category', data: rows.map((r: any) => String(r.period).slice(0, 7)), axisLabel: { fontSize: 10, color: '#756f62', hideOverlap: true } },
       yAxis: { type: 'value', name: '股票仓位(%)', min: 60, max: 92, axisLabel: { fontSize: 10, color: '#756f62' }, splitLine: { lineStyle: { color: '#eee7da' } } },
       series: [
         { name: '主动权益股票仓位', type: 'line', data: rows.map((r: any) => r.stock_pct), smooth: true, showSymbol: false, lineStyle: { color: '#0e6a5c', width: 2 }, areaStyle: { color: 'rgba(14,106,92,0.09)' } },
@@ -253,25 +248,15 @@ function FlowsPanel() {
     const palette = ['#0e6a5c', '#b9652a', '#3d7ea6', '#8b5fbf', '#c49a3a', '#4e9a9a', '#b03a32', '#6e7f8f']
     const unit = idxMetric === 'value' ? '亿元' : '亿份'
     const metric = idxMetric === 'value' ? 'value' : 'shares'
-    const dense = idxDates.length > 80
-    const zoom: any[] | undefined = dense
-      ? [
-          { type: 'inside', start: 0, end: 100 },
-          {
-            type: 'slider', height: 16, bottom: 8, start: 0, end: 100,
-            borderColor: '#e4dccd', fillerColor: 'rgba(14,106,92,0.10)', handleStyle: { color: '#0e6a5c' },
-            textStyle: { fontSize: 10, color: '#756f62' }, dataBackground: { lineStyle: { color: '#c9c1b2' }, areaStyle: { color: '#efe9dc' } },
-          },
-        ]
-      : undefined
+    const zoomable = idxDates.length > 1
     return {
-      grid: { left: 62, right: 28, top: 46, bottom: dense ? 60 : 40 },
+      grid: { left: 62, right: 28, top: 46, bottom: zoomable ? 64 : 40 },
       tooltip: {
         trigger: 'axis',
         valueFormatter: (v: any) => (v == null ? '—' : `${Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 1 })} ${unit}`),
       },
       legend: { top: 0, type: 'scroll', textStyle: { fontSize: 11, color: '#756f62' } },
-      dataZoom: zoom,
+      dataZoom: zoomable ? rangeZoom({ color: '#0e6a5c', soft: 'rgba(14,106,92,0.10)' }) : undefined,
       xAxis: {
         type: 'category',
         data: idxDates,
@@ -332,26 +317,16 @@ function FlowsPanel() {
       })
     }
     const unit = isShares ? '亿份' : '亿元'
-    const dense = ntTrend.length > 80
-    const zoom: any[] | undefined = dense
-      ? [
-          { type: 'inside', start: 0, end: 100 },
-          {
-            type: 'slider', height: 16, bottom: 8, start: 0, end: 100,
-            borderColor: '#e4dccd', fillerColor: 'rgba(185,101,42,0.10)', handleStyle: { color: '#b9652a' },
-            textStyle: { fontSize: 10, color: '#756f62' }, dataBackground: { lineStyle: { color: '#c9c1b2' }, areaStyle: { color: '#efe9dc' } },
-          },
-        ]
-      : undefined
+    const zoomable = ntTrend.length > 1
     return {
-      grid: { left: 62, right: 28, top: 38, bottom: dense ? 60 : 40 },
+      grid: { left: 62, right: 28, top: 38, bottom: zoomable ? 64 : 40 },
       tooltip: {
         trigger: 'axis',
         valueFormatter: (v: any) =>
           v == null ? '—' : `${Number(v) >= 0 && !isShares && !isValue ? '+' : ''}${Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 2 })} ${unit}`,
       },
       legend: { top: 0, textStyle: { fontSize: 11, color: '#756f62' } },
-      dataZoom: zoom,
+      dataZoom: zoomable ? rangeZoom({ color: '#b9652a', soft: 'rgba(185,101,42,0.10)' }) : undefined,
       xAxis: {
         type: 'category',
         data: ntTrend.map((r: any) => r.date),
@@ -390,12 +365,11 @@ function FlowsPanel() {
     <div className="stack">
       <div className="row between">
         <div className="row">
-          <select className="input" value={range} onChange={(e) => setRange(e.target.value)}>
-            {RANGE_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-          </select>
+          <span className="small muted">颗粒度</span>
           <select className="input" value={granularity} onChange={(e) => setGranularity(e.target.value)}>
             {GRAN_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
           </select>
+          <span className="small muted">拖动图表底部时间条选择任意区间，图内滚轮可缩放</span>
         </div>
         <div className="row">
           {taskMsg && <span className="small muted">{taskMsg}</span>}
@@ -413,10 +387,10 @@ function FlowsPanel() {
 
       <div className="grid grid-2">
         <Card title="两融趋势" subtitle="余额（亿）与维持担保比例（%）；仅作市场风险偏好参考，不进入核心信号">
-          {(margin.trend || []).length ? <EChart option={marginOption} height={260} /> : <div className="small muted">暂无可绘数据</div>}
+          {(margin.trend || []).length ? <EChart option={marginOption} height={280} /> : <div className="small muted">暂无可绘数据</div>}
         </Card>
         <Card title="主动权益基金股票仓位" subtitle={`最新报告期 ${fmtDate(fpl.period)} · 可用日 ${fmtDate(fpl.available_date)} · 覆盖 ${fpl.fund_count ?? '—'} 只 / ${fmtNum(fpl.coverage_pct, 0)}%`}>
-          {(fp.trend || []).length ? <EChart option={positionOption} height={260} /> : <div className="small muted">暂无趋势数据</div>}
+          {(fp.trend || []).length ? <EChart option={positionOption} height={280} /> : <div className="small muted">暂无趋势数据</div>}
           <div className="row" style={{ marginTop: 8 }}>
             {(fpl.by_type || []).map((t: any) => (
               <span key={t.type} className="tag">{t.label}: {fmtNum(t.stock_pct, 1)}% ({fmtSigned(t.delta_pp, 1)}pp)</span>
@@ -460,7 +434,7 @@ function FlowsPanel() {
           idxDates.length ? (
             <div className="stack" style={{ gap: 12 }}>
               {broadIndex.note && <div className="info-box">{broadIndex.note}</div>}
-              <EChart option={broadIndexOption} height={340} />
+              <EChart option={broadIndexOption} height={360} />
               <div className="table-wrap">
                 <table className="table compact">
                   <thead>
@@ -485,8 +459,7 @@ function FlowsPanel() {
                 </table>
               </div>
               <div className="small muted">
-                份额与金额为各宽基在配置池内全部已上市 ETF 的合计；金额 = 份额 × 同期收盘价（场内价格口径，不等于基金净资产）；缺份额/缺价期间断开留空，不做前值填充（中证A500 等自 ETF 上市首日起纳入，上市前空白属于真实无数据，不补造）。
-                {granularity === 'day' && ' 日频点位较多：拖动底部缩放条或在图内滚轮缩放可查看局部。'}
+                份额与金额为各宽基在配置池内全部已上市 ETF 的合计；金额 = 份额 × 同期收盘价（场内价格口径，不等于基金净资产）；缺份额/缺价期间断开留空，不做前值填充（中证A500 等自 ETF 上市首日起纳入，上市前空白属于真实无数据，不补造）。拖动底部时间条或在图内滚轮缩放可查看任意局部区间。
               </div>
             </div>
           ) : (
@@ -497,7 +470,7 @@ function FlowsPanel() {
             <div className="warn-box">
               净申购估算 = 相邻有效交易日份额变化 × 当日收盘价；包含所有持有人，不剔除其他机构。拆分/异常日不计入；缺价期间金额保持未知、不按 0 累加。完整累计一旦遇到未知期即为空，「已知累计」只合计可计算期间，不是完整累计。
             </div>
-            <EChart option={ntOption} height={320} />
+            <EChart option={ntOption} height={340} />
             <details>
               <summary className="small muted" style={{ cursor: 'pointer' }}>查看最近 60 期数值表</summary>
               <div className="table-wrap" style={{ marginTop: 8, maxHeight: 320, overflowY: 'auto' }}>
@@ -606,16 +579,12 @@ function FlowsPanel() {
 function FundIndustryPanel() {
   const [data, setData] = useState<any>(null)
   const [err, setErr] = useState('')
-  const [indWindow, setIndWindow] = useState(0)
 
   useEffect(() => {
     api('/api/industry-position').then(setData).catch((e) => setErr(e.message || '加载失败'))
   }, [])
 
-  const indTrend = useMemo(() => {
-    const trend = data?.trend || []
-    return indWindow > 0 ? trend.slice(-indWindow) : trend
-  }, [data, indWindow])
+  const indTrend = useMemo(() => data?.trend || [], [data])
 
   const barOption = useMemo(() => {
     const rows = (data?.latest?.rows || []).slice(0, 14)
@@ -683,13 +652,15 @@ function FundIndustryPanel() {
         data: [{ xAxis: firstFull.period }],
       }
     }
+    const zoomable = indTrend.length > 1
     return {
-      grid: { left: 56, right: 96, top: 48, bottom: 32 },
+      grid: { left: 56, right: 96, top: 48, bottom: zoomable ? 64 : 32 },
       tooltip: {
         trigger: 'axis',
         valueFormatter: (v: any) => (v == null ? '—' : `${Number(v).toFixed(2)}%`),
       },
       legend: { top: 0, type: 'scroll', textStyle: { fontSize: 11, color: '#756f62' } },
+      dataZoom: zoomable ? rangeZoom({ color: '#0e6a5c', soft: 'rgba(14,106,92,0.10)' }) : undefined,
       xAxis: {
         type: 'category',
         data: indTrend.map((t: any) => t.period),
@@ -735,18 +706,7 @@ function FundIndustryPanel() {
       {indTrend.length > 1 && (
         <Card
           title="各行业配置趋势"
-          subtitle={`${indTrend[0].period} ~ ${indTrend[indTrend.length - 1].period} · 最新前 8 大行业 + 其他；样本期为滚动头部样本，2025 起为半年报全量口径`}
-          actions={
-            <div className="row">
-              {([
-                [0, '全部期数'],
-                [12, '近 12 期'],
-                [6, '近 6 期'],
-              ] as const).map(([value, label]) => (
-                <button key={value} className={`btn btn-sm ${indWindow === value ? 'btn-primary' : ''}`} onClick={() => setIndWindow(value)}>{label}</button>
-              ))}
-            </div>
-          }
+          subtitle={`${indTrend[0].period} ~ ${indTrend[indTrend.length - 1].period} · 拖动底部时间条选择任意区间 · 最新前 8 大行业 + 其他；样本期为滚动头部样本，2025 起为半年报全量口径`}
         >
           <div className="stack" style={{ gap: 10 }}>
             {data.history_scope?.note && (
@@ -754,9 +714,9 @@ function FundIndustryPanel() {
                 2014–2024 为长历史滚动样本（每期按当期净资产取头部基金，{data.history_scope.periods} 期；跨期比较看占比与覆盖率，不用金额直接相减）：{data.history_scope.note}
               </div>
             )}
-            <EChart option={indOption} height={350} />
+            <EChart option={indOption} height={370} />
             <div className="small muted">
-              口径说明：占比为各期资产加权（样本期为样本内加权）；灰色虚线为“其他”行业合计；虚线分界线左侧为样本口径、右侧为全量口径，两者不可直接当成同一水平跳变。
+              拖动底部时间条或在图内滚轮缩放可查看局部区间。口径说明：占比为各期资产加权（样本期为样本内加权）；灰色虚线为“其他”行业合计；虚线分界线左侧为样本口径、右侧为全量口径，两者不可直接当成同一水平跳变。
             </div>
             <details>
               <summary className="small muted" style={{ cursor: 'pointer' }}>查看各期占比与持仓金额（近 {indTrend.length} 期）</summary>

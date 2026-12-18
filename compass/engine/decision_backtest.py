@@ -63,10 +63,39 @@ def _index_close(store: Store, dataset: str, ref: str, calendar: pd.DatetimeInde
     return series.reindex(calendar).ffill()
 
 
-def _buy_hold_level(close: pd.Series, fee_annual: float, listing_date: pd.Timestamp | None, calendar: pd.DatetimeIndex) -> pd.Series:
-    """把价格指数转为可交易 ETF 的代理净值：扣年化费率拖动 + 上市日前不可交易。"""
+def _field_series(
+    store: Store,
+    dataset: str,
+    ref: str,
+    field: str,
+    calendar: pd.DatetimeIndex,
+    *,
+    scale: float = 1.0,
+    fallback: float = 0.0,
+) -> pd.Series:
+    """读取单字段序列并对齐到交易日：优先前值填充，完全缺失时退回 fallback。"""
+    frame = load_field(store, dataset, ref, field)
+    if frame is None or frame.empty:
+        return pd.Series(fallback, index=calendar, dtype=float)
+    dates = pd.to_datetime(frame["date"], errors="coerce").dt.normalize()
+    values = pd.to_numeric(frame["value"], errors="coerce") * scale
+    series = pd.Series(values.to_numpy(), index=dates).dropna()
+    series = series[~series.index.duplicated(keep="last")].sort_index()
+    return series.reindex(calendar).ffill().fillna(fallback)
+
+
+def _buy_hold_level(
+    close: pd.Series,
+    fee_annual: float,
+    listing_date: pd.Timestamp | None,
+    calendar: pd.DatetimeIndex,
+    *,
+    dividend_yield_annual: float = 0.0,
+) -> pd.Series:
+    """把价格指数转为可交易 ETF 的代理净值：扣年化费率 + 计入固定股息再投资 + 上市日前不可交易。"""
     close = close.astype(float)
-    returns = close.pct_change().fillna(0.0) - fee_annual / TRADING_DAYS
+    net_carry = float(dividend_yield_annual) - float(fee_annual)
+    returns = close.pct_change().fillna(0.0) + net_carry / TRADING_DAYS
     first = close.first_valid_index()
     if first is None:
         return pd.Series(index=calendar, dtype=float)
@@ -84,6 +113,8 @@ def _build_prices(
     policy: dict[str, Any],
     calendar: pd.DatetimeIndex,
     proxy_fee_annual: float,
+    *,
+    dividend_yield_annual: float = 0.0,
 ) -> dict[str, pd.Series]:
     registry = {str(item["code"]): item for item in config.registry}
     codes: list[str] = []
@@ -112,7 +143,15 @@ def _build_prices(
         listing_text = entry.get("listing_date")
         listing_date = pd.Timestamp(listing_text) if listing_text else None
         fee = float(entry.get("fee_rate") or 0.0)
-        level = _buy_hold_level(cache[proxy], fee + proxy_fee_annual, listing_date, calendar)
+        # 固定股息率仅用于 A 股中证价格指数代理；黄金/海外等不套用该假设
+        div_yield = float(dividend_yield_annual) if exposure.startswith("cs:") else 0.0
+        level = _buy_hold_level(
+            cache[proxy],
+            fee + proxy_fee_annual,
+            listing_date,
+            calendar,
+            dividend_yield_annual=div_yield,
+        )
         # 将代理净值按最新真实 ETF 价格缩放，使历史价格量级与 100 份手数约束一致
         anchor = anchors.get(code, 1.0)
         valid = level.dropna()
@@ -317,29 +356,39 @@ def _slice_nav(nav: pd.Series, start: pd.Timestamp | None, end: pd.Timestamp | N
     return part / part.iloc[0]
 
 
-def _benchmark_nav(returns: pd.Series, calendar: pd.DatetimeIndex, weights=None) -> pd.Series:
-    """由每日收益构造净值；可选月度再平衡的 60/40 权重。"""
+def _benchmark_nav(
+    returns: pd.Series,
+    calendar: pd.DatetimeIndex,
+    weights: tuple[float, float] | None = None,
+    defensive_returns: pd.Series | None = None,
+) -> pd.Series:
+    """由每日收益构造净值；weights 给出时按月初再平衡的股/防御权重合成。"""
     idx = calendar
     r = returns.reindex(idx).fillna(0.0)
     if weights is None:
         return (1.0 + r).cumprod()
-    eq_w, cash_w = weights
+    r_def = (
+        defensive_returns.reindex(idx).fillna(0.0)
+        if defensive_returns is not None
+        else pd.Series(0.0, index=idx)
+    )
+    eq_w, def_w = weights
     nav = 1.0
     values: dict[pd.Timestamp, float] = {}
     current_eq_w = eq_w
-    current_cash_w = cash_w
+    current_def_w = def_w
     current_month = None
     for day in idx:
         if current_month is None or day.to_period("M") != current_month:
             current_month = day.to_period("M")
-            current_eq_w, current_cash_w = eq_w, cash_w
-        ret = float(r.loc[day])
-        growth = current_eq_w * (1.0 + ret) + current_cash_w
+            current_eq_w, current_def_w = eq_w, def_w
+        g_eq = 1.0 + float(r.loc[day])
+        g_def = 1.0 + float(r_def.loc[day])
+        growth = current_eq_w * g_eq + current_def_w * g_def
         nav *= growth
-        total_w = current_eq_w * (1.0 + ret) + current_cash_w
-        if total_w > 0:
-            current_eq_w = current_eq_w * (1.0 + ret) / total_w
-            current_cash_w = current_cash_w / total_w
+        if growth > 0:
+            current_eq_w = current_eq_w * g_eq / growth
+            current_def_w = current_def_w * g_def / growth
         values[day] = nav
     return pd.Series(values, dtype=float)
 
@@ -356,6 +405,8 @@ def run_core_backtest(
     initial_capital: float = 100_000.0,
     monthly_contribution: float = 0.0,
     proxy_fee_annual: float | None = None,
+    cash_yield_annual: float | None = None,
+    dividend_yield_annual: float | None = None,
     cost_multiplier: float = 1.0,
     fee_rate_override: float | None = None,
     min_fee_override: float | None = None,
@@ -370,6 +421,12 @@ def run_core_backtest(
     proxy_fee = float(
         proxy_fee_annual if proxy_fee_annual is not None else research_bt.get("proxy_fee_annual", 0.005)
     )
+    dividend_yield = float(
+        dividend_yield_annual
+        if dividend_yield_annual is not None
+        else research_bt.get("dividend_yield_annual", 0.025)
+    )
+    cash_fallback = float(research_bt.get("cash_yield_fallback", 0.0))
     registry = {str(item["code"]): item for item in config.registry} if hasattr(config, "registry") else {}
     if not registry:
         registry = {str(item["code"]): item for item in (config.raw.get("registry") or {}).get("etfs") or []}
@@ -381,9 +438,18 @@ def run_core_backtest(
     calendar = calendar_all[(calendar_all >= start_ts) & (calendar_all <= end_ts)]
     if len(calendar) < 60:
         raise ValueError(f"回测区间交易日不足：{start_ts.date()} ~ {end_ts.date()} 仅 {len(calendar)} 天")
+    if cash_yield_annual is not None:
+        cash_yield_all = pd.Series(float(cash_yield_annual), index=calendar_all, dtype=float).clip(lower=0.0)
+    else:
+        cash_yield_all = _field_series(
+            store, "treasury", "", "cn2y", calendar_all, scale=0.01, fallback=cash_fallback
+        ).clip(lower=0.0)
+    cash_yield = cash_yield_all.reindex(calendar).ffill().fillna(cash_fallback).clip(lower=0.0)
     raw_decision_dates = _decision_dates(calendar, start_ts, end_ts)
     # 第一月不作为信号决策月：需要先有至少一个完整月净值路径；仍允许在首月末决策。
-    prices = _build_prices(store, config, policy_obj, calendar_all, proxy_fee)
+    prices = _build_prices(
+        store, config, policy_obj, calendar_all, proxy_fee, dividend_yield_annual=dividend_yield
+    )
     missing_codes = [
         str(etf["code"])
         for bucket in ("a_share_broad", "overseas_broad", "gold_commodity")
@@ -574,6 +640,7 @@ def run_core_backtest(
                         }
                     )
 
+    prev_day: pd.Timestamp | None = None
     for _period, days in month_groups:
         first_day = days[0]
         if pending_orders:
@@ -581,14 +648,19 @@ def run_core_backtest(
             pending_orders = []
 
         flow_today = float(flow_schedule.get(str(first_day.date()), 0.0))
-        if flow_today:
-            cash += flow_today
 
         month_dd = 0.0
         month_eq_weight = 0.0
         for day in days:
-            value = value_on(day)
+            # 现金按前一日年化利率逐交易日计息；先于当日外部资金流入入账
+            if prev_day is not None and cash > 0:
+                rate = float(cash_yield.get(prev_day, 0.0))
+                if rate > 0:
+                    cash *= 1.0 + rate / TRADING_DAYS
             cf = flow_today if day == first_day else 0.0
+            if cf:
+                cash += cf
+            value = value_on(day)
             if prev_value > 0:
                 daily_ret = (value - cf) / prev_value - 1.0
             else:
@@ -600,6 +672,7 @@ def run_core_backtest(
             eq_w = (equity_value_on(day) / value) if value > 0 else 0.0
             month_eq_weight = eq_w
             prev_value = value
+            prev_day = day
             nav_rows.append(
                 {
                     "date": str(day.date()),
@@ -746,12 +819,38 @@ def run_core_backtest(
             {"code": "max_drawdown_breach", "value": round(max_dd_realized, 6), "limit": max_drawdown_limit}
         )
 
-    # 基准
+    # 基准：沪深300全收益（价格指数 + 固定股息）、中债-新综合财富指数、静态股债与 60/40
     csi_close = _index_close(store, "cs_index", "000300", calendar_all).reindex(calendar)
-    csi_ret = csi_close.pct_change()
-    csi_ret.iloc[0] = 0.0
-    bench_csi300_nav = _benchmark_nav(csi_ret, calendar)
-    bench_6040_nav = _benchmark_nav(csi_ret, calendar, weights=(0.60, 0.40))
+    csi_price_ret = csi_close.pct_change().fillna(0.0)
+    csi_total_ret = (csi_price_ret + dividend_yield / TRADING_DAYS).clip(lower=-0.99)
+    cash_ret = (cash_yield / TRADING_DAYS).clip(lower=0.0)
+    bond_close = _index_close(store, "bond_index", "", calendar_all).reindex(calendar)
+    if bool(bond_close.notna().any()):
+        bond_ret = bond_close.pct_change().fillna(0.0)
+        bond_source = "中债-新综合财富指数（bond_index）"
+    else:
+        bond_ret = cash_ret.copy()
+        bond_source = "bond_index 缺失，退化为 2 年期国债现金收益"
+    benchmark_navs = {
+        "csi300": _benchmark_nav(csi_total_ret, calendar),
+        "bond": _benchmark_nav(bond_ret, calendar),
+        "static_30_70": _benchmark_nav(
+            csi_total_ret, calendar, weights=(0.30, 0.70), defensive_returns=bond_ret
+        ),
+        "static_50_50": _benchmark_nav(
+            csi_total_ret, calendar, weights=(0.50, 0.50), defensive_returns=bond_ret
+        ),
+        "sixty_forty": _benchmark_nav(
+            csi_total_ret, calendar, weights=(0.60, 0.40), defensive_returns=cash_ret
+        ),
+    }
+    benchmark_names = {
+        "csi300": "沪深300全收益",
+        "bond": "中债新综合",
+        "static_30_70": "静态30/70",
+        "static_50_50": "静态50/50",
+        "sixty_forty": "60/40（股/现金）",
+    }
 
     # 回撤硬线：逐段（全样本/设计期/验证期）统计
     design_end_ts = pd.Timestamp(design_end or research_bt.get("design_end") or "2018-12-31").normalize()
@@ -768,7 +867,7 @@ def run_core_backtest(
         seg_dd = 1.0 - seg_nav / seg_nav.cummax() if len(seg_nav) else seg_nav
         seg_ew = eq_series.reindex(seg_nav.index)
         strategy_metrics[name] = _metrics_from_series(seg_nav, seg_dd, seg_ew)
-        for bench_name, bench_nav in (("csi300", bench_csi300_nav), ("sixty_forty", bench_6040_nav)):
+        for bench_name, bench_nav in benchmark_navs.items():
             b_nav = _slice_nav(bench_nav, pd.Timestamp(seg_start), pd.Timestamp(seg_end))
             b_dd = 1.0 - b_nav / b_nav.cummax() if len(b_nav) else b_nav
             benchmark_full_metrics.setdefault(bench_name, {})[name] = _metrics_from_series(b_nav, b_dd)
@@ -801,10 +900,13 @@ def run_core_backtest(
         "monthly_contribution": round(float(monthly_contribution), 2),
         "assumptions": {
             "instrument_scope": "仅核心层场内 ETF + 现金；不含行业/主题/红利价值建议层",
-            "price_proxy": "核心 ETF 以对应标的价格指数代理（当前核心仅沪深300：cs:000300），按 registry.fee_rate + proxy_fee_annual 扣年化费率拖动；其他宽基/海外/黄金不进入核心回测",
+            "price_proxy": "核心 ETF 以对应中证价格指数 + 固定年化股息率代理全收益，按 registry.fee_rate + proxy_fee_annual 扣年化费率拖动；当前核心仅沪深300（cs:000300）；其他宽基/海外/黄金不进入核心回测",
             "proxy_fee_annual": proxy_fee,
+            "dividend_yield_annual": dividend_yield,
+            "dividend_yield_basis": f"A 股中证价格指数按固定年化股息率 {dividend_yield:.2%} 逐交易日计入再投资；实际股息率逐年波动，此处为固定近似",
             "listing_rule": "上市日之前不可交易；A股宽基等权只在已上市标的间分配",
-            "cash_yield": 0.0,
+            "cash_yield": round(float(cash_yield.mean()), 6) if len(cash_yield) else 0.0,
+            "cash_yield_basis": "按 2 年期国债收益率（treasury cn2y）逐交易日计息，作为货币/短债现金收益近似",
             "execution": "月末收盘计算信号与订单，下一交易日收盘执行（T+1）；先卖后买；100 份取整；费用与最小交易额按决策策略",
             "fee_rate": fee_rate,
             "min_fee": min_fee,
@@ -813,7 +915,7 @@ def run_core_backtest(
             "equity_cap": max_equity_cap,
             "drawdown_source": "portfolio_nav_twr（资金流调整后的组合净值）",
             "signals": "赔率 6 项 / ERP / 趋势 / 风险状态与实盘共用同一领域函数，按 available_date PIT 截断",
-            "benchmarks": "沪深300价格指数 100%；60/40 为 60% 沪深300 + 40% 现金（0 收益），按月再平衡、无费用",
+            "benchmarks": f"沪深300全收益（价格 + 固定股息 {dividend_yield:.2%}，不扣费用）100%；{bond_source} 100%；静态 30/70、静态 50/50 为沪深300全收益/中债新综合按月初再平衡、不扣费用；60/40 为 60% 沪深300全收益 + 40% 现金（2Y 国债收益），按月再平衡、不扣费用",
         },
         "policy": {
             "version": policy_obj.get("version"),
@@ -825,14 +927,8 @@ def run_core_backtest(
         },
         "metrics": strategy_metrics,
         "benchmarks": {
-            "csi300": {
-                "name": "沪深300",
-                "metrics": benchmark_full_metrics.get("csi300", {}),
-            },
-            "sixty_forty": {
-                "name": "60/40（沪深300/现金）",
-                "metrics": benchmark_full_metrics.get("sixty_forty", {}),
-            },
+            key: {"name": benchmark_names[key], "metrics": benchmark_full_metrics.get(key, {})}
+            for key in benchmark_names
         },
         "stats": {
             "trades": all_trades_count,
@@ -860,14 +956,11 @@ def run_core_backtest(
             "drawdown": [round(float(v), 6) for v in dd_series.to_numpy()],
             "equity_weight": [round(float(v), 6) for v in eq_series.to_numpy()],
             "benchmarks": {
-                "csi300": {
-                    "dates": [str(d.date()) for d in bench_csi300_nav.index],
-                    "nav": [round(float(v), 6) for v in bench_csi300_nav.to_numpy()],
-                },
-                "sixty_forty": {
-                    "dates": [str(d.date()) for d in bench_6040_nav.index],
-                    "nav": [round(float(v), 6) for v in bench_6040_nav.to_numpy()],
-                },
+                key: {
+                    "dates": [str(d.date()) for d in nav.index],
+                    "nav": [round(float(v), 6) for v in nav.to_numpy()],
+                }
+                for key, nav in benchmark_navs.items()
             },
         },
         "decisions": decisions,
@@ -875,9 +968,10 @@ def run_core_backtest(
         "guardrail_events": guardrail_events,
         "skipped_orders": skipped_orders[:200],
         "data_notes": [
-            "标的价格指数为不含股息的价格指数，且以指数代理 ETF 收益；年化费率拖动默认 0.5%",
+            f"沪深300以价格指数 + 固定年化股息率 {dividend_yield:.2%}（计入再投资）代理全收益，再按 registry.fee_rate + proxy_fee_annual 扣年化费率；固定股息率为近似假设",
             "核心权益仅使用沪深300（510300 及同指数替代）；其他宽基、海外、黄金仅保留在研究/资金面展示，不进入核心配置与回测",
-            "现金收益按 0 处理（保守口径）",
+            "现金收益按 2 年期国债收益率逐交易日计息（货币/短债近似），不再按 0 收益",
+            f"对照基准：{bond_source}；静态 30/70、静态 50/50 与 60/40 均按月初再平衡、不扣费用",
             "前视控制：信号只用 available_date <= 决策日的数据；上市日前不可交易；决策与执行间隔 T+1",
         ],
     }

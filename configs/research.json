@@ -41,20 +41,39 @@
     "design_end": "2018-12-31",
     "valid_start": "2019-01-01",
     "rebalance_frequency": "quarterly",
+    "proxy_fee_annual": 0.005,
+    "dividend_yield_annual": 0.025,
+    "cash_yield_fallback": 0.0,
     "benchmarks": [
       {
-        "id": "sixty_forty",
-        "name": "60/40（沪深300/现金）",
-        "equity_ref": "cs:000300",
-        "equity_weight": 0.6
+        "id": "csi300",
+        "name": "沪深300全收益（价格+固定股息，不含费用）",
+        "ref": "cs:000300"
       },
       {
-        "id": "csi300",
-        "name": "沪深300",
-        "ref": "cs:000300"
+        "id": "bond",
+        "name": "中债-新综合财富指数"
+      },
+      {
+        "id": "static_30_70",
+        "name": "静态 30/70（沪深300全收益/中债新综合）",
+        "equity_ref": "cs:000300",
+        "equity_weight": 0.3
+      },
+      {
+        "id": "static_50_50",
+        "name": "静态 50/50（沪深300全收益/中债新综合）",
+        "equity_ref": "cs:000300",
+        "equity_weight": 0.5
+      },
+      {
+        "id": "sixty_forty",
+        "name": "60/40（沪深300全收益/现金）",
+        "equity_ref": "cs:000300",
+        "equity_weight": 0.6
       }
     ],
-    "note": "核心层回测只覆盖登记表中的核心 ETF；信号月末计算、下一交易日执行，费用/手数/T+1 与实盘一致。"
+    "note": "核心层回测只覆盖登记表中的核心 ETF；信号月末计算、下一交易日执行，费用/手数/T+1 与实盘一致。沪深300按固定年化股息率计入再投资；现金收益按 2 年期国债收益率（treasury cn2y）逐交易日计息；静态 30/70、50/50 与 60/40 按月初再平衡、不扣费用。"
   },
   "odds_research": {
     "enabled": false,

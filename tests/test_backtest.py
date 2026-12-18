@@ -8,7 +8,15 @@ def test_core_backtest_short_window_constraints(live_store, cfg):
     assert payload["schema"] == "decision_backtest.v1"
     assert payload["start"] >= "2025-01-01" and payload["end"] <= "2025-06-30"
     assert set(payload["metrics"]) == {"full", "design", "validation"}
-    assert set(payload["benchmarks"]) == {"csi300", "sixty_forty"}
+    assert set(payload["benchmarks"]) == {
+        "csi300",
+        "bond",
+        "static_30_70",
+        "static_50_50",
+        "sixty_forty",
+    }
+    assert payload["assumptions"]["cash_yield_basis"].startswith("按 2 年期国债收益率")
+    assert payload["assumptions"]["dividend_yield_basis"].startswith("A 股中证价格指数按固定年化股息率")
     series = payload["series"]
     assert len(series["dates"]) == len(series["nav"]) == len(series["drawdown"]) == len(series["equity_weight"])
     assert len(payload["decisions"]) == 6

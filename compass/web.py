@@ -195,10 +195,17 @@ def create_app(context: AppContext, *, allowed_hosts: set[str] | None = None) ->
         bad = _parse_as_of(as_of)
         if bad is not None:
             return bad
-        if months < 3 or months > 60:
+        from compass.services.decision import SIGNAL_HISTORY_MAX_MONTHS, SIGNAL_HISTORY_MIN_MONTHS
+
+        if months < SIGNAL_HISTORY_MIN_MONTHS or months > SIGNAL_HISTORY_MAX_MONTHS:
             return JSONResponse(
                 status_code=400,
-                content={"error": {"code": "invalid_input", "message": "months 必须在 3–60 之间"}},
+                content={
+                    "error": {
+                        "code": "invalid_input",
+                        "message": f"months 必须在 {SIGNAL_HISTORY_MIN_MONTHS}–{SIGNAL_HISTORY_MAX_MONTHS} 之间",
+                    }
+                },
             )
         return API_ROUTES["/api/decision/signal-history"](_route_context(), months=months, as_of=as_of)
 

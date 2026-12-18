@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api, fmtDate, fmtMoney, fmtNum, fmtPct, fmtTime } from '../api'
-import { Badge, Card, EChart, EmptyState, ErrorBox, KeyValue, Loading, Stat } from '../components'
+import { Badge, Card, EChart, EmptyState, ErrorBox, KeyValue, Loading, rangeZoom, Stat } from '../components'
 
 const SEGMENTS = [
   { id: 'full', label: '全样本' },
@@ -63,15 +63,17 @@ export default function BacktestPage() {
     if (!s) return {}
     const fmt = (v: number) => Number(v).toFixed(3)
     return {
-      grid: { left: 56, right: 26, top: 36, bottom: 40 },
+      grid: { left: 56, right: 26, top: 36, bottom: 64 },
       tooltip: { trigger: 'axis', valueFormatter: (v: any) => Number(v).toFixed(3) },
       legend: { top: 0, textStyle: { fontSize: 11, color: '#756f62' } },
+      dataZoom: s.dates?.length > 1 ? rangeZoom({ color: '#0e6a5c' }) : undefined,
       xAxis: { type: 'category', data: s.dates, axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: string) => v.slice(0, 7) } },
       yAxis: { type: 'value', scale: true, axisLabel: { fontSize: 10, color: '#756f62' }, splitLine: { lineStyle: { color: '#eee7da' } } },
       series: [
         { name: '核心策略', type: 'line', showSymbol: false, data: s.nav.map(fmt), lineStyle: { color: '#0e6a5c', width: 2.2 }, z: 3 },
-        { name: '沪深300', type: 'line', showSymbol: false, data: s.benchmarks?.csi300?.nav?.map(fmt), lineStyle: { color: '#b9652a', width: 1.4 }, z: 1 },
-        { name: '60/40', type: 'line', showSymbol: false, data: s.benchmarks?.sixty_forty?.nav?.map(fmt), lineStyle: { color: '#3d7ea6', width: 1.4 }, z: 2 },
+        { name: '沪深300全收益', type: 'line', showSymbol: false, data: s.benchmarks?.csi300?.nav?.map(fmt), lineStyle: { color: '#b9652a', width: 1.3 }, z: 1 },
+        { name: '中债新综合', type: 'line', showSymbol: false, data: s.benchmarks?.bond?.nav?.map(fmt), lineStyle: { color: '#3d7ea6', width: 1.8 }, z: 2 },
+        { name: '静态30/70', type: 'line', showSymbol: false, data: s.benchmarks?.static_30_70?.nav?.map(fmt), lineStyle: { color: '#8b5fbf', width: 1.3, type: 'dashed' }, z: 1 },
       ],
     }
   }, [payload])
@@ -81,8 +83,9 @@ export default function BacktestPage() {
     if (!s) return {}
     const limit = Number(payload?.constraints?.max_drawdown_limit || 0.25) * 100
     return {
-      grid: { left: 52, right: 26, top: 24, bottom: 36 },
+      grid: { left: 52, right: 26, top: 24, bottom: 64 },
       tooltip: { trigger: 'axis', valueFormatter: (v: any) => `${Number(v).toFixed(2)}%` },
+      dataZoom: s.dates?.length > 1 ? rangeZoom({ color: '#b03a32', soft: 'rgba(176,58,50,0.10)' }) : undefined,
       xAxis: { type: 'category', data: s.dates, axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: string) => v.slice(0, 7) } },
       yAxis: { type: 'value', max: 0, axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: any) => `${v}%` }, splitLine: { lineStyle: { color: '#eee7da' } } },
       series: [
@@ -107,9 +110,10 @@ export default function BacktestPage() {
     const s = payload?.series
     if (!s) return {}
     return {
-      grid: { left: 52, right: 26, top: 20, bottom: 36 },
+      grid: { left: 52, right: 26, top: 20, bottom: 64 },
       tooltip: { trigger: 'axis', valueFormatter: (v: any) => `${Number(v).toFixed(1)}%` },
-      xAxis: { type: 'category', data: s.dates, axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: string) => v.slice(0, 7) } },
+      dataZoom: s.dates?.length > 1 ? rangeZoom({ color: '#0e6a5c' }) : undefined,
+      xAxis: { type: 'category', data: s.dates, axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: string) => v.slice(0, 7), hideOverlap: true } },
       yAxis: { type: 'value', min: 0, max: 100, axisLabel: { fontSize: 10, color: '#756f62', formatter: (v: any) => `${v}%` }, splitLine: { lineStyle: { color: '#eee7da' } } },
       series: [
         {
@@ -152,7 +156,7 @@ export default function BacktestPage() {
         <Card>
           <EmptyState
             title="尚无核心回测结果"
-            hint="点击运行将生成全样本 / 设计期 / 验证期指标，并与沪深300、60/40 对比；结果写入回测日志。"
+            hint="点击运行将生成全样本 / 设计期 / 验证期指标，并与沪深300全收益、中债-新综合及静态股债组合对比；结果写入回测日志。"
             action={<button className="btn btn-primary" onClick={run} disabled={busy}>{busy ? '回测运行中…' : '运行核心回测'}</button>}
           />
         </Card>
@@ -211,9 +215,11 @@ export default function BacktestPage() {
           <div className="stat">
             <div className="stat-label">对照基准（全样本）</div>
             <div className="stat-value" style={{ fontSize: 19 }}>
-              沪深300 {fmtPct(benchmarks.csi300?.metrics?.full?.cagr)}
+              中债新综合 {fmtPct(benchmarks.bond?.metrics?.full?.cagr)}
             </div>
-            <div className="stat-sub">60/40（40% 现金按 0 收益）{fmtPct(benchmarks.sixty_forty?.metrics?.full?.cagr)} · 策略平均权益 {fmtPct(full.avg_equity_weight)}</div>
+            <div className="stat-sub">
+              沪深300全收益 {fmtPct(benchmarks.csi300?.metrics?.full?.cagr)} · 静态30/70 {fmtPct(benchmarks.static_30_70?.metrics?.full?.cagr)} · 50/50 {fmtPct(benchmarks.static_50_50?.metrics?.full?.cagr)}
+            </div>
           </div>
         </div>
       </Card>
@@ -230,17 +236,17 @@ export default function BacktestPage() {
       </div>
 
       <div className="grid grid-2">
-        <Card title="净值对比" subtitle="核心策略 vs 沪深300价格指数（不含股息） vs 60/40（60% 沪深300 + 40% 现金 0 收益，按月再平衡、无费用）" className="chart-card">
-          <EChart option={navOption} height={300} />
+        <Card title="净值对比" subtitle="核心策略 vs 沪深300全收益（价格+固定股息） vs 中债-新综合财富指数 vs 静态 30/70（月初再平衡、无费用）；拖动底部时间条可缩放区间" className="chart-card">
+          <EChart option={navOption} height={320} />
         </Card>
-        <Card title="策略回撤路径" subtitle={`逐日组合净值回撤（资金流调整 TWR）；硬线 -${Math.round((constraints.max_drawdown_limit || 0.25) * 100)}%`} className="chart-card">
-          <EChart option={ddOption} height={300} />
+        <Card title="策略回撤路径" subtitle={`逐日组合净值回撤（资金流调整 TWR）；硬线 -${Math.round((constraints.max_drawdown_limit || 0.25) * 100)}%；拖动底部时间条可缩放区间`} className="chart-card">
+          <EChart option={ddOption} height={320} />
         </Card>
       </div>
 
       <div className="grid grid-main">
-        <Card title="核心权益仓位路径" subtitle="月末信号决定目标、T+1 执行；0–80% 约束由执行层逐笔校验" className="chart-card">
-          <EChart option={equityOption} height={260} />
+        <Card title="核心权益仓位路径" subtitle="月末信号决定目标、T+1 执行；0–80% 约束由执行层逐笔校验；拖动底部时间条可缩放区间" className="chart-card">
+          <EChart option={equityOption} height={280} />
         </Card>
         <Card title="分段指标对比" subtitle="全样本 / 设计期 / 验证期；验证期不参与调参">
           <div className="table-wrap">
@@ -253,20 +259,20 @@ export default function BacktestPage() {
                   const sm = m[seg.id] || {}
                   return (
                     <tr key={`s-${seg.id}`}>
-                      <td className="strong">核心策略</td><td>{seg.label}</td>
+                      <td className="strong" style={{ whiteSpace: 'nowrap' }}>核心策略</td><td style={{ whiteSpace: 'nowrap' }}>{seg.label}</td>
                       <td className="num">{fmtPct(sm.cagr)}</td><td className="num">{fmtPct(sm.vol)}</td>
                       <td className="num">{fmtNum(sm.sharpe)}</td><td className="num">{fmtPct(sm.max_drawdown)}</td><td className="num">{fmtNum(sm.calmar)}</td>
                     </tr>
                   )
                 })}
-                {['csi300', 'sixty_forty'].map((key) => {
-                  const b = benchmarks[key] || {}
+                {Object.entries(benchmarks || {}).map(([key, b]: [string, any]) => {
+                  const bench = b || {}
                   return SEGMENTS.map((seg, idx) => {
-                    const bm = b.metrics?.[seg.id] || {}
+                    const bm = bench.metrics?.[seg.id] || {}
                     return (
                       <tr key={`${key}-${seg.id}`}>
-                        {idx === 0 && <td rowSpan={3} className="strong">{b.name}</td>}
-                        <td>{seg.label}</td>
+                        {idx === 0 && <td rowSpan={3} className="strong" style={{ whiteSpace: 'nowrap' }}>{bench.name || key}</td>}
+                        <td style={{ whiteSpace: 'nowrap' }}>{seg.label}</td>
                         <td className="num">{fmtPct(bm.cagr)}</td><td className="num">{fmtPct(bm.vol)}</td>
                         <td className="num">{fmtNum(bm.sharpe)}</td><td className="num">{fmtPct(bm.max_drawdown)}</td><td className="num">{fmtNum(bm.calmar)}</td>
                       </tr>
@@ -302,10 +308,12 @@ export default function BacktestPage() {
             </div>
             <KeyValue
               items={[
-                { label: '价格代理', value: payload.assumptions?.price_proxy?.slice(0, 46) + '…' },
+                { label: '价格代理', value: payload.assumptions?.price_proxy },
                 { label: '费率假设', value: `年化代理费 ${fmtPct(payload.assumptions?.proxy_fee_annual)} + 成交费率 ${fmtPct(payload.assumptions?.fee_rate, 2)} / 成本倍数 ${payload.assumptions?.cost_multiplier ?? 1}` },
+                { label: '股息假设', value: payload.assumptions?.dividend_yield_basis || `固定年化 ${fmtPct(payload.assumptions?.dividend_yield_annual, 1)}` },
+                { label: '现金收益', value: payload.assumptions?.cash_yield_basis ? `${payload.assumptions.cash_yield_basis}（期间均值 ${fmtPct(payload.assumptions?.cash_yield, 2)}）` : fmtPct(payload.assumptions?.cash_yield) },
                 { label: '执行与结算', value: '月末收盘生成 → 下一交易日收盘执行（T+1）' },
-                { label: '现金收益', value: fmtPct(payload.assumptions?.cash_yield) },
+                { label: '对照基准', value: payload.assumptions?.benchmarks },
                 { label: '护栏来源', value: payload.assumptions?.drawdown_source },
                 { label: '初始资金', value: fmtMoney(payload.initial_capital) },
               ]}

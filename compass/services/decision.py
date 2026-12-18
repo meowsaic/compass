@@ -1358,6 +1358,9 @@ def cached_decision_snapshot(
 
 
 _SIGNAL_HISTORY_KEYS = ("odds", "erp", "trend", "risk_state")
+SIGNAL_HISTORY_MIN_MONTHS = 3
+# 25 年上限：覆盖库内全部可得历史（当前交易日历约 2005 年起），实际返回按可得月末截断
+SIGNAL_HISTORY_MAX_MONTHS = 300
 _SIGNAL_HISTORY_LABELS = {
     "odds": "赔率位置",
     "erp": "ERP 估值锚",
@@ -1473,7 +1476,7 @@ def cached_signal_history(
     as_of: str | datetime | pd.Timestamp | None = None,
 ) -> dict[str, Any]:
     """带缓存的信号历史；缓存键包含数据状态、策略指纹、月数与 as_of。"""
-    clamped = max(3, min(60, int(months)))
+    clamped = max(SIGNAL_HISTORY_MIN_MONTHS, min(SIGNAL_HISTORY_MAX_MONTHS, int(months)))
     policy_obj = load_decision_policy()
     policy_key = decision_policy_fingerprint(policy_obj)
     try:

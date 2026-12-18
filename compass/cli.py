@@ -215,10 +215,12 @@ def cmd_decision_backtest(args: argparse.Namespace) -> None:
             f"Sharpe {_num(m.get('sharpe')):>5}  最大回撤 {_pct(m.get('max_drawdown')):>7}  "
             f"平均权益 {_pct(m.get('avg_equity_weight')):>6}"
         )
-    for key in ("csi300", "sixty_forty"):
-        bench = payload["benchmarks"][key]
+    for key in ("csi300", "bond", "static_30_70", "static_50_50", "sixty_forty"):
+        bench = (payload.get("benchmarks") or {}).get(key)
+        if not bench:
+            continue
         m = bench["metrics"]["full"]
-        print(f"  {bench['name']:<12} CAGR {_pct(m.get('cagr')):>7}  最大回撤 {_pct(m.get('max_drawdown')):>7}")
+        print(f"  {bench['name']:<26} CAGR {_pct(m.get('cagr')):>7}  最大回撤 {_pct(m.get('max_drawdown')):>7}")
     print(
         f"成交 {payload['stats']['trades']} 笔  费用 {payload['stats']['total_fees']}  "
         f"年化换手 {payload['stats']['annual_turnover']}  护栏月份 {payload['stats']['guardrail_active_months']}  "
